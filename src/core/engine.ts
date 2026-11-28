@@ -1,7 +1,7 @@
 /** 几何与数学求值：按对象创建顺序（即依赖顺序）逐个计算，支持脏节点增量重算。 */
 import * as G from './geom';
 import type { Pt, Straight, Circ } from './geom';
-import { byId, type Def, type DisplayPrefs, type Id, type Num, type Obj, type Page, parentsOf, descendants } from './model';
+import { baseGeometryDef, byId, type Def, type DisplayPrefs, type Id, type Num, type Obj, type Page, type TableCell, parentsOf, descendants } from './model';
 import { CM, cmToPx, derive, evalExpr, isRadianMode, q, setRadianMode, usesX, type EvalEnv, type Expr, type Q } from './expr';
 import { parameterColor } from './color';
 import { imageBox, imageCorners } from './image';
@@ -23,13 +23,23 @@ export type Shape =
   | { k: 'paths'; paths: Pt[][]; colors?: (string | undefined)[][]; parameters?: number[][]; arrows?: [Pt, Pt][] }
   | { k: 'sys'; origin: Pt; ux: Pt; uy: Pt }
   | { k: 'func'; heightPaths?: Pt[][] }
-  | { k: 'table'; cols: { name: string; unit: string }[]; rows: number[][]; intFirst?: boolean }
+  | { k: 'table'; cols: { name: string; unit: string }[]; rows: TableCell[][]; intFirst?: boolean }
   | { k: 'box'; at: Pt; w: number; h: number; image?: { data: string; mime: string; corners: Pt[]; clips?: Pt[][]; mesh?: WarpMesh }; textValues?: (Extract<Shape, { k: 'num' | 'coords' }> | undefined)[] }
   | { k: 'multi'; items: Shape[]; colors?: (string | undefined)[] } // 迭代象、非点对象轨迹
   | { k: 'iter'; states: Result[][]; chain?: Result[][]; zeroDepth?: true };                    // 迭代对象本身：要显示的各层状态（每个状态是各前像的取值）
 export type Status = 'ok' | 'undefined' | 'missing' | 'unsupported';
 export interface Result { shape?: Shape; status: Status; color?: string }
 export type Results = Map<Id, Result>;
+
+export function tableCellOf(shape: Shape | undefined, precision: number): TableCell {
+  precision = Math.max(0, Math.min(100, precision));
+  if (shape?.k === 'coords') return [Number(shape.x.toFixed(precision)), Number(shape.y.toFixed(precision))];
+  if (shape?.k !== 'num' || Number.isNaN(shape.q.v)) return 'undefined';
+  const { v } = shape.q;
+  if (v === Infinity) return 'positive-infinity';
+  if (v === -Infinity) return 'negative-infinity';
+  return v;
+}
 export interface EvalCtx {
   /** 当前页面显示区域（页面坐标），函数图像据此取样。 */
   view?: { x0: number; y0: number; x1: number; y1: number };
@@ -181,6 +191,9 @@ export function fromSys(sys: Extract<Shape, { k: 'sys' }>, x: number, y: number)
   return { x: G.systemPosition(sys.origin.x, x, sys.ux.x, y, sys.uy.x), y: G.systemPosition(sys.origin.y, x, sys.ux.y, y, sys.uy.y) };
 }
 
+/** 原版角平分线的参数以两条单位臂向量之和为方向，再乘此系数。 */
+export const BISECTOR_PARAMETER_SCALE = 15 * Math.sqrt(10);
+
 /** 路径上的点：参数到坐标。 */
 export function pathPointAt(path: Shape | undefined, t: number, continuous = false): Pt | undefined {
   if (!path) return undefined;
@@ -250,7 +263,7 @@ export function pathUsesPixelDistance(page: Page, id: Id): boolean {
   const def = byId(page, id)?.def, kind = def?.k;
   // 以坐标轴为参照线的垂线/平行线同样按像素计（原版单位 200 像素）。
   if (def && (def.k === 'parallel' || def.k === 'perp') && (byId(page, def.line)?.def.k === 'axis-line' || isAxisLine(page, def.line))) return true;
-  return kind === 'bisect' || kind === 'axis-line' || isAxisLine(page, id);
+  return kind === 'axis-line' || isAxisLine(page, id);
 }
 
 /** 新建点使用路径的默认单位，已有点按文档里存的单位投影。 */
@@ -464,6 +477,7 @@ function iterationDepth(requested: number, branches: number): number {
   return depth;
 }
 type IterDef = Extract<Def, { k: 'iterate' }>;
+type IterState = Result[] & { randomPoints?: ReadonlyMap<Id, number> };
 interface IterPlan {
   body: Set<Id>;
   pre: Map<Id, number>;
@@ -478,7 +492,7 @@ interface IterCache {
 let iterCache: IterCache | undefined;
 
 /** 在某个状态（前像的取值）下求任意对象的值：前像用状态里的值，body 里的对象重新算，其余对象沿用原值。 */
-function underState(d: IterDef, state: Result[], get: Get, page: Page, ctx: EvalCtx, results: Results): Get {
+function underState(d: IterDef, state: IterState, get: Get, page: Page, ctx: EvalCtx, results: Results): Get {
   const cached = iterCache?.getters.get(state);
   if (cached) return cached;
   let plan = iterCache?.plans.get(d);
@@ -500,7 +514,7 @@ function underState(d: IterDef, state: Result[], get: Get, page: Page, ctx: Eval
   }
   const { body, pre } = plan;
   const dense = plan.dense, memo = dense ? undefined : new Map<Id, Result>(), slots: Result[] = [];
-  const g: Get = dense ? id => {
+  const evaluate: Get = dense ? id => {
     const i = dense.pre[id];
     if (i >= 0 && state[i]) return state[i];
     const slot = dense.body[id];
@@ -523,13 +537,79 @@ function underState(d: IterDef, state: Result[], get: Get, page: Page, ctx: Eval
     memo!.set(id, r);
     return r;
   };
+  const samples = state.randomPoints;
+  const sampled = samples && new Map<Id, Result>();
+  const g: Get = samples && sampled ? id => {
+    const u = samples.get(id);
+    if (u === undefined) return evaluate(id);
+    const prior = sampled.get(id);
+    if (prior) return prior;
+    sampled.set(id, UNDEF);
+    const point = byId(page, id)?.def;
+    const r = point?.k === 'onpath' ? randomPathPoint(sh(g, point.path), u) : UNDEF;
+    sampled.set(id, r);
+    return r;
+  } : evaluate;
   iterCache?.getters.set(state, g);
   return g;
 }
 
 /** 随机取点的参数范围：圆取整圈，直线取 [-3,3]、射线/线段取 [0,3]/[0,1]。 */
-function randomRange(path: Shape): { circle: boolean; lo: number; hi: number } {
-  return { circle: path.k === 'circle' || path.k === 'disk', lo: path.k === 'line' && path.s.ext === 'line' ? -3 : 0, hi: path.k === 'line' && path.s.ext !== 'segment' ? 3 : 1 };
+function randomPathPoint(path: Shape | undefined, u: number): Result {
+  if (!path) return UNDEF;
+  const circle = path.k === 'circle' || path.k === 'disk';
+  // 原版实测（第四十轮，300 层随机迭代的截图）：线段 [0,1]，射线 [0,2]，直线 [-1,2]（以定义两点为 0 和 1）
+  const lo = path.k === 'line' && path.s.ext === 'line' ? -1 : 0;
+  const hi = path.k === 'line' && path.s.ext !== 'segment' ? 2 : 1;
+  const p = pathPointAt(path, circle ? u * G.TAU : lo + (hi - lo) * u);
+  return p ? OK({ k: 'pt', p }) : UNDEF;
+}
+
+/** 原版先求上一层的映射值，再为当前层的目标对象分配路径参数。 */
+function evalRandomIteration(d: IterDef, pre: Result[], depth: number, get: Get, page: Page, ctx: EvalCtx, results: Results): Result {
+  const targets = d.maps.flat().filter(id => byId(page, id)?.def.k === 'onpath');
+  let seed = (d.salt ?? 0x2f5f5538) >>> 0;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return ((seed >>> 16) & 32767) / 32767;
+  };
+  const nextState = (map: Id[], prev: Get): IterState | undefined => {
+    const state: IterState = map.map(prev);
+    if (targets.length) {
+      // 即使同一个目标出现在多个映射，每次出现也会消耗一个随机数。
+      const samples = new Map(targets.map(id => [id, rnd()]));
+      state.randomPoints = samples;
+      const evaluate = underState(d, state, get, page, ctx, results);
+      d.pre.forEach((id, i) => { if (samples.has(id)) state[i] = evaluate(id); });
+    }
+    return state.every(r => r.status === 'ok' && r.shape) ? state : undefined;
+  };
+  const states: Result[][] = [];
+  if (d.maps.length === 1) {
+    const chain = [pre];
+    for (let level = 1; level <= depth; level++) {
+      const previous = underState(d, chain[chain.length - 1], get, page, ctx, results);
+      const s = nextState(d.maps[0], previous);
+      if (!s) break;
+      chain.push(s);
+      if (!d.finalOnly || level === depth) states.push(s);
+    }
+    return OK({ k: 'iter', states, chain, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
+  }
+  // 多映射在开始下一条分支前先展开本分支。完整层数上限也限制了这里的递归深度。
+  const levels = Array.from({ length: depth }, (): Result[][] => []);
+  const visit = (prev: IterState, level: number) => {
+    if (level >= depth) return;
+    const g = underState(d, prev, get, page, ctx, results);
+    for (const map of d.maps) {
+      const s = nextState(map, g);
+      if (!s) continue;
+      if (!d.finalOnly || level + 1 === depth) levels[level].push(s);
+      visit(s, level + 1);
+    }
+  };
+  visit(pre, 0);
+  return OK({ k: 'iter', states: levels.flat(), ...(depth === 0 ? { zeroDepth: true as const } : {}) });
 }
 
 /** 求值 iterate：逐层把前像换成映射的初象，记下要显示的各层状态；每个迭代象再在这些状态下求自己的原象。 */
@@ -540,6 +620,7 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
   const pre = d.pre.map(id => get(id));
   const bad = pre.find(r => r.status !== 'ok' || !r.shape);
   if (bad) return bad.status === 'missing' || bad.status === 'unsupported' ? MISSING : UNDEF;
+  if (d.random && !d.legacyRandom) return evalRandomIteration(d, pre, depth, get, page, ctx, results);
 
   // 多映射的点型迭代也可按数组槽位执行映射，避免每个状态都建立通用 Get 闭包和临时 Map。
   // 仅在完整映射程序均可编译、所有外部依赖有效时启用；任一步不适用就从初始状态回退下方通用实现。
@@ -592,11 +673,11 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
 
   let states: Result[][] = [pre], total = 0, capped = false;
   const shown: Result[][] = [], chain: Result[][] = [];
-  // 已用原版核验的独立初象先取给定位置，后续每条映射在自己的路径上选点。
-  const independentImages = d.random && d.pre.length === 1 && d.maps.every(([id]) => {
+  // 已用原版核验的独立初象先取给定位置，后续每条映射在自己的路径上选点（单原象与多原象均成立）。
+  const independentImages = d.random && d.pre.length >= 1 && d.maps.every(map => map.length === d.pre.length && map.every(id => {
     const def = byId(page, id)?.def;
-    return id !== d.pre[0] && !d.body.includes(id) && (def?.k === 'onpath' || def?.k === 'free');
-  });
+    return !d.pre.includes(id) && !d.body.includes(id) && (def?.k === 'onpath' || def?.k === 'free');
+  }));
   const randomPaths = independentImages ? new Map(d.maps.map(map => [map, map.map(id => {
     const def = byId(page, id)?.def;
     return def?.k === 'onpath' ? def.path : undefined;
@@ -610,7 +691,13 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
     return path ? { pathId, path, live: d.pre.includes(pathId) || d.body.includes(pathId) } : undefined;
   }) : undefined;
   let seed = (d.salt ?? 0x2f5f5538) >>> 0;
-  const rnd = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const rnd = () => {
+    seed = (seed + 0x6d2b79f5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
   for (let level = 0; level <= depth && states.length; level++) {
     if (d.maps.length === 1 && states.length === 1) chain.push(states[0]);
     // 逐个追加：一层的状态可达数万个，参数展开会让调用栈溢出（1135 放宽状态上限时的栈溢出就出在这里）。
@@ -631,9 +718,7 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
             path = sh(underState(d, partial, get, page, ctx, results), source.pathId) ?? path;
           }
           if (!path) { ns.push(UNDEF); continue; }
-          const { circle, lo, hi } = randomRange(path);
-          const u = rnd(), p = pathPointAt(path, circle ? u * G.TAU : lo + (hi - lo) * u);
-          ns.push(p ? OK({ k: 'pt', p }) : UNDEF);
+          ns.push(randomPathPoint(path, rnd()));
         }
         if (ns.every(r => r.status === 'ok' && r.shape)) { next.push(ns); if (++total >= ITER_MAX_MULTI_STATES) { capped = true; break outer; } }
       }
@@ -972,9 +1057,9 @@ function evalObject(o: Obj, get: Get, page: Page, ctx: EvalCtx, results: Results
         const sys = sh(get, pdef.sys), y = v0 && callFunc(get, page, pdef.func, q(v0.v));
         return sys?.k === 'sys' && v0 && y ? OK({ k: 'pt', p: fromSys(sys, v0.v, y.v) }) : UNDEF;
       }
-      const path = sh(get, d.path), v = v0; if (!path || !v) return UNDEF;
-      const t = path.k === 'line' && path.s.ext === 'segment' ? v.v : v.v;
-      const p = pathPointAt(path, path.k === 'circle' ? t * G.TAU : t); return p ? OK({ k: 'pt', p }) : UNDEF;
+      const path = sh(get, d.path); if (!path || !v0) return UNDEF;
+      const scale = path.k === 'circle' ? G.TAU : pdef?.k === 'bisect' ? BISECTOR_PARAMETER_SCALE : 1;
+      const p = pathPointAt(path, v0.v * scale); return p ? OK({ k: 'pt', p }) : UNDEF;
     }
     case 'seg': case 'ray': case 'line': {
       const a = pointOf(get, d.a), b = pointOf(get, d.b);
@@ -989,8 +1074,8 @@ function evalObject(o: Obj, get: Get, page: Page, ctx: EvalCtx, results: Results
     case 'bisect': {
       const a = pointOf(get, d.a), v = pointOf(get, d.v), b = pointOf(get, d.b); if (!a || !v || !b) return UNDEF;
       const ua = G.unit(G.sub(a, v)), ub = G.unit(G.sub(b, v)); if (!ua || !ub) return UNDEF;
-      let dir = G.add(ua, ub);
-      if (G.len(dir) < 1e-9) dir = { x: -ua.y, y: ua.x };      // 平角：取垂直方向（逆时针一侧）
+      const dir = G.add(ua, ub);
+      if (G.len(dir) < 1e-9) return UNDEF;
       return OK({ k: 'line', s: { a: v, b: G.add(v, dir), ext: 'ray' } });
     }
     case 'circle': { const c = pointOf(get, d.c), p = pointOf(get, d.p); return c && p ? OK({ k: 'circle', c: { c, r: G.dist(c, p) } }) : UNDEF; }
@@ -1379,8 +1464,8 @@ function sampledLocusEndpoint(o: Obj, driven: Set<Id>, get: Get, results: Result
 }
 
 function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get, results: Results, ctx: EvalCtx): Result {
-  const drv = byId(page, d.driver);
-  if (!drv || !byId(page, d.out)) return MISSING;
+  const drv = byId(page, d.driver), out = byId(page, d.out);
+  if (!drv || !out) return MISSING;
   const parameter = d.parameter;
   if (parameter && drv.def.k !== 'param') return UNDEF;
   const pathId = d.path ?? (drv.def.k === 'onpath' ? drv.def.path : undefined);
@@ -1391,8 +1476,12 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
   // 被驱动点依赖的对象链（按创建顺序）
   const driven = descendants(page, [d.driver]), needed = dependsChain(page, d.out);
   const chain = page.objects.filter(x => x.id === d.driver || (driven.has(x.id) && x.id !== o.id && needed.has(x.id)));
-  const total = Math.max(parameter ? 2 : 40, Math.min(5000, Number.isFinite(d.samples) ? Math.round(d.samples) : 500));
   const circleLike = path?.k === 'circle' || path?.k === 'disk';
+  const image = !parameter && !d.colored && baseGeometryDef(page, out.def).k === 'image';
+  const total = Math.max(parameter ? 2 : image ? 5 : 40, Math.min(5000, Number.isFinite(d.samples) ? Math.round(d.samples) : 500));
+  // 原版图片轨迹在开放路径上包含两个端点，完整圆周只取起点一次。
+  const intervals = image && !circleLike ? total - 1 : total;
+  const lastIndex = image ? total - 1 : total;
   let lo = path?.k === 'line' && path.s.ext === 'line' ? -3 : 0;
   let hi = path?.k === 'line' && path.s.ext !== 'segment' ? 3 : 1;
   // 直线、射线上的驱动点取遍当前视图（四周各留半个视图）：原版 蚶线.gsp 的轨迹画满窗口，按 ±3 个单位只画出一段
@@ -1460,7 +1549,7 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
   // 链里有迭代、嵌套轨迹这类要读整张结果表的对象时，走逐样本重建表的慢路径。
   const needsTable = page.objects.some(x => needed.has(x.id) && driven.has(x.id) && TABLE_KINDS.has(x.def.k));
   let local: Results = results, written: Id[] = [];
-  const shareKey = `${d.driver}:${pathId}:${total}:${lo}:${hi}:${parameter?.range.join(',') ?? ''}`;
+  const shareKey = `${d.driver}:${pathId}:${intervals}:${lo}:${hi}:${parameter?.range.join(',') ?? ''}`;
   const pool = get === topGet ? locusShare : undefined;
   let share = needsTable ? undefined : pool?.get(shareKey);
   if (!needsTable && !share) { const flags: boolean[] = []; flags[d.driver] = true; for (const id of driven) flags[id] = true; share = { table: [], fixed: [], driven: flags }; pool?.set(shareKey, share); }
@@ -1520,8 +1609,8 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
     return r;
   };
   if (!share) { local = get === topGet ? new Map(results) : new Map(); for (const x of chain) local.delete(x.id); }
-  for (let i = 0; i <= total; i++) {
-    const u = i / total;
+  for (let i = 0; i <= lastIndex; i++) {
+    const u = i / intervals;
     const t = circleLike ? u * G.TAU : lo + (hi - lo) * u;
     sample = i;
     if (!share) { for (let w = written.length - 1; w >= 0; w--) local.delete(written[w]); written = []; }
@@ -1793,12 +1882,13 @@ function evalMeasure(d: Extract<Def, { k: 'measure' }>, get: Get, page: Page, an
     case 'pointvalue': {
       const p = pointOf(get, r0); const path = sh(get, r1); if (!p || !path) return UNDEF;
       const pr = projectToPath(path, p);
+      const scale = byId(page, r1)?.def.k === 'bisect' ? BISECTOR_PARAMETER_SCALE : 1;
       if (!pr) {
         // 路径退化（如长度为 0 的线段）时，路径上的点仍取它自己的路径参数（圆柱 圆锥 圆台的形成.gsp 的圆锥面）
         const own = byId(page, r0)?.def;
-        return own?.k === 'onpath' && own.path === r1 && own.edge === undefined && !own.abs && path.k !== 'circle' && Number.isFinite(own.t) ? num(own.t) : UNDEF;
+        return own?.k === 'onpath' && own.path === r1 && own.edge === undefined && !own.abs && path.k !== 'circle' && Number.isFinite(own.t) ? num(own.t / scale) : UNDEF;
       }
-      return num(path.k === 'circle' ? ((((pr.t % G.TAU) + G.TAU) % G.TAU) / G.TAU) : pr.t);
+      return num(path.k === 'circle' ? ((((pr.t % G.TAU) + G.TAU) % G.TAU) / G.TAU) : pr.t / scale);
     }
     case 'abscissa': case 'ordinate': {
       const p = pointOf(get, r0), s = sh(get, r1); if (!p || s?.k !== 'sys') return UNDEF;

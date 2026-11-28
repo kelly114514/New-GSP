@@ -40,6 +40,8 @@ try {
   await page.keyboard.press('Control+s');
   await page.waitForFunction(() => !(window as any).__app.active.store.dirty, undefined, { timeout: 10000 }).catch(() => undefined);
   const saved = readFileSync(file);
+  const openDialog = await page.evaluate(() => document.querySelector('.dlg')?.textContent ?? '');
+  if (openDialog) console.log('[桌面] 保存后仍有对话框：', openDialog.slice(0, 200));
   check('Ctrl+S 写回原文件（原子替换，仍是 GSP4）', saved.subarray(0, 4).toString() === 'GSP4' && Buffer.compare(saved, before) !== 0);
   const reread = decodeGsp(new Uint8Array(saved));
   const n0 = decodeGsp(new Uint8Array(before)).doc.pages[0].objects.length;

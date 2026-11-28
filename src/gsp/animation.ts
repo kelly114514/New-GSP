@@ -30,26 +30,58 @@ export function animationScalar(field: number): number {
 }
 
 export function originalAnimationOptions(value: string | undefined): Uint8Array | undefined {
-  if (!value || !/^[A-Za-z0-9+/]{48}$/.test(value)) return undefined;
-  const raw = Uint8Array.from(atob(value), c => c.charCodeAt(0));
-  if (raw[0] !== 62 || raw[1] !== 0) return undefined;
+  if (!value || value.length < 48 || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return undefined;
+  let raw: Uint8Array;
+  try {
+    raw = Uint8Array.from(atob(value), c => c.charCodeAt(0));
+  } catch {
+    return undefined;
+  }
+  if (raw.length < 36 || (raw.length - 4) % 32 !== 0 || raw[0] !== 62 || raw[1] !== 0) return undefined;
   return raw;
 }
 
-export function parameterAnimation(action: AnimateButton, unit: UnitKind) {
+function targetBlockOffset(bytes: Uint8Array, targetIndex: number): number {
+  return targetIndex >= 0 && bytes.length >= 4 + 32 * (targetIndex + 1) ? 4 + 32 * targetIndex : 4;
+}
+
+/** 读取第 targetIndex 个目标对应的独立动画速度、方向与单次标记。 */
+export function targetAnimationSpec(action: AnimateButton, targetIndex = 0): {
+  speed: AnimateButton['speed']; direction: AnimateButton['direction']; once: boolean;
+} {
+  const bytes = originalAnimationOptions(action.gspOptions);
+  if (bytes) {
+    const base = targetBlockOffset(bytes, targetIndex);
+    const options = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const rawSpeed = options.getFloat32(base + 4, true);
+    if (rawSpeed !== 0) {
+      const flags = options.getUint16(base + 2, true);
+      return {
+        speed: animationSpeedFromFile(rawSpeed) ?? action.speed,
+        direction: (['forward', 'backward', 'bounce', 'random'] as const)[(flags >> 12) & 3],
+        once: !!(flags & 0x8000),
+      };
+    }
+  }
+  return { speed: action.speed, direction: action.direction, once: !!action.once };
+}
+
+export function parameterAnimation(action: AnimateButton, unit: UnitKind, targetIndex = 0) {
   const bytes = originalAnimationOptions(action.gspOptions);
   if (!bytes) return undefined;
+  const base = targetBlockOffset(bytes, targetIndex);
   const options = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const flags = options.getUint16(6, true), fileUnit = flags & 0x600;
+  const flags = options.getUint16(base + 2, true), fileUnit = flags & 0x600;
   if (fileUnit !== UNIT_FLAGS[unit]) return undefined;
+  const spec = targetAnimationSpec(action, targetIndex);
   const scale = FILE_UNITS[unit];
-  const speed = typeof action.speed === 'number' ? action.speed : ANIMATION_SPEED_FIELDS[action.speed];
+  const speed = typeof spec.speed === 'number' ? spec.speed : ANIMATION_SPEED_FIELDS[spec.speed];
   const amount = animationScalar(speed) / scale;
-  const interval = animationScalar(options.getFloat32(12, true));
-  const min = animationScalar(options.getFloat32(16, true)) / scale;
-  const max = animationScalar(options.getFloat32(20, true)) / scale;
+  const interval = animationScalar(options.getFloat32(base + 8, true));
+  const min = animationScalar(options.getFloat32(base + 12, true)) / scale;
+  const max = animationScalar(options.getFloat32(base + 16, true)) / scale;
   if (![amount, interval, min, max].every(Number.isFinite) || interval <= 0 || min >= max) return undefined;
-  return { amount, interval, min, max, discrete: !!(flags & 0x800), once: !!action.once };
+  return { amount, interval, min, max, discrete: !!(flags & 0x800), once: spec.once };
 }
 
 function parameterField(value: number): number {

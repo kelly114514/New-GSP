@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { decodeGsp, encodeGsp } from '../src/gsp/codec';
+import { decodeFile, decodeGsp, encodeFile, encodeGsp, encodeNgsp } from '../src/gsp/codec';
 import { readRecords } from '../src/gsp/records';
 import { evaluatePage, type Shape } from '../src/core/engine';
 import { Store } from '../src/core/store';
@@ -151,6 +151,91 @@ it('单映射提前无定义时保留最后有效层并尊重仅显示最终迭�
       if (actual?.shape?.k === 'paths') expect(actual.shape.paths[0]).toEqual(expected.map(s => s?.k === 'pt' ? s.p : undefined));
     }
   }
+});
+
+it('双原象独立路径初象在随机位置模式下首层取给定位置、后续层按各自路径随机取点', () => {
+  const st = new Store();
+  const pt = (x: number, y: number) => st.add({ k: 'free', x, y }, { hidden: true }).id;
+  const a1 = pt(100, 200), a2 = pt(100, 400);
+  const s1 = st.add({ k: 'seg', a: pt(250, 120), b: pt(550, 120) }, { hidden: true }).id;
+  const s2 = st.add({ k: 'seg', a: pt(250, 380), b: pt(550, 380) }, { hidden: true }).id;
+  const p1 = st.add({ k: 'onpath', path: s1, t: 0.2 }, { hidden: true }).id;
+  const p2 = st.add({ k: 'onpath', path: s2, t: 0.8 }, { hidden: true }).id;
+  const midSeg = st.add({ k: 'seg', a: a1, b: a2 }, { hidden: true }).id;
+  const mid = st.add({ k: 'mid', seg: midSeg });
+  const iterRel = st.add({ k: 'iterate', pre: [a1, a2], maps: [[p1, p2]], body: [midSeg, mid.id], depth: { fixed: 4 } });
+  const imgRel = st.add({ k: 'iterimg', src: mid.id, iter: iterRel.id });
+  const iterRnd = st.add({ k: 'iterate', pre: [a1, a2], maps: [[p1, p2]], body: [midSeg, mid.id], depth: { fixed: 4 }, random: true, salt: 12345 });
+  const imgRnd = st.add({ k: 'iterimg', src: mid.id, iter: iterRnd.id });
+  const res = evaluatePage(st.page);
+  const relPts = imagesOf(res, imgRel.id).map(s => s.k === 'pt' ? s.p : undefined);
+  const rndPts = imagesOf(res, imgRnd.id).map(s => s.k === 'pt' ? s.p : undefined);
+  expect(relPts).toEqual([{ x: 400, y: 250 }, { x: 400, y: 250 }, { x: 400, y: 250 }, { x: 400, y: 250 }]);
+  expect(rndPts[0]).toEqual({ x: 400, y: 250 });
+  expect(rndPts.slice(1).every(p => p && p.y === 250 && p.x >= 250 && p.x <= 550 && p.x !== 400)).toBe(true);
+});
+
+it('随机迭代按映射顺序抽样，初象取上一层的依赖点并共享重复目标的最后一次抽样', () => {
+  const st = new Store();
+  const point = (x: number) => st.add({ k: 'free', x, y: 120 }).id;
+  const a = point(20), b = point(1020), u = point(100), v = point(200), w = point(300);
+  const path = st.add({ k: 'seg', a, b }).id;
+  const self = st.add({ k: 'onpath', path, t: 0.5 }).id;
+  const external = st.add({ k: 'onpath', path, t: 0.25 }).id;
+  const bodyPath = st.add({ k: 'seg', a: self, b }).id;
+  const bodyPoint = st.add({ k: 'onpath', path: bodyPath, t: 0.25 }).id;
+  const iter = st.add({ k: 'iterate', pre: [self, u, v, w], maps: [[self, external, external, bodyPoint]],
+    body: [bodyPath, bodyPoint], depth: { fixed: 3 }, random: true, salt: 1 });
+  const ids = [self, u, v, w, bodyPoint].map(src => st.add({ k: 'iterimg', src, iter: iter.id }).id);
+  const doc = decodeGsp(encodeGsp(st.doc)).doc;
+  const results = evaluatePage(doc.pages[0]);
+  const expected = [
+    [533.8707, 967.6301, 514.7660], [270, 328.6337, 722.2311], [270, 328.6337, 722.2311],
+    [645, 793.7223, 979.4876], [793.7223, 979.4876, 711.6204],
+  ];
+  ids.forEach((id, i) => {
+    const pts = imagesOf(results, id);
+    expect(pts).toHaveLength(3);
+    pts.forEach((p, step) => expect(p.k === 'pt' && p.p.x).toBeCloseTo(expected[i][step], 3));
+  });
+});
+
+it('旧 .ngsp 重开和另存保留旧序列，新 .ngsp 保存原版序列', () => {
+  const st = new Store();
+  const a = st.add({ k: 'free', x: 0, y: 0 }).id;
+  const b = st.add({ k: 'free', x: 100, y: 0 }).id;
+  const path = st.add({ k: 'seg', a, b }).id;
+  const mapped = st.add({ k: 'onpath', path, t: 0.25 }).id;
+  const iter = st.add({ k: 'iterate', pre: [a], maps: [[mapped]], body: [], depth: { fixed: 2 }, random: true, salt: 1 }).id;
+  const img = st.add({ k: 'iterimg', src: a, iter }).id;
+  const old = decodeFile(new TextEncoder().encode(`NGSP1\n${JSON.stringify(st.doc)}`), '旧课件.ngsp').doc;
+  expect(old.pages[0].objects.find(o => o.id === iter)?.def).toMatchObject({ legacyRandom: true });
+  const legacy = decodeFile(encodeNgsp(old), '重开旧课件.ngsp').doc;
+  const current = decodeFile(encodeNgsp(st.doc), '新课件.ngsp').doc;
+  const legacyPoint = imagesOf(evaluatePage(legacy.pages[0]), img)[1];
+  const currentPoint = imagesOf(evaluatePage(current.pages[0]), img)[1];
+  expect(legacyPoint.k === 'pt' && legacyPoint.p.x).toBeCloseTo(62.7074, 3);
+  expect(currentPoint.k === 'pt' && currentPoint.p.x).toBeCloseTo(51.3871, 3);
+  expect(encodeFile(legacy, undefined)).toMatchObject({ ok: false, unsupported: ['迭代使用旧新版课件的随机序列'] });
+});
+
+it('随机多映射深度优先且每个状态依次向所有映射目标分配随机数', () => {
+  const st = new Store();
+  const onSegment = (y: number, t: number) => {
+    const a = st.add({ k: 'free', x: 20, y }).id;
+    const b = st.add({ k: 'free', x: 1020, y }).id;
+    const path = st.add({ k: 'seg', a, b }).id;
+    return st.add({ k: 'onpath', path, t }).id;
+  };
+  const a = onSegment(180, 0.25), b = onSegment(300, 0.5), c = onSegment(420, 0.65), d = onSegment(520, 0.75);
+  const iter = st.add({ k: 'iterate', pre: [a, b], maps: [[a, c], [d, b]], body: [], depth: { fixed: 2 },
+    finalOnly: true, random: true, salt: 1 });
+  const read = (src: number) => {
+    const img = st.add({ k: 'iterimg', iter: iter.id, src });
+    return imagesOf(st.results, img.id).map(p => p.k === 'pt' ? Math.round(p.p.x) : NaN);
+  };
+  expect(read(a)).toEqual([968, 515, 786, 843]);
+  expect(read(b)).toEqual([246, 410, 800, 335]);
 });
 
 describe.skipIf(!have)('迭代：原版采集的样本', () => {

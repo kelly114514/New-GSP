@@ -1,14 +1,14 @@
 /** 文件编解码：原版 .gsp（已用原版生成的样本核实的子集）与新版课件 .ngsp（完整、无损）。 */
 import { readRecords, type RecordEntry } from './records';
 import { buttonSize } from '../core/button';
-import { hasStructure, isPlainTextMarkup, readRichText, readRichTextRuns, readRichTextTree, type RichNode } from './richtext';
-import { legacyBitmap } from './bitmap';
+import { hasStructure, isCoordinateCacheMarkup, isPlainTextMarkup, isTableTextMarkup, readRichText, readRichTextRuns, readRichTextTree, type RichNode } from './richtext';
+import { bitmapPng, legacyBitmap } from './bitmap';
 import { ANIMATION_SPEED_FIELDS, animationSpeedFromFile, originalAnimationOptions } from './animation';
 import { fontRecord, originalFontName } from './fonts';
 import { compareContent, describeDifference, sourceSnapshot } from './semantic';
-import { type FuncForm, DEFAULT_DISPLAY, TEXT_CATS, TEXT_DEFAULTS, TEXT_REF, VALUE_DISPLAYS, defaultValueDisplay, type DisplayPrefs, type TextStyle, newDoc, emptyPage, defaultStyle, parentsOf, isArcDef, isCircleDef, isPointDef, isStraightDef, pageAutoSnap, pageDisplay, type Def, type Doc, type EmbeddedTool, type Id, type Obj, type Page, type Style } from '../core/model';
+import { type FuncForm, DEFAULT_DISPLAY, TEXT_CATS, TEXT_DEFAULTS, TEXT_REF, VALUE_DISPLAYS, baseGeometryDef, defaultValueDisplay, formatTableCell, type DisplayPrefs, type TextStyle, newDoc, emptyPage, defaultStyle, parentsOf, isArcDef, isCircleDef, isPointDef, isStraightDef, pageAutoSnap, pageDisplay, type Def, type Doc, type EmbeddedTool, type Id, type LabelFamily, type Obj, type Page, type Style, type TableCell, type TableTextCell } from '../core/model';
 import { CM, cmToPx, evalExpr, type Expr } from '../core/expr';
-import { evaluatePage, evaluateTargets, polygonEdgeAt, type Results } from '../core/engine';
+import { BISECTOR_PARAMETER_SCALE, evaluatePage, evaluateTargets, polygonEdgeAt, tableCellOf, type Results } from '../core/engine';
 import { imageBox, imageCorners, type Affine } from '../core/image';
 import { isExternalActionUrl, legacyHelpTopic } from '../core/link';
 import { toolGivenSlot } from '../core/tooling';
@@ -20,6 +20,18 @@ export interface Source { kind: 'gsp' | 'ngsp' | 'new'; bytes?: Uint8Array; prot
 export type EncodeResult = { ok: true; bytes: Uint8Array; source: Source; ext: 'gsp' | 'ngsp'; notes?: string[] } | { ok: false; reason: string; unsupported: string[] };
 
 const NGSP_MAGIC = 'NGSP1\n';
+const LABEL_FAMILIES: Partial<Record<number, LabelFamily>> = { 2402: 'straight', 2403: 'circle', 2405: 'disk', 2406: 'locus', 2412: 'arc', 2413: 'sector' };
+const LABEL_COUNT_TAGS = [2401, ...Object.keys(LABEL_FAMILIES).map(Number)];
+const labelCount = (page: Page, tag: number) => {
+  const family = LABEL_FAMILIES[tag];
+  return tag === 2401 ? page.labelCounter : family ? page.labelCounters?.[family] ?? 0 : 0;
+};
+function writeLabelCount(view: DataView, offset: number, tag: number, count: number) {
+  if (tag === 2401 || tag === 2402) {
+    view.setUint16(offset, count % 26, true);
+    view.setUint16(offset + 2, Math.floor(count / 26), true);
+  } else view.setUint16(offset + 2, count + 1, true);
+}
 const enc = new TextEncoder(), dec = new TextDecoder('utf-8');
 const gbk = new TextDecoder('gbk');
 /** 老工具混用 UTF-8 与简体中文代码页；先严格解 UTF-8，失败才按 GBK 解，原始工具段仍原样保留。 */
@@ -100,12 +112,22 @@ function axisStyle(hdr: Uint8Array, o: Obj) {
   hdr[11] = o.style.pointSize;
 }
 function parentsRec(ids: number[]): Uint8Array { const b = new Buf(4 + ids.length * 4); b.u32(ids.length); ids.forEach(i => b.u32(i)); return b.b; }
-function labelRec(text: string, visible: boolean, atPoint: boolean, custom = false, at?: { dx?: number; dy?: number; point?: boolean }): [Uint8Array, Uint8Array] {
+function labelRec(text: string, visible: boolean, atPoint: boolean, custom = false, at?: { dx?: number; dy?: number; point?: boolean; region?: 'circle-int' | 'arc-int' }): [Uint8Array, Uint8Array] {
   const t = enc.encode(text);
-  const b = new Buf((25 + t.length + 1) & ~1); b.u16(6).u16(visible ? 1 : 0).u16(custom ? 1 : 0).i16(at?.dx !== undefined ? at.dx + 2 : atPoint || at?.point ? 8 : -5).i16(at?.dy !== undefined ? at.dy - 1 : 5);   // 全库各类点的标签偏移默认都是 (8, 5)
-  b.o = 12; if (!atPoint) b.f64(0.25);
+  const dx = at?.region === 'circle-int' ? -13 : at?.region === 'arc-int' ? -33 : atPoint || at?.point ? 8 : -5;
+  const dy = at?.region === 'circle-int' ? -34 : at?.region === 'arc-int' ? -8 : 5;
+  const b = new Buf((25 + t.length + 1) & ~1);
+  b.u16(6).u16(visible ? 1 : 0).u16(custom ? 1 : 0).i16(at?.dx !== undefined ? at.dx + 2 : dx).i16(at?.dy !== undefined ? at.dy - 1 : dy);
+  if (at?.region) { b.o = 14; b.f64(at.region === 'circle-int' ? Math.PI / 2 : 0.25); }
+  else if (!atPoint) { b.o = 12; b.f64(0.25); }
   b.o = 22; b.u16(t.length); b.b.set(t, 24);
   return [b.b, new Uint8Array(2)];
+}
+function geometryLabelRecord(o: Obj): Uint8Array {
+  const { k } = o.def;
+  const pointLabel = k === 'free' || k === 'onpath' || k === 'mid' || k === 'inter';
+  const region = k === 'circle-int' || k === 'arc-int' ? k : undefined;
+  return labelRec(o.label!, o.labelShown, pointLabel, !!o.toolLabel, { dx: o.labelDx, dy: o.labelDy, point: isPointDef(o.def), region })[0];
 }
 /** 度量和计算的名字：2005 夹在数值记录和 2008 之间（全库 2005 的位置、长度和标志位统计，样本 99table.gsp、example-36.gsp）。
  * 记录首个 u16 在原版文件里 6、7 都出现（同样的标志位下两种都有），读取时不用它，这里沿用函数的 6。 */
@@ -135,12 +157,17 @@ function numTokens(v: number, unit?: 'angle' | 'distance' | 'none', scientific =
   const t: number[] = [];
   if (!Number.isFinite(v)) throw new Unsupported('非有限数值');
   if (v < 0) t.push(0x1001);
-  const [mantissa, exponent] = String(Number(Math.abs(v).toPrecision(12))).split('e');
-  if (exponent !== undefined && !scientific) throw new Unsupported('科学计数法的数值');
-  for (const ch of mantissa) t.push(ch === '.' ? 0x0a : ch.charCodeAt(0) - 48);
+  const [mantissa, exponent] = String(Math.abs(v)).split('e');
+  const exp = Number(exponent);
+  let literal = mantissa;
+  // 原版计算把小常量保存成连续的十进制数字，不能改写成会改变表达式结构的乘方。
+  if (exponent !== undefined && !scientific) {
+    const digits = mantissa.replace('.', '');
+    literal = exp < 0 ? '0.' + '0'.repeat(-exp - 1) + digits : digits + '0'.repeat(exp + 1 - digits.length);
+  }
+  for (const ch of literal) t.push(ch === '.' ? 0x0a : ch.charCodeAt(0) - 48);
   if (unit && unit !== 'none') t.push(UNIT_TOKEN[unit]);
-  if (exponent !== undefined) {
-    const exp = Number(exponent);
+  if (exponent !== undefined && scientific) {
     const decoded = Number(mantissa) * Math.pow(10, exp);
     if (!Number.isFinite(decoded) || Math.abs(decoded / Math.abs(v) - 1) > 1e-11) throw new Unsupported('科学计数法的数值超出可写精度');
     t.push(OPS['*'], 1, 0, OPS['^'], ...numTokens(exp));
@@ -229,12 +256,37 @@ function rec1300(bytes: Uint8Array, w: number, h: number): Uint8Array {
   const n = (8 + bytes.length + 1) & ~1, b = new Uint8Array(n), v = new DataView(b.buffer); v.setUint32(0, w, true); v.setUint32(4, h, true); b.set(bytes, 8); return b;
 }
 
+/** 只在写出 PNG 的路径替换旧 BMP 数据。来源课件及 .ngsp 的模型保留 BMP。 */
+function bitmapImagesForGsp(doc: Doc, readBack?: Doc): Doc {
+  const converted = new Map<string, string>();
+  const pages = doc.pages.map((page, pi) => {
+    if (!page.objects.some(o => o.def.k === 'image' && o.def.mime === 'image/bmp')) return page;
+    const objects = page.objects.map((o, i) => {
+      if (o.def.k !== 'image' || o.def.mime !== 'image/bmp') return o;
+      const stored = readBack?.pages[pi]?.objects[i]?.def;
+      if (readBack && (stored?.k !== 'image' || stored.mime !== 'image/png')) return o;
+      const transparentWhite = (o.src as { whiteBitmapKey?: true } | undefined)?.whiteBitmapKey === true;
+      const key = `${Number(transparentWhite)}:${o.def.data}`;
+      let data = converted.get(key);
+      if (data === undefined) {
+        const png = bitmapPng(b64ToBytes(o.def.data), transparentWhite);
+        if (!png) throw new Unsupported('旧位图不是可无损转换的 24/32 位无压缩 BMP');
+        data = bytesToB64(png);
+        converted.set(key, data);
+      }
+      return { ...o, def: { ...o.def, mime: 'image/png', data } };
+    });
+    return { ...page, objects };
+  });
+  return converted.size ? { ...doc, pages } : doc;
+}
+
 // ---- 方程度量（2300 富文本）----
 type Eq = { kind: 'line'; vertical: boolean; m: number; b: number; x: number } | { kind: 'circle'; cx: number; cy: number; r: number };
 const runT = (t: string) => `<T${enc.encode(t).length.toString(16).toUpperCase()}x${t}>`;
 /** 已观察到替换或仍需复测的字体名，继续提示转存新版格式。 */
 function requireOriginalFont(name: string): string {
-  if (!name.trim() || name.includes('\0') || name.trim().toLowerCase() === 'arial narrow') {
+  if (!name.trim() || name.includes('\0') || ['arial narrow', '方正姚体'].includes(name.trim().toLowerCase())) {
     throw new Unsupported(`原版不能保留字体 ${name}`);
   }
   return originalFontName(name);
@@ -246,8 +298,7 @@ function richFonts(node: RichNode): string[] {
     case 'paren': return [node.font.name, ...richFonts(node.body)];
     case 'row': case 'col': return node.items.flatMap(richFonts);
     case 'frac': return [...richFonts(node.num), ...richFonts(node.den)];
-    case 'sup': return [...richFonts(node.base), ...richFonts(node.exp)];
-    case 'sub': return [...richFonts(node.base), ...richFonts(node.sub)];
+    case 'sup': case 'sub': return [...(node.font ? [node.font.name] : []), ...richFonts(node.base), ...richFonts(node.t === 'sup' ? node.exp : node.sub)];
     case 'root': return richFonts(node.body);
   }
 }
@@ -282,13 +333,20 @@ function richTextMarkup(d: Extract<Def, { k: 'text' }>, fonts: string[]): string
     switch (node.t) {
       case 'run': return style(node.font, runT(node.text));
       case 'ref': return style(node.font, ref(node.index, node.mode));
-      case 'row': return `<H${node.items.map(tree).join('')}>`;
+      // 原版读取空的水平容器 <H> 时会退出，空文字占位可保留公式的空操作数。
+      case 'row': return node.items.length ? `<H${node.items.map(tree).join('')}>` : EMPTY_RUN;
       case 'col': return `<VL${node.items.map(tree).join('')}>`;
       case 'frac': return `</${tree(node.num)}${tree(node.den)}>`;
-      case 'sup': return `<+${tree(node.base)}${tree(node.exp)}>`;
-      case 'sub': return `<-${tree(node.base)}${tree(node.sub)}>`;
+      case 'sup': case 'sub': {
+        const markup = node.t === 'sup' ? `<+${tree(node.base)}${tree(node.exp)}>` : `<-${tree(node.base)}${tree(node.sub)}>`;
+        return node.font ? style(node.font, markup) : markup;
+      }
       case 'root': return `<R${tree(node.body)}>`;
-      case 'paren': return style(node.font, `<(${tree(node.body)}>`);
+      case 'paren': {
+        if (!node.vector) return style(node.font, `<(${tree(node.body)}>`);
+        const items = node.body.t === 'row' ? node.body.items : [node.body];
+        return style(node.font, `<{<VL${items.map(tree).join('')}>>`);
+      }
     }
   };
   if (d.math && d.mathText === d.text) return style(d.font, tree(d.math));
@@ -298,7 +356,7 @@ function richTextMarkup(d: Extract<Def, { k: 'text' }>, fonts: string[]): string
     const pieces = run.text.split('\n');
     pieces.forEach((piece, i) => { if (i) lines.push(''); if (piece) lines[lines.length - 1] += style(run.font, contents(piece)); });
   }
-  return style(d.font, `<VL${lines.map(line => `<H${line}>`).join('')}>`);
+  return style(d.font, `<VL${lines.map(line => `<H${line || EMPTY_RUN}>`).join('')}>`);
 }
 const EMPTY_RUN = "<T''>";
 const fix2 = (v: number) => Math.max(0, Math.abs(v) - 1e-9).toFixed(2);   // 恰在 .xx5 的值原版（样本 4.445 → 4.44）按舍去处理
@@ -308,6 +366,25 @@ const dashTerm = (v: number) => ` ${v < 0 ? '–' : '+'} ${fix2(v)}`;
 function rich2300(text: string, at?: { x: number; y: number }): Uint8Array {
   const tb = enc.encode(text), field = (18 + tb.length + 1 + 1) & ~1, recLen = (18 + tb.length + 1 + 3) & ~3;
   const t = new Buf(recLen); t.u32(0x8fc).u32(field).u32(4).u16(at ? fpx(at.x) : 10).u16(at ? fpx(at.y) : 5).u16(tb.length); t.b.set(tb, 18); return t.b;
+}
+
+interface CoordinateSource { coordinateCache?: string | null }
+interface PictureLayerSource { pictureLayer?: number }
+interface AxisSource { axisRole?: 'axisX' | 'axisY'; axisPi?: boolean }
+
+function pictureLayerOf(o: Obj | undefined): number | undefined {
+  return (o?.src as PictureLayerSource | undefined)?.pictureLayer;
+}
+
+function readCoordinateCache(data: Uint8Array): string | null {
+  if (data.length < 20) return null;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const end = 18 + view.getUint16(16, true);
+  if (view.getUint32(0, true) !== 2300 || view.getUint32(8, true) !== 4 || data[end] !== 0) return null;
+  const bytes = data.subarray(18, end);
+  if (!bytes.length || !isCoordinateCacheMarkup(bytes)) return null;
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { return null; }
 }
 /** 方程度量的标记文本。原版样本：直线 3 种形式（斜截式、x = 常数、y = 常数），圆 5 种形式；当前适用的形式序号写在最外层 <?N，不适用的形式里数值位置是 <T''>。圆只有一般形式有样本，其余四种按样本的结构推出。 */
 function equationMarkup(name: string, eq: Eq): string {
@@ -366,33 +443,18 @@ function underlyingDef(cx: Ctx, def: Def): Def {
   return def;
 }
 
-/** 已着色或变换的对象按最初的几何原象分类。 */
-function baseGeometryDef(cx: Ctx, def: Def): Def {
-  const visited = new Set<Id>();
-  while (def.k === 'colorize' || def.k === 'translate' || def.k === 'rotate' || def.k === 'dilate' || def.k === 'reflect') {
-    const id = def.src;
-    if (visited.has(id)) break;
-    visited.add(id);
-    const src = cx.page.objects.find(x => x.id === id);
-    if (!src) break;
-    def = src.def;
-  }
-  return def;
-}
-
 /** 变换得到的对象在文件里的类别/类型/样式种类：与原象相同（样本：线段→线段 2/14，圆→圆 3/28，三角形内部→4/52 …）；认不出的原象拒绝写出。 */
 function transformClass(cx: Ctx, srcId: Id): { cat: number; kind: number; mode: 'point' | 'line' | 'region' | 'plain' } {
   const src = cx.page.objects.find(x => x.id === srcId);
-  const d = src ? baseGeometryDef(cx, src.def) : undefined;
+  const d = src ? baseGeometryDef(cx.page, src.def) : undefined;
   if (!d) throw new Unsupported('变换的原象不存在');
   if (isPointDef(d)) return { cat: 1, kind: 4, mode: 'point' };
   switch (d.k) {
     case 'image': return { cat: 16, kind: d.drawing ? 98 : 78, mode: 'plain' };
+    case 'image-clip': return { cat: 16, kind: 78, mode: 'plain' };
     case 'seg': return { cat: 2, kind: 14, mode: 'line' };
     case 'ray': return { cat: 2, kind: 13, mode: 'line' };
-    case 'line': return { cat: 2, kind: 12, mode: 'line' };
-    case 'parallel': return { cat: 2, kind: 46, mode: 'line' };
-    case 'perp': return { cat: 2, kind: 47, mode: 'line' };
+    case 'line': case 'parallel': case 'perp': return { cat: 2, kind: 12, mode: 'line' };
     case 'bisect': return { cat: 2, kind: 13, mode: 'line' }; // 变换后的角平分线是射线类型
     case 'circle': case 'circle-seg': return { cat: 3, kind: 28, mode: 'line' };
     case 'arc-circle': case 'arc3': case 'arc-center': return { cat: 12, kind: 67, mode: 'line' };
@@ -422,16 +484,28 @@ type AnimateButton = Extract<import('../core/model').ButtonAction, { type: 'anim
 function animationRecord(action: AnimateButton): Uint8Array {
   const flags = { forward: 0, backward: 1, bounce: 2, random: 3 }[action.direction] << 12;
   const speed = typeof action.speed === 'number' ? action.speed : ANIMATION_SPEED_FIELDS[action.speed];
-  const record = new Buf(36);
+  const count = Math.max(1, action.targets.length);
+  const record = new Buf(4 + 32 * count);
   record.u16(62);
-  record.v.setFloat32(20, 25600, true);
+  for (let i = 0; i < count; i++) record.v.setFloat32(4 + 32 * i + 16, 25600, true);
   if (action.gspOptions) {
     const source = originalAnimationOptions(action.gspOptions);
     if (!source) throw new Unsupported('动画按钮的原版记录不完整');
-    record.b.set(source);
+    if (source.length === 36) {
+      for (let i = 0; i < count; i++) record.b.set(source.subarray(4, 36), 4 + 32 * i);
+    } else if (source.length === 4 + 32 * count) {
+      record.b.set(source);
+    } else {
+      throw new Unsupported('动画按钮的原版记录不完整');
+    }
   }
-  record.v.setUint16(6, (record.v.getUint16(6, true) & ~0xb000) | flags | (action.once ? 0x8000 : 0), true);
-  record.v.setFloat32(8, speed, true);
+  for (let i = 0; i < count; i++) {
+    const base = 4 + 32 * i;
+    if (i === 0 || record.v.getFloat32(base + 4, true) === 0) {
+      record.v.setUint16(base + 2, (record.v.getUint16(base + 2, true) & ~0xb000) | flags | (action.once ? 0x8000 : 0), true);
+      record.v.setFloat32(base + 4, speed, true);
+    }
+  }
   return record.b;
 }
 
@@ -465,16 +539,15 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       }
       else if (pd.k === 'seg' || pd.k === 'ray' || pd.k === 'line') { b = new Buf(12); b.u16(15).u16(PATH_TYPE[pd.k]).f64(d.t); }
       else if (path.def.k === 'bisect') {
-        let px = d.t;
-        if (!d.abs) {
-          const shp = cx.results.get(path.id)?.shape;
-          if (shp?.k !== 'line') throw new Unsupported('角平分线上的点（角平分线无定义）');
-          px *= Math.hypot(shp.s.b.x - shp.s.a.x, shp.s.b.y - shp.s.a.y);
-        }
-        b = new Buf(12); b.u16(15).u16(44).f64(px / BISECTOR_PX);
+        if (d.abs) throw new Unsupported('角平分线上按固定像素距离的点');
+        b = new Buf(12); b.u16(15).u16(44).f64(d.t / BISECTOR_PARAMETER_SCALE);
       }
       else if (pd.k === 'perp' || pd.k === 'parallel') {
-        if (path.def.k !== pd.k) throw new Unsupported('变换得到的垂线/平行线上的点（参数单位未验证）');
+        if (path.def.k !== pd.k) {
+          if (d.abs) throw new Unsupported('变换得到的垂线/平行线上的点（绝对距离尚未验证）');
+          b = new Buf(12); b.u16(15).u16(PATH_TYPE.line).f64(d.t);
+          rec3 = b.b; break;
+        }
         // 参照线是坐标轴时单位是 200 页面像素，否则是参照线两个定义点的向量。
         const ref = cx.page.objects.find(x => x.id === pd.line);
         const refRole = ref?.def.k === 'axis-line' ? (ref.def.axis === 'y' ? 'axisY' : 'axisX') : cx.sysRole.get(pd.line)?.role;
@@ -508,7 +581,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     case 'inter': {
       const aDef = need(cx.page.objects.find(x => x.id === d.a), '交点缺少父对象').def;
       const bDef = need(cx.page.objects.find(x => x.id === d.b), '交点缺少父对象').def;
-      const A = baseGeometryDef(cx, aDef), B = baseGeometryDef(cx, bDef);
+      const A = baseGeometryDef(cx.page, aDef), B = baseGeometryDef(cx.page, bDef);
       const isRound = (def: Def) => isCircleDef(def) || isArcDef(def);
       const nC = Number(isRound(A)) + Number(isRound(B));
       const isPaths = (def: Def) => def.k === 'locus' || def.k === 'plot' || def.k === 'pcurve';
@@ -659,14 +732,21 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     }
     case 'measure': {
       if (d.m === 'coords') {
-        const pt = cx.page.objects.find(x => x.id === d.refs[0]), sh = cx.results.get(o.id)?.shape as { x?: number; y?: number } | undefined;
-        if (!pt || sh?.x === undefined || sh?.y === undefined) throw new Unsupported('坐标度量（无数值）');
-        const run = (t: string) => `<T${enc.encode(t).length.toString(16).toUpperCase()}x${t}>`;
-        const text = `<?1<H<?1<H<SS2${run(pt.label ?? 'A')}>${run(': ')}>>${run('(')}${run(sh.x.toFixed(2))}${run(', ')}${run(sh.y.toFixed(2))}${run(')')}>>`;
-        const tb = enc.encode(text), field = (18 + tb.length + 1 + 1) & ~1, recLen = (18 + tb.length + 1 + 3) & ~3;
-        const t = new Buf(recLen); t.u32(0x8fc).u32(field).u32(4).u16(o.at ? fpx(o.at.x) : 10).u16(o.at ? fpx(o.at.y) : 5).u16(tb.length); t.b.set(tb, 18);
+        const pt = need(cx.page.objects.find(x => x.id === d.refs[0]), '坐标度量缺少父点');
+        const shape = cx.results.get(o.id)?.shape;
+        let text: string;
+        if (shape?.k === 'coords') {
+          text = `<?1<H<?1<H<SS2${runT(pt.label ?? 'A')}>${runT(': ')}>>${runT('(')}${runT(shape.x.toFixed(2))}${runT(', ')}${runT(shape.y.toFixed(2))}${runT(')')}>>`;
+        } else {
+          const cache = (o.src as CoordinateSource | undefined)?.coordinateCache;
+          if (cache !== undefined) {
+            const bytes = typeof cache === 'string' ? enc.encode(cache) : undefined;
+            if (!bytes?.length || bytes.length > 0xffff || !isCoordinateCacheMarkup(bytes)) throw new Unsupported('坐标度量的来源缓存尚不能完整写回');
+          }
+          text = cache ?? EMPTY_RUN;
+        }
         hdr = header(49, 0, 34, o, 'plain'); parents = d.refs.map(ix);
-        tail = [[2300, t.b], [2008, new Buf(2).u16(++cx.measureCount).b]]; label = false; break;
+        tail = [[2300, rich2300(text, o.at)], ...valueLabel(o), [2008, new Buf(2).u16(++cx.measureCount).b]]; label = false; break;
       }
       if (d.m === 'equation') {
         const sp = cx.page.objects.find(x => x.id === d.refs[0]), eq = (cx.results.get(o.id)?.shape as { eq?: Eq } | undefined)?.eq;
@@ -683,7 +763,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     case 'param': {
       const kind = d.unit === 'angle' ? 81 : d.unit === 'distance' ? 80 : 79;
       hdr = header(0, 11, kind, o, 'plain');
-      const [l5, l8] = labelRec(d.name, false, true); const lb = new Uint8Array(l5); new DataView(lb.buffer).setUint16(0, 7, true);
+      const [l5, l8] = labelRec(d.name, false, true, !!o.toolLabel); const lb = new Uint8Array(l5); new DataView(lb.buffer).setUint16(0, 7, true);
       tail = [[2311, record2311('param', numTokens(d.value, d.unit, true), { plain: !d.showEdit, decimals: objectPrecision(cx, o, d.unit), unit: d.unit })], [2005, lb], [2008, l8], [2211, rect2211(o.at ?? { x: 10, y: 5 }, 54, 31)]];
       label = false; break;
     }
@@ -693,12 +773,14 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       const refs = parentsOf(d), isFn = d.k === 'func';
       const result = cx.results.get(o.id)?.shape;
       const u = result?.k === 'num' ? result.q.u : d.k === 'calc' ? d.unit : undefined;
-      const calcKind = u === 'distance' ? 48 : u === 'angle' ? 49 : 51;     // 计算结果的单位决定类型号
-      hdr = header(refs.length ? 48 : 0, 11, isFn ? 57 : calcKind, o, 'plain'); parents = refs.length ? refs.map(ix) : undefined;
+      // 原版另存保留带引用计算（方法 48）的类型号；无引用常量计算按实际结果分类。
+      const storedUnit = d.k === 'calc' && refs.length ? d.unit : u;
+      const calcKind = storedUnit === 'distance' ? 48 : storedUnit === 'angle' ? 49 : 51;
+      hdr = header(refs.length ? (isFn ? 71 : 48) : 0, 11, isFn ? 57 : calcKind, o, 'plain'); parents = refs.length ? refs.map(ix) : undefined;
       const toks = exprTokens(d.expr, id => need(refs.indexOf(id) < 0 ? undefined : refs.indexOf(id), '表达式引用'));
       tail = [[2311, record2311(isFn ? 'func' : 'calc', toks, { refs: refs.length > 0, decimals: isFn ? undefined : objectPrecision(cx, o, u ?? d.unit), valueDisplay: isFn ? undefined : valueDisplayCode(o), at: o.at, form: isFn ? d.form : undefined })]];
       if (!isFn) tail.push(...valueLabel(o), [2008, new Buf(2).u16(cx.measureCount++).b]);
-      if (isFn) { const [l5, l8] = labelRec(d.name, false, true); const lb = new Uint8Array(l5); new DataView(lb.buffer).setUint16(0, 6, true); tail.push([2005, lb], [2008, l8]); }
+      if (isFn) { const [l5, l8] = labelRec(d.name, false, true, !!o.toolLabel); const lb = new Uint8Array(l5); new DataView(lb.buffer).setUint16(0, 6, true); tail.push([2005, lb], [2008, l8]); }
       if (refs.length === 0) tail.push([2211, rect2211(o.at ?? { x: 10, y: 5 })]);   // 带引用的计算不写位置记录（原版会因此拒绝文件）
       label = false; break;
     }
@@ -773,7 +855,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
             at = match.index + match[0].length;
           }
           if (at < line.length) content += runT(line.slice(at));
-          return `<H${content}>`;
+          return `<H${content || EMPTY_RUN}>`;
         }).join('');
         const markup = rich ?? `<S${attrs}<VL${runs}>>`, mb = enc.encode(markup);
         hdr = header(d.anchor === undefined ? 73 : 90, 0, 59, o, 'plain'); hdr.set(hex(/^#[0-9a-f]{6}$/i.test(d.font.color) ? d.font.color : '#000000'), 12); parents = [...(d.anchor === undefined ? [] : [ix(d.anchor)]), ...(d.refs ?? []).map(ix)];
@@ -841,23 +923,50 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     case 'table': {
       if (d.cols.length < 1) throw new Unsupported('空表格');
       const cols = d.cols.map(id => {
-        const obj = cx.page.objects.find(x => x.id === id), shape = cx.results.get(id)?.shape;
-        if (!obj || shape?.k !== 'num' || !Number.isFinite(shape.q.v) || !['measure', 'calc', 'param'].includes(obj.def.k)) throw new Unsupported('表格的列不是可写入的数值');
-        const unit = shape.q.u;
-        if (unit === 'angle' && cx.display.angleUnit !== 'deg' || unit === 'distance' && cx.display.distUnit !== 'cm') throw new Unsupported('表格的数值单位尚待原版验证');
-        return { obj, unit, live: shape.q.v, precision: Math.min(100, objectPrecision(cx, obj, unit)) };
+        const obj = cx.page.objects.find(x => x.id === id), result = cx.results.get(id), shape = result?.shape;
+        if (obj?.def.k === 'text' && o.hidden) return { obj, unit: 'text' as const, live: 'undefined' as const, precision: 0 };
+        if (obj?.def.k === 'measure' && obj.def.m === 'coords' && shape?.k === 'coords' && Number.isFinite(shape.x) && Number.isFinite(shape.y)) {
+          return { obj, unit: 'coords' as const, live: [shape.x, shape.y] as TableCell, precision: Math.min(100, objectPrecision(cx, obj)) };
+        }
+        const value = obj?.def;
+        if (!obj || (value?.k !== 'measure' && value?.k !== 'calc' && value?.k !== 'param') ||
+          (shape?.k !== 'num' && !(value.k === 'calc' && result?.status === 'undefined'))) throw new Unsupported('表格的列不是可写入的数值');
+        const unit = shape?.k === 'num' ? shape.q.u : value.k === 'calc' ? value.unit : 'none';
+        if (unit === 'angle' && cx.display.angleUnit === 'rad' || unit === 'distance' && cx.display.distUnit !== 'cm') throw new Unsupported('表格的数值单位尚待原版验证');
+        const precision = Math.min(100, objectPrecision(cx, obj, unit));
+        return { obj, unit, live: tableCellOf(shape, precision), precision };
       });
-      if (d.rows.some(row => row.length !== cols.length || row.some(v => !Number.isFinite(v)))) throw new Unsupported('表格包含无法写入的单元格');
+      const invalidCell = (v: TableCell, i: number) => {
+        if (cols[i].unit === 'text') return !v || typeof v !== 'object' || Array.isArray(v);
+        if (cols[i].unit === 'coords') return !Array.isArray(v) || v.length !== 2 || v.some(n => !Number.isFinite(n));
+        return !Number.isFinite(v) && v !== 'undefined' && v !== 'positive-infinity' && v !== 'negative-infinity';
+      };
+      if (d.rows.some(row => row.length !== cols.length || row.some(invalidCell))) throw new Unsupported('表格包含无法写入的单元格');
       const last = d.rows.at(-1);
-      if (last && cols.some(({ live, precision }, i) => Number(live.toFixed(precision)) !== Number(last[i].toFixed(precision)))) {
+      // 原版另存时只重算可见表格的最后一行，隐藏表格仍写缓存。
+      if (!o.hidden && last && cols.some(({ live, precision }, i) => {
+        const rounded = (v: number) => String(Number(v.toFixed(precision)));
+        return formatTableCell(live, rounded) !== formatTableCell(last[i], rounded);
+      })) {
         throw new Unsupported('原版会重算与当前列值不同的表格最后一行');
       }
       const run = (t: string) => `<T${enc.encode(t).length.toString(16).toUpperCase()}x${t}>`;
-      // 原版另存会用当前列值重算最后一行。历史值不能伪装成当前值。
+      const textMarkup = (cell: TableCell | null | undefined) => {
+        if (cell && typeof cell === 'object' && !Array.isArray(cell) && typeof cell.markup === 'string' && typeof cell.text === 'string' &&
+            readTableText(enc.encode(cell.markup))?.text === cell.text) return cell.markup;
+        throw new Unsupported('表格包含无法写入的说明文字');
+      };
       // 2317 正文是 (列数+2) 个 '0'，各列表头，然后每行 '0' + 各列的值。
-      const heads = cols.map(({ obj }) => `<H<SS2${run(' ')}><SO2<SS2${run(measureTitle(cx.page, cx.results, obj))}>>>`).join('');
+      const heads = cols.map(({ obj, unit }, i) => unit === 'text' ? textMarkup(d.textHeaders?.[i])
+        : `<H<SS2${run(' ')}><SO2<SS2${run(measureTitle(cx.page, cx.results, obj))}>>>`).join('');
       const text = '0'.repeat(cols.length + 2) + heads + d.rows.map(row => '0' + cols.map(({ unit, precision }, i) => {
-        const value = run(row[i].toFixed(precision).replace(/^-/, '–'));
+        const field = (v: number) => run(v.toFixed(precision).replace(/^-/, '–'));
+        const cell = row[i];
+        if (unit === 'text') return textMarkup(cell);
+        if (Array.isArray(cell)) return `<H<0>${run('(')}${field(cell[0])}${run(', ')}${field(cell[1])}${run(')')}>`;
+        if (typeof cell === 'string') return run(formatTableCell(cell, String));
+        if (typeof cell !== 'number') throw new Unsupported('表格包含无法写入的单元格');
+        const value = field(cell);
         if (unit === 'angle') return `<H<H${value}><!B0>>`;
         if (unit === 'distance') return `<H<H${value}>${run('厘米')}>`;
         return `<H${value}>`;
@@ -865,7 +974,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       const tb = enc.encode(text), total = (28 + tb.length + 3) & ~3;
       const t = new Buf(total); t.u32(0x90d).u32(total).u32(0x10).u16(fpx(o.at?.x ?? 10)).u16(fpx(o.at?.y ?? 34)).u16(d.rows.length + 2).u16(cols.length + 1).u16(1); t.b.set(tb, 28);
       hdr = header(91, 17, 83, o, 'plain'); parents = d.cols.map(ix);
-      tail = [[2317, t.b], [2008, new Buf(2).u16(++cx.measureCount).b]]; label = false; break;
+      tail = [[2317, t.b], ...valueLabel(o), [2008, new Buf(2).u16(++cx.measureCount).b]]; label = false; break;
     }
     case 'angle-mark': {
       const a = d.appearance;
@@ -887,14 +996,15 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     case 'locus': {
       // 轨迹（真实鼠标采集）：父对象 = [被驱动点, 路径, 驱动点, …驱动点到被驱动点之间依赖链上的对象（含被驱动点）]
       const drv = cx.page.objects.find(x => x.id === d.driver);
-      if (!drv || (d.parameter ? drv.def.k !== 'param' || d.path !== undefined : !isPointDef(baseGeometryDef(cx, drv.def)))) throw new Unsupported('轨迹驱动对象');
+      if (!drv || (d.parameter ? drv.def.k !== 'param' || d.path !== undefined : !isPointDef(baseGeometryDef(cx.page, drv.def)))) throw new Unsupported('轨迹驱动对象');
       const pathId = d.parameter ? undefined : d.path ?? (drv.def.k === 'onpath' ? drv.def.path : undefined);
       if (!d.parameter && pathId === undefined) throw new Unsupported('轨迹缺少采样路径');
       const out = cx.page.objects.find(x => x.id === d.out);
       if (!out) throw new Unsupported('轨迹的被驱动对象不存在');
-      const source = baseGeometryDef(cx, out.def);
+      const source = baseGeometryDef(cx.page, out.def);
       const point = isPointDef(source);
-      if (!d.parameter && !point && !['seg', 'ray', 'line', 'parallel', 'perp', 'bisect', 'circle', 'circle-seg', 'arc-circle', 'arc-center', 'arc3', 'poly', 'circle-int', 'arc-int', 'locus', 'plot', 'pcurve', 'iterimg'].includes(source.k)) throw new Unsupported('轨迹对象类型');
+      const image = !d.colored && source.k === 'image';
+      if (!d.parameter && !point && !image && !['seg', 'ray', 'line', 'parallel', 'perp', 'bisect', 'circle', 'circle-seg', 'arc-circle', 'arc-center', 'arc3', 'poly', 'circle-int', 'arc-int', 'locus', 'plot', 'pcurve', 'iterimg'].includes(source.k)) throw new Unsupported('轨迹对象类型');
       const ids = new Set<Id>([d.driver]), order = cx.page.objects.map(x => x.id);
       const chain = order.filter(id => { if (id === d.driver) return false; const ob = cx.page.objects.find(x => x.id === id)!; return parentsOf(ob.def).some(pp => ids.has(pp)) && (ids.add(id), true); });
       const needed = new Set<Id>([d.out]); for (let i = chain.length - 1; i >= 0; i--) { if (needed.has(chain[i])) for (const pp of parentsOf(cx.page.objects.find(x => x.id === chain[i])!.def)) needed.add(pp); }
@@ -911,12 +1021,15 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       }
       const pathShape = cx.results.get(pathId!)?.shape;
       const pathObj = need(cx.page.objects.find(x => x.id === pathId), '轨迹的采样路径不存在');
-      const pathDef = baseGeometryDef(cx, pathObj.def);
+      const pathDef = baseGeometryDef(cx.page, pathObj.def);
       const circlePath = pathShape?.k === 'circle' || pathShape?.k === 'disk' || (!pathShape && ['circle', 'circle-seg', 'circle-int'].includes(pathDef.k));
       const range: [number, number] = d.pathRange ?? (circlePath ? [0, Math.PI * 2] : [0, 1]);
       hdr = d.colored ? header(102, 6, 90, o, 'line') : header(35, 6, point ? 42 : 43, o, 'line');
       parents = [ix(d.out), ix(pathId!), ix(d.driver), ...used.map(ix)];
-      const b = new Buf(40); b.f64(range[0]).f64(range[1]).u32(Math.max(2, Math.round(d.samples))).u32(used.length).u32(0).u32(0).u32(1).u32(0);
+      // 依赖链长度已写入 2002。原版方法 35 和 102 的 2306 在偏移 20 使用固定标志 4。
+      const samples = image ? d.samples : Math.max(2, Math.round(d.samples));
+      if (image && (!Number.isInteger(samples) || samples < 0 || samples > 0xffffffff)) throw new Unsupported('图片轨迹采样数');
+      const b = new Buf(40); b.f64(range[0]).f64(range[1]).u32(samples).u32(4).u32(0).u32(0).u32(1).u32(0);
       rec3 = undefined; tail = [[2306, b.b], ...nameRecs(o)]; label = false; break;
     }
     case 'picfunc': {
@@ -959,6 +1072,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     }
     case 'iterate': {
       if (!d.maps.length || d.maps.some(m => m.length !== d.pre.length)) throw new Unsupported('迭代的映射不完整');
+      if (d.random && d.legacyRandom) throw new Unsupported('迭代使用旧新版课件的随机序列');
       const param = 'param' in d.depth ? d.depth.param : undefined;
       const body = [...d.body].map(ix).sort((a, b) => a - b);
       const dv = param !== undefined ? (cx.results.get(param)?.shape as { q?: { v: number } } | undefined)?.q?.v : 'fixed' in d.depth ? d.depth.fixed : undefined;
@@ -982,11 +1096,23 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     if (sc.cat === 16) {
       const source = need(cx.page.objects.find(x => x.id === d.src), '图片变换的原象');
       const image = underlyingDef(cx, source.def);
-      if (image.k !== 'image' || image.clip !== undefined) throw new Unsupported('图片变换的原象');
-      const { w, h } = imageResource(image);
-      tail.push([2316, new Buf(16).u32(w).u32(h).u32(w).u32(h).b]);
+      const size = new Buf(16);
+      if (image.k === 'image-clip') {
+        // 旋转、再平移后的象仍沿用源图宽高与裁剪宽高，不引入新的图片资源。
+        image.size.forEach(n => size.u32(n));
+      } else {
+        if (image.k !== 'image' || image.clip !== undefined) throw new Unsupported('图片变换的原象');
+        const { w, h } = imageResource(image);
+        size.u32(w).u32(h).u32(w).u32(h);
+      }
+      tail.push([2316, size.b]);
       label = false;
     }
+  }
+  const layer = pictureLayerOf(o);
+  if ((hdr[6] === 4 || hdr[6] === 16) && layer !== undefined) {
+    if (!Number.isInteger(layer) || layer < 0 || layer > 0xffffffff) throw new Unsupported('图片与区域的叠放顺序');
+    new DataView(hdr.buffer, hdr.byteOffset, hdr.byteLength).setUint32(20, layer, true);
   }
   out.rec(2000, hdr);
   if (parents) out.rec(2002, parentsRec(parents));
@@ -994,7 +1120,10 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
   // 2008 是对象在本页样式表（1203）里的序号；没有独立字体的对象指向字号为 0 的缺省项
   const styleRec = new Buf(2).u16(styleIndex(cx, o)).b;
   for (const [t, data] of tail) if (t !== 2201) out.rec(t, t === 2008 ? styleRec : data);
-  if (label && o.label !== undefined) { const [l5] = labelRec(o.label, o.labelShown, d.k === 'free' || d.k === 'onpath' || d.k === 'mid' || d.k === 'inter', !!o.toolLabel, { dx: o.labelDx, dy: o.labelDy, point: isPointDef(d) }); out.rec(2005, l5); out.rec(2008, styleRec); }
+  if (label && o.label !== undefined) {
+    out.rec(2005, geometryLabelRecord(o));
+    out.rec(2008, styleRec);
+  }
   for (const [t, data] of tail) if (t === 2201) out.rec(t, data);
   out.rec(2007);
 }
@@ -1005,36 +1134,62 @@ export function encodeGsp(doc: Doc, notes: Set<string> = new Set()): Uint8Array 
 }
 
 function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false, toolGivens?: ReadonlySet<Id>): Uint8Array {
-  if (doc.tools?.some(t => t.legacy)) throw new Unsupported('旧版式的内嵌工具请保存在 .ngsp 课件中');
+  doc = bitmapImagesForGsp(doc);
+  const tools = (doc.tools ?? []).map(t => t.legacy ? upgradeLegacyTool(t) : t);
   const out = new Out();
   out.chunks.push(enc.encode('GSP4'));
-  const toolCount = doc.tools?.length ?? 0;
+  const toolCount = tools.length;
   if (doc.pages.length + toolCount + 1 > 0xffff) throw new Unsupported('页与工具的总数超过原格式上限');
   const sig = new Buf(28);
   sig.u16(5).u16(doc.pages.length).u16(toolCount);
   sig.o = 12; sig.u16(1).u16(4).u16(Math.min(doc.current ?? 0, doc.pages.length - 1));
   sig.o = 18; sig.u16(1194).u16(640).u16(9).u16(doc.pages.length + toolCount + 1);
   const images = new Map<Obj, number>(), resources: Uint8Array[] = [];
-  for (const pg of doc.pages) for (const ob of pg.objects) if (ob.def.k === 'image') { const r = imageResource(ob.def); images.set(ob, resources.length); resources.push(rec1300(r.bytes, r.w, r.h)); }
+  const sharedImages = new Map<string, number>();
+  for (const page of doc.pages) for (const object of page.objects) {
+    if (object.def.k !== 'image') continue;
+    const key = `${object.def.mime}:${object.def.data}`;
+    let index = sharedImages.get(key);
+    if (index === undefined) {
+      const { bytes, w, h } = imageResource(object.def);
+      index = resources.length;
+      if (index > 0xffff) throw new Unsupported('图片资源数超过原格式上限');
+      resources.push(rec1300(bytes, w, h));
+      sharedImages.set(key, index);
+    }
+    images.set(object, index);
+  }
   out.rec(900, sig.b); out.rec(902, compat('file')); out.rec(1006); for (const r of resources) out.rec(1300, r); out.rec(1007); out.rec(903);
-  for (const page of doc.pages) {
+  for (const [pageIndex, page] of doc.pages.entries()) {
     const fonts = page.objects.flatMap(o => o.def.k === 'text'
       ? [o.def.font.name, ...(o.def.runs?.map(r => r.font.name) ?? []), ...(o.def.math && o.def.mathText === o.def.text ? richFonts(o.def.math) : [])]
       : o.font ? [o.font.name] : []).map(requireOriginalFont);
     const display = pageDisplay(doc, page);
     const cx = { notes, images, styles: [] as string[], fonts: ['Times New Roman', ...new Set(fonts.filter(name => name !== 'Times New Roman'))], results: evaluatePage(page, undefined, undefined, { angleUnit: display.angleUnit }), index: new Map<Id, number>(), page, display, sysRole: new Map<Id, SysRole>(), measureCount: 0, labelCounts: [] } as Ctx;
+    const definitions = new Map(page.objects.map(o => [o.id, o.def]));
     page.objects.forEach((o, i) => cx.index.set(o.id, i + 1));
     for (const o of page.objects) if (o.def.k === 'sys' && !toolGivens?.has(o.id)) {
       const ctx = { two: o.def.grid === 'rect' || o.def.grid === 'tri', piX: o.def.grid === 'tri' || !!o.def.piX, piY: !!o.def.piY, unitX: o.def.unitX };
       for (const [id, role] of [[o.def.origin, 'origin'], [o.def.unitX, 'unitX'], [o.def.unitY, 'unitY'], [o.def.axisX, 'axisX'], [o.def.axisY, 'axisY']] as const) {
+        // 只有自由原点和以平移定义的单位点需要改写对象头。方法 59/60 的轴直接携带尺度。
+        const kind = definitions.get(id)?.k;
+        if ((role === 'origin' && kind !== 'free') || ((role === 'unitX' || role === 'unitY') && kind !== 'translate')) continue;
         const prior = cx.sysRole.get(id);
         if (prior && (prior.role !== role || (role === 'unitY' && (prior.unitX !== ctx.unitX || prior.two !== ctx.two)) || (role === 'axisX' && prior.piX !== ctx.piX) || (role === 'axisY' && prior.piY !== ctx.piY))) throw new Unsupported('多个坐标系共享对象的编码角色冲突');
         cx.sysRole.set(id, { ...ctx, role });
       }
     }
+    for (const o of page.objects) {
+      if (o.def.k !== 'line' || cx.sysRole.has(o.id)) continue;
+      const source = o.src as AxisSource | undefined;
+      const role = source?.axisRole;
+      if (role === 'axisX' || role === 'axisY') {
+        cx.sysRole.set(o.id, { role, two: false, piX: !!source?.axisPi, piY: !!source?.axisPi, unitX: 0 });
+      }
+    }
     for (const o of page.objects) if (o.def.k === 'onpath' && o.def.abs && !cx.sysRole.has(o.def.path)) {
       const pathId = o.def.path;
-      if (page.objects.find(x => x.id === pathId)?.def.k === 'line') cx.sysRole.set(pathId, { role: 'axisX', two: false, piX: false, piY: false, unitX: 0 });
+      if (definitions.get(pathId)?.k === 'line') cx.sysRole.set(pathId, { role: 'axisX', two: false, piX: false, piY: false, unitX: 0 });
     }
     out.rec(902, compat('page'));
     const ph = new Buf(36); ph.o = 4; ph.i16(Math.round(page.scroll?.x ?? 0)).i16(Math.round(page.scroll?.y ?? 0)); ph.o = 8; ph.u16(0xea1b).u16(pageAutoSnap(page) ? 1 : 0); ph.o = 16; ph.u16(1).u16(1); ph.o = 24; ph.u32(page.objects.length); out.rec(1000, ph.b);
@@ -1071,9 +1226,12 @@ function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false,
         table.forEach((c, i) => out.rec(10020, new Uint8Array([i, 0, parseInt(c.slice(0, 2), 16), parseInt(c.slice(2, 4), 16), parseInt(c.slice(4, 6), 16), 0])));
       }
     }
-    if (page.name && !/^\d+$/.test(page.name)) { const nb = enc.encode(page.name); const r = new Uint8Array((nb.length + 2) & ~1); r.set(nb); out.rec(1100, r); }   // 页名：UTF-8，0 结尾，补齐到偶数长度（原版样本）
-    // 文档级标签计数：2401 记点标签个数，其余默认
-    for (let t = 2400; t <= 2419; t++) { const b = new Buf(6); if (t === 2401) b.u16(page.labelCounter); else if (t !== 2402 && t !== 2409 && t !== 2411) { b.o = 2; b.u16(1); } out.rec(t, b.b); }
+    if (page.name && page.name !== String(pageIndex + 1)) { const nb = enc.encode(page.name); const r = new Uint8Array((nb.length + 2) & ~1); r.set(nb); out.rec(1100, r); }   // 只省略与默认页序号相同的名称
+    for (let t = 2400; t <= 2419; t++) {
+      const bytes = new Uint8Array(6);
+      if (t !== 2409 && t !== 2411) writeLabelCount(new DataView(bytes.buffer), 0, t, labelCount(page, t));
+      out.rec(t, bytes);
+    }
     // 本页字体表（1201）和样式表（1203）。文本的 P 序号是字体在表里的位置，各对象的 2008 是样式表序号。
     cx.styles = ['0,16,1,1,1,1,1,1,1,1', styleKey(cx.fonts)];   // 第 0 项沿用旧写法（Times New Roman 16），第 1 项是缺省项
     for (const o of page.objects) { const k = styleKey(cx.fonts, ownFont(o)); if (!cx.styles.includes(k)) cx.styles.push(k); }
@@ -1098,13 +1256,13 @@ function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false,
     }
     out.rec(1001); out.rec(903);
   }
-  for (const t of doc.tools ?? []) { out.rec(902, compat('tool')); out.chunks.push(b64ToBytes(t.data)); out.rec(903); }
+  for (const t of tools) { out.rec(902, compat('tool')); out.chunks.push(b64ToBytes(t.data)); out.rec(903); }
   out.rec(901);
   return out.bytes();
 }
 
 // ======================= 解码 =======================
-interface RawObj { styleFont?: import('../core/model').FontSpec; pageFonts?: string[]; labelCustom?: boolean; bitmap?: Uint8Array; d2309?: Uint8Array; d2314?: Uint8Array; fonts?: string[]; d2308?: Uint8Array; imgIndex?: number; d2316?: Uint8Array; d2216?: Uint8Array; d2307?: Uint8Array; rect2307?: [number, number]; rect2210?: [number, number, number, number]; d2317?: Uint8Array; d2318?: DataView; d2319?: DataView; d2300?: Uint8Array; rect2200?: [number, number, number, number]; d2310?: Uint8Array; d2311?: Uint8Array; d2306?: Uint8Array; rect?: [number, number, number, number]; method: number; cat: number; kind: number; hidden: boolean; trace: boolean; color: string; dash: 'solid' | 'dash' | 'dot'; width: number; pointSize: number; alpha: number; parents: number[]; p3?: DataView; pos?: [number, number]; label?: string; labelShown: boolean; labelPos?: [number, number]; has: Set<number> }
+interface RawObj { styleFont?: import('../core/model').FontSpec; pageFonts?: string[]; labelCustom?: boolean; bitmap?: Uint8Array; d2309?: Uint8Array; d2314?: Uint8Array; fonts?: string[]; d2308?: Uint8Array; imgIndex?: number; headIndex?: number; d2316?: Uint8Array; d2216?: Uint8Array; d2307?: Uint8Array; rect2307?: [number, number]; rect2210?: [number, number, number, number]; d2317?: Uint8Array; d2318?: DataView; d2319?: DataView; d2300?: Uint8Array; rect2200?: [number, number, number, number]; d2310?: Uint8Array; d2311?: Uint8Array; d2306?: Uint8Array; rect?: [number, number, number, number]; method: number; cat: number; kind: number; hidden: boolean; trace: boolean; color: string; dash: 'solid' | 'dash' | 'dot'; width: number; pointSize: number; alpha: number; parents: number[]; p3?: DataView; pos?: [number, number]; label?: string; labelShown: boolean; labelPos?: [number, number]; has: Set<number> }
 
 /** 把 1002…1003 的记录打包成内嵌工具：取名称（1100）、前提条件（1204）、注释（9007），其余原样保存。 */
 function isLegacyContainer(recs: RecordEntry[]): boolean {
@@ -1130,6 +1288,7 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
   const mathItalicFlags: (boolean | undefined)[] = [];
   const precisions: number[] = [], pagePrecisions: number[][] = [], angleUnitCodes: (number | undefined)[] = []; let angleUnitCode: number | undefined, background: string | undefined; const backgrounds: (string | undefined)[] = [];
   const pages: RawObj[][] = [], counters: number[] = [], names: (string | undefined)[] = [], resources: Uint8Array[] = [], fonts: string[] = [], transforms: { src: number; img: number; name: string }[][] = [];
+  const labelCounters: NonNullable<Page['labelCounters']>[] = [];
   const tools: EmbeddedTool[] = [];
   const savedSelection: number[][] = [];
   const legacy = isLegacyContainer(recs);
@@ -1158,7 +1317,7 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
       for (let at = 0; at < r.data.length; at += 4) ids.push(v.getUint32(at, true));
     }
     else if (r.tag === 9009 && page && r.data.length >= 16) { const n = v.getUint32(12, true); transforms[transforms.length - 1].push({ src: v.getUint32(0, true), img: v.getUint32(4, true), name: dec.decode(r.data.subarray(16, 16 + n)) }); }
-    else if (r.tag === 1100 && page) { const z = r.data.indexOf(0); names[names.length - 1] = dec.decode(r.data.subarray(0, z < 0 ? r.data.length : z)); }
+    else if (r.tag === 1100 && page) { const z = r.data.indexOf(0); names[names.length - 1] = legacyText(r.data.subarray(0, z < 0 ? r.data.length : z), legacy); }
     // 页面设置：10040 = [精度][序号 0 距离/1 角度/2 其它]；原版参数选项逐页实测。
     else if (r.tag === 10040 && page && r.data.length >= 2) { pagePrecisions[pages.length - 1][r.data[1]] = r.data[0]; if (pages.length === 1) precisions[r.data[1]] = r.data[0]; }
     else if (r.tag === 10042 && page && r.data.length >= 2) { angleUnitCodes[pages.length - 1] = v.getUint16(0, true); if (pages.length === 1) angleUnitCode = v.getUint16(0, true); }
@@ -1175,11 +1334,19 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
       pageTextTables[pages.length - 1][index] = style;
       if (pages.length === 1) textTable[index] = style;
     }
-    else if (r.tag === 2401 && page && r.data.length >= 2) counters[counters.length - 1] = v.getUint16(0, true);
+    else if (r.tag === 2401 && page && r.data.length >= 2) {
+      counters[pages.length - 1] = v.getUint16(0, true) + (r.data.length >= 4 ? 26 * v.getUint16(2, true) : 0);
+    }
+    else if (LABEL_FAMILIES[r.tag] && page && r.data.length >= 4) {
+      const family = LABEL_FAMILIES[r.tag]!;
+      const count = family === 'straight' ? v.getUint16(0, true) + 26 * v.getUint16(2, true) : v.getUint16(2, true) - 1;
+      if (count > 0) (labelCounters[pages.length - 1] ??= {})[family] = count;
+    }
     else if (r.tag === 2000 && page && r.data.length >= 12) {
       const dashCode = r.data[10] >> 4;
       cur = { method: v.getUint16(0, true), hidden: v.getUint16(2, true) !== 0, trace: v.getUint16(4, true) !== 0, cat: v.getUint16(6, true), kind: v.getUint16(8, true), color: r.data.length >= 15 ? rgb(r.data[12], r.data[13], r.data[14]) : '#000000', dash: dashCode === 1 ? 'dash' : dashCode === 0 ? 'dot' : 'solid', width: Math.min(3, r.data[10] & 0xf), pointSize: Math.min(3, r.data[11]), alpha: r.data.length >= 18 ? r.data[17] / 255 : 1, parents: [], labelShown: false, has: new Set([2000]), imgIndex: r.data.length >= 24 ? v.getUint32(20, true) : undefined };
       // 旧版式工具的对象头：第 10 字节 0 虚线、1 细实线、2 粗实线；没有点大小和透明度（原版应用后点大小 1、不透明度 191/255，逐工具实测）。
+      cur.headIndex = cur.imgIndex;
       if (legacyTool) { const line = r.data[10]; cur.dash = line === 0 ? 'dash' : 'solid'; cur.width = line === 0 ? 1 : Math.min(3, line); cur.pointSize = 1; cur.alpha = 191 / 255; }
       cur.pageFonts = pageFonts;
       page.push(cur);
@@ -1212,43 +1379,86 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
       else if (r.tag === 2005 && r.data.length >= 24) { const n = v.getUint16(22, true); if (24 + n <= r.data.length) { cur.label = legacyText(r.data.subarray(24, 24 + n), legacyTool); cur.labelShown = v.getUint16(2, true) !== 0; cur.labelCustom = v.getUint16(4, true) !== 0; cur.labelPos = [v.getInt16(6, true), v.getInt16(8, true)]; } }
     }
   }
-  return { pages, counters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, background, backgrounds, names, resources, fonts, transforms, savedSelection, tools, mathItalicFlags };
+  return { pages, counters, labelCounters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, background, backgrounds, names, resources, fonts, transforms, savedSelection, tools, mathItalicFlags };
 }
 
-/** 表格 2317 的文字：开头 (列数+2) 个“0”和各列表头，之后每行一个“0”再接每列一个单元。单元里第一个文字是数值，
- * 负号可能写成“–”；无法读成数的单元（如原版的无穷大符号）记为 NaN，保持行列对齐（反比例函数课件(inRm).gsp）。 */
-function tableRows(text: string, nc: number): number[][] {
-  const cells: (string | undefined)[] = []; let rowStarts = 0, i = 0;
+function readTableText(bytes: Uint8Array): TableTextCell | undefined {
+  if (bytes.includes(0) || !isTableTextMarkup(bytes)) return undefined;
+  let markup: string;
+  try { markup = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { return undefined; }
+  const text = readRichText(bytes, 0, 1);
+  return text === undefined ? undefined : { text, markup };
+}
+
+/** 表格 2317 的文字：开头 (列数+2) 个“0”和各列表头，之后每行一个“0”再接每列一个单元。 */
+function tableRows(bytes: Uint8Array, columns: ('number' | 'coords' | 'text')[]): Pick<Extract<Def, { k: 'table' }>, 'rows' | 'textHeaders'> {
+  const nc = columns.length, cells: TableCell[] = [];
+  let i = 0;
   const marks: number[] = [];
-  while (i < text.length) {
-    if (text[i] === '0' && text[i + 1] !== '.') { marks.push(cells.length); i++; rowStarts++; continue; }
-    if (text[i] !== '<') { i++; continue; }
+  const number = (text = '') => {
+    const value = Number(text.replace(/[–−]/g, '-').replace(/,/g, ''));
+    return text.trim() !== '' && Number.isFinite(value) ? value : NaN;
+  };
+  while (i < bytes.length) {
+    if (bytes[i] === 48 && bytes[i + 1] !== 46) { marks.push(cells.length); i++; continue; }
+    if (bytes[i] !== 60) { i++; continue; }
     // 一个顶层元素：按尖括号配对，跳过 <T…x…> 的文字载荷
-    let depth = 0, first: string | undefined; const begin = i;
-    while (i < text.length) {
-      const m = /^<T([0-9A-Fa-f]+)x/.exec(text.slice(i, i + 12));
-      if (m) { const n = parseInt(m[1], 16), start = i + m[0].length; const body = [...text.slice(start)].reduce<{ s: string; bytes: number }>((acc, ch) => acc.bytes >= n ? acc : { s: acc.s + ch, bytes: acc.bytes + enc.encode(ch).length }, { s: '', bytes: 0 }).s; first ??= body; i = start + body.length + 1; if (depth === 0) break; continue; }
-      if (text.startsWith("<T''>", i)) { i += 5; continue; }
-      if (text[i] === '<') depth++; else if (text[i] === '>') { depth--; if (depth === 0) { i++; break; } }
+    const start = i, parts: string[] = [];
+    let depth = 0, symbolic = false;
+    while (i < bytes.length) {
+      if (bytes[i] === 60 && bytes[i + 1] === 84) {
+        const prefix = dec.decode(bytes.subarray(i, i + 12));
+        const m = /^<T([0-9A-Fa-f]+)x/.exec(prefix);
+        if (m) {
+          const start = i + m[0].length, end = start + parseInt(m[1], 16);
+          if (end >= bytes.length || bytes[end] !== 62) return { rows: [] };
+          parts.push(dec.decode(bytes.subarray(start, end)));
+          i = end + 1;
+          if (depth === 0) break;
+          continue;
+        }
+        if (prefix.startsWith("<T''>")) { i += 5; if (depth === 0) break; continue; }
+      }
+      if (bytes[i] === 60) {
+        if (bytes[i + 1] === 63 || (bytes[i + 1] === 33 && !/^<!B0>/i.test(dec.decode(bytes.subarray(i, i + 5))))) symbolic = true;
+        depth++;
+      } else if (bytes[i] === 62 && --depth === 0) { i++; break; }
       i++;
     }
-    // 含公式布局（<? 或 <! 开头）的单元是原版画的无穷大符号等，不能把其中的数字当成单元的值。
-    cells.push(/<\?|<!(?!B0>)/i.test(text.slice(begin, i)) ? '∞' : first);
+    const column = cells.length < nc ? cells.length : cells.length - (marks.at(-1) ?? 0);
+    if (columns[column] === 'text') {
+      cells.push(readTableText(bytes.subarray(start, i)) ?? NaN);
+      continue;
+    }
+    const text = parts.length === 1 ? parts[0].trim() : undefined;
+    // 数值格式的第 2 个备选项才是无穷大。弧度及含 π 的有限值也带同一个字形。
+    const markup = symbolic ? dec.decode(bytes.subarray(start, i)) : '';
+    const infinity = /^(<H<!103>)?<H<H(<T''>|<T3x[–−]>)<\?2<\+<H<!D7><T2x10>><T''>><!A5>/u.exec(markup);
+    if (infinity) cells.push(!infinity[1] && infinity[2] === "<T''>" ? 'positive-infinity' : 'negative-infinity');
+    else if (markup === '<!A5>' || markup === '<H<!103><!A5>>') cells.push(markup === '<!A5>' ? 'positive-infinity' : 'negative-infinity');
+    else if (!symbolic && (text === '∞' || text === '−∞' || text === '–∞')) cells.push(text === '∞' ? 'positive-infinity' : 'negative-infinity');
+    else if (!symbolic && text === '未定义') cells.push('undefined');
+    else if (symbolic) cells.push(NaN); // 未识别的公式保留单元位置并在写回时提示。
+    else if (cells.length >= nc && columns[column] === 'coords') {
+      const [open, x, comma, y, close] = parts;
+      const a = number(x), b = number(y);
+      cells.push(open === '(' && comma?.trim() === ',' && close === ')' && parts.length === 5 && Number.isFinite(a) && Number.isFinite(b) ? [a, b] : NaN);
+    } else cells.push(number(parts[0]));
   }
-  void rowStarts;
   // 表头：第一批 nc 个单元前的标记都属于开头
-  const rows: number[][] = [];
+  const rows: TableCell[][] = [];
   const start = marks.findIndex((m, k) => k > 0 && m >= nc);
   for (let k = Math.max(0, start); k < marks.length; k++) {
     const from = marks[k], row = cells.slice(from, from + nc);
     if (from < nc || row.length < nc) continue;
-    rows.push(row.map(c => { const v = Number((c ?? '').replace(/[–−]/g, '-').replace(/,/g, '')); return c !== undefined && c.trim() !== '' && Number.isFinite(v) ? v : NaN; }));
+    rows.push(row);
   }
-  return rows;
+  const textHeaders = cells.slice(0, nc).map(cell => cell && typeof cell === 'object' && !Array.isArray(cell) ? cell : null);
+  return { rows, ...(textHeaders.some(Boolean) ? { textHeaders } : {}) };
 }
 
 type Mk = (r: RawObj, p: (i: number) => Id) => Def | undefined;
-/** 解析文本最外层的 <S…<VL 样式属性；没有样式标签时用新版默认字体。 */
 /** 文本没有自己的 <S…> 样式时用文档“标题”类样式，出厂是 Times New Roman 16。 */
 const DEFAULT_TEXT_FONT = 'Times New Roman';
 const DEFAULT_FONT_SPECS = new WeakSet<object>();
@@ -1256,7 +1466,7 @@ function textFont(markup: string, fonts: string[], parent?: import('../core/mode
   const f = { ...(parent ?? { name: DEFAULT_TEXT_FONT, size: 16, bold: false, italic: false, underline: false, color: '#000000' }) };
   // 文字颜色缺省取对象头的颜色（自定义 绕轴转.gsp 的说明文字没有颜色标记，原版画成红色），标记里的 R/G/L 再覆盖
   if (color) f.color = color;
-  const m = /^<S([^<]*)<VL/.exec(markup); if (!m) { if (!parent) DEFAULT_FONT_SPECS.add(f); return f; }
+  const m = /^<S([^<>]*)</.exec(markup); if (!m) { if (!parent) DEFAULT_FONT_SPECS.add(f); return f; }
   let rgb: [number, number, number] | undefined;
   for (const a of m[1].matchAll(/([#PWSURGL])([0-9A-F]*)/g)) {
     const v = a[2] === '' ? 0 : parseInt(a[2], 16);
@@ -1278,7 +1488,6 @@ const TEXT_PENDING = new WeakSet<object>();
 const isPolygonPathType = (type: number) => type === 15 || (type >= 52 && type <= 60);
 /** 坐标轴上的点：文件里 t=0.5 在原点，单位是 200 个页面像素（与单位长度无关，原版采集 pl5/pl6）；x 轴朝单位点方向增大，y 轴朝单位点的反方向（屏幕向下）增大。读完整页后换算成沿“原点→单位点”的比例。 */
 const AXIS_PX = 200;
-const BISECTOR_PX = 200 / 3;
 /** 旋转/极坐标平移的记录里同时有 −sinθ、cosθ 和角度字段：较老的课件把角度字段写成弧度，所以以 sin/cos 为准校验，不符时取 sin/cos 的角度（度）。 */
 function angleDeg(v: DataView): number {
   const field = v.getFloat64(20, true), sc = (Math.atan2(-v.getFloat64(4, true), v.getFloat64(12, true)) * 180) / Math.PI;
@@ -1332,7 +1541,7 @@ const DECODERS: Record<number, Mk> = {
     const pt = r.p3.getUint16(2, true);
     if (pt === 28 && r.p3.byteLength >= 20) return { k: 'onpath', path: p(0), t: Math.atan2(r.p3.getFloat64(12, true), r.p3.getFloat64(4, true)) };   // (cosθ, sinθ)，θ 为数学方向：实测点在圆心正上方时第二分量 +1
     if ([12, 13, 14].includes(pt) && r.p3.byteLength >= 12) return { k: 'onpath', path: p(0), t: r.p3.getFloat64(4, true) };
-    if (pt === 44 && r.p3.byteLength === 12) return { k: 'onpath', path: p(0), t: r.p3.getFloat64(4, true) * BISECTOR_PX, abs: true };
+    if (pt === 44 && r.p3.byteLength === 12) return { k: 'onpath', path: p(0), t: r.p3.getFloat64(4, true) * BISECTOR_PARAMETER_SCALE };
     if ((pt === 46 || pt === 47) && r.p3.byteLength >= 12) return { k: 'onpath', path: p(0), t: r.p3.getFloat64(4, true) - 0.5 };   // 垂线/平行线：模型里 t=0 在所过的点，沿参照线向量（垂线转 90°）走 t 倍
     if (pt === 67 && r.p3.byteLength >= 12) return { k: 'onpath', path: p(0), t: r.p3.getFloat64(4, true) };
     if (pt === 16 && r.p3.byteLength >= 20) return { k: 'onpath', path: p(0), t: Math.atan2(-r.p3.getFloat64(12, true), r.p3.getFloat64(4, true)) };
@@ -1350,9 +1559,9 @@ const DECODERS: Record<number, Mk> = {
   28: (r, p) => (r.parents.length === 5 ? { k: 'rotate', src: p(0), center: p(1), angle: { mode: 'marked', a: p(2), v: p(3), b: p(4) } } : undefined),
   22: (r, p) => (r.parents.length === 4 && r.p3 && r.p3.byteLength >= 20 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { fixed: r.p3.getFloat64(4, true) / CM }, ...exactPixels('distPx', r.p3.getFloat64(4, true)), angle: { pts: [p(1), p(2), p(3)] } } } : undefined),
   24: (r, p) => (r.parents.length === 2 && r.p3 && r.p3.byteLength >= 28 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { m: p(1) }, angle: { fixed: angleDeg(r.p3) } } } : undefined),
-  23: (r, p) => (r.cat === 1 && r.kind === 4 && r.parents.length === 2 && r.p3?.byteLength === 28 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { fixed: r.p3.getFloat64(4, true) / CM }, ...exactPixels('distPx', r.p3.getFloat64(4, true)), angle: { m: p(1) } } } : undefined),
+  23: (r, p) => (r.parents.length === 2 && r.p3?.byteLength === 28 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { fixed: r.p3.getFloat64(4, true) / CM }, ...exactPixels('distPx', r.p3.getFloat64(4, true)), angle: { m: p(1) } } } : undefined),
   25: (r, p) => (r.parents.length === 5 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { m: p(4) }, angle: { pts: [p(1), p(2), p(3)] } } } : undefined),
-  26: (r, p) => (r.cat === 1 && r.kind === 4 && r.parents.length === 3 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { m: p(2) }, angle: { m: p(1) } } } : undefined),
+  26: (r, p) => (r.parents.length === 3 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { m: p(2) }, angle: { m: p(1) } } } : undefined),
   117: (r, p) => (r.parents.length === 2 && r.p3?.byteLength === 28 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { fixed: r.p3.getFloat64(4, true) / CM }, ...exactPixels('distPx', r.p3.getFloat64(4, true)), angle: { m: p(1), marker: true } } } : undefined),
   118: (r, p) => (r.parents.length === 3 ? { k: 'translate', src: p(0), by: { mode: 'polar', dist: { m: p(2) }, angle: { m: p(1), marker: true } } } : undefined),
   33: (r, p) => (r.parents.length === 3 ? { k: 'dilate', src: p(0), center: p(1), ratio: { mode: 'value', m: p(2) } } : undefined),
@@ -1386,7 +1595,7 @@ const DECODERS: Record<number, Mk> = {
     const t = v.getFloat64(0, true), count = v.getUint16(8, true), mode = ({ 0: 'tick', 1: 'arrow', 3: 'filled' } as const)[v.getUint16(10, true) as 0 | 1 | 3];
     return mode && Number.isFinite(t) && count >= 1 && count <= 32 ? { k: 'segment-mark', seg: p(0), t, count, mode } : undefined;
   },
-  119: (r, p) => r.cat === 1 && r.kind === 4 && r.parents.length === 3 ? { k: 'rotate', src: p(0), center: p(1), angle: { mode: 'mark', m: p(2) } } : undefined,
+  119: (r, p) => (r.parents.length === 3 ? { k: 'rotate', src: p(0), center: p(1), angle: { mode: 'mark', m: p(2) } } : undefined),
   92: (r, p) => {   // 迭代数据表：[迭代, 数值初象…]；位置在 2317
     if (r.cat !== 17 || r.kind !== 84 || r.parents.length < 2 || !r.d2317 || r.d2317.byteLength < 16) return undefined;
     const dv = new DataView(r.d2317.buffer, r.d2317.byteOffset, r.d2317.byteLength);
@@ -1404,7 +1613,7 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
   const fileCompat = rd.records.find(r => r.tag === 902)?.data;
   const ownCompat = compat('file');
   const legacyDecimalRefs = fileCompat?.length === ownCompat.length && ownCompat.every((byte, i) => fileCompat[i] === byte);
-  const { pages: rawPages, counters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, background, backgrounds, names, resources, fonts: fontTable, transforms: rawTransforms, savedSelection, tools: rawTools, mathItalicFlags } = parseRaw(rd.records, opts.tool, opts.legacyTool);
+  const { pages: rawPages, counters, labelCounters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, background, backgrounds, names, resources, fonts: fontTable, transforms: rawTransforms, savedSelection, tools: rawTools, mathItalicFlags } = parseRaw(rd.records, opts.tool, opts.legacyTool);
   const angleUnit = angleUnitCode === 0 ? 'rad' : angleUnitCode === 2 ? 'dir' : 'deg';
   const doc = newDoc('未命名');
   doc.pages = [];
@@ -1420,15 +1629,20 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
     };
     if (snaps[pi]) page.autoSnap = true;
     page.labelCounter = counters[pi] ?? 0;
+    if (labelCounters[pi]) page.labelCounters = labelCounters[pi];
     page.scroll = scrolls[pi] ?? { x: 0, y: 0 };   // 页记录偏移 4、6 是视图滚动位置：屏幕坐标 = 文件坐标 - 滚动
     const ids = (i: number): Id => i; // 对象 ID 直接取文件中的 1 起始序号
     const sysCandidates = new Map<number, RawObj>();
     raw.forEach((r, i) => sysCandidates.set(i + 1, r));
     const verticalAxes = new Set(raw.filter(r => r.method === 61 && r.cat === 8).map(r => r.parents[1]));
+    const hasClippedImage = raw.some(r => r.method === 108 && r.cat === 16 && r.kind === 78);
     const axisDirection = (id: number) => {
       const axis = sysCandidates.get(id);
       if (axis?.cat !== 9 || axis.kind !== 38) return undefined;
-      if (axis.method === 58) return verticalAxes.has(id) ? -1 : 1;
+      if (axis.method === 58) {
+        const vertical = axis.d2309?.length ? axis.d2309[0] === 0 : verticalAxes.has(id);
+        return vertical ? -1 : 1;
+      }
       if (axis.method === 59 || axis.method === 60) return axis.d2309?.[0] ? 1 : -1;
       return undefined;
     };
@@ -1451,17 +1665,18 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
       else if (r.method === 122 && r.cat === 11 && r.kind === 97 && r.parents.length === 2 && r.p3?.byteLength === 16 && r.p3.getUint32(4, true) === 3 && r.d2311?.length === 92) {
         def = { k: 'picfunc', stroke: ids(r.parents[0]), sys: ids(r.parents[1]), height: true };
       }
-      else if (r.cat === 11 && [79, 80, 81, 33, 48, 49, 50, 51, 57, 75, 76].includes(r.kind) && r.d2311 && r.d2311.length >= 74) {
+      else if (r.cat === 11 && ([79, 80, 81, 33, 48, 49, 50, 51, 57, 75, 76].includes(r.kind) ||
+        (opts.tool && r.method === 0 && r.kind === 60 && r.parents.length === 0)) && r.d2311 && r.d2311.length >= 74) {
         const dv = new DataView(r.d2311.buffer, r.d2311.byteOffset, r.d2311.byteLength);
         const n = dv.getUint16(22 + 22, true);
         try {
           const start = dv.byteLength - 2 * n;
           if (!n || start < 46) throw new Unsupported('令牌长度不合法');
           const toks = Array.from({ length: n }, (_, k) => dv.getUint16(start + 2 * k, true));
-          if (r.kind === 79 || r.kind === 80 || r.kind === 81) {
+          if ([60, 79, 80, 81].includes(r.kind)) {
             const e = tokensToExpr(toks, () => 0);
             const v = evalExpr(e, { ref: () => undefined })?.v;
-            if (v !== undefined && Number.isFinite(v)) def = { k: 'param', name: r.label ?? 't', value: v, unit: r.kind === 81 ? 'angle' : r.kind === 80 ? 'distance' : 'none', showEdit: dv.byteLength >= 52 && dv.getUint16(50, true) === 3 };   // 偏移 50 为 3 时原版画数值框，为 1、0 时不画（example-40.gsp、example-39.gsp、单摆.gsp 截图）
+            if (v !== undefined && Number.isFinite(v)) def = { k: 'param', name: r.label ?? 't', value: v, unit: r.kind === 81 ? 'angle' : r.kind === 80 || r.kind === 60 ? 'distance' : 'none', showEdit: dv.byteLength >= 52 && dv.getUint16(50, true) === 3 };   // 偏移 50 为 3 时原版画数值框，为 1、0 时不画（example-40.gsp、example-39.gsp、单摆.gsp 截图）
           } else {
             const e = tokensToExpr(toks, i => r.parents[i]);
             def = r.kind === 51 || r.kind === 48 || r.kind === 49 || r.kind === 50 || r.kind === 33 ? { k: 'calc', expr: e, unit: r.kind === 48 ? 'distance' : r.kind === 49 ? 'angle' : 'none' } : { k: 'func', name: r.label ?? 'f', expr: e, param: 'x' };
@@ -1479,10 +1694,16 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
           if (speed) {
             const action: AnimateButton = { type: 'animate', targets: ps, speed, direction: (['forward', 'backward', 'bounce', 'random'] as const)[dir], ...(r.p3.getUint16(6, true) & 0x8000 ? { once: true } : {}) };
             const raw = new Uint8Array(r.p3.buffer, r.p3.byteOffset, r.p3.byteLength);
-            if (raw.length === 36 && animationRecord(action).some((v, i) => v !== raw[i])) {
+            if (raw.length === 4 + 32 * ps.length && raw[0] === 62 && raw[1] === 0 && animationRecord(action).some((v, i) => v !== raw[i])) {
               const options = raw.slice(), view = new DataView(options.buffer);
-              view.setUint16(6, view.getUint16(6, true) & ~0xb000, true);
-              view.setFloat32(8, 0, true);
+              const flags0 = r.p3.getUint16(6, true) & 0xb000, speed0 = r.p3.getFloat32(8, true);
+              for (let i = 0; i < ps.length; i++) {
+                const base = 4 + 32 * i;
+                if (i === 0 || ((view.getUint16(base + 2, true) & 0xb000) === flags0 && Object.is(view.getFloat32(base + 4, true), speed0))) {
+                  view.setUint16(base + 2, view.getUint16(base + 2, true) & ~0xb000, true);
+                  view.setFloat32(base + 4, 0, true);
+                }
+              }
               action.gspOptions = bytesToB64(options);
             }
             def = mk(action, '动画');
@@ -1537,9 +1758,12 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
       else if (r.cat === 0 && r.kind === 34 && r.method === 49 && r.parents.length === 2) def = { k: 'measure', m: 'coords', refs: r.parents.map(ids) };
       else if (r.cat === 17 && r.kind === 83 && r.method === 91 && r.d2317 && r.parents.length >= 1) {
         const dv = new DataView(r.d2317.buffer, r.d2317.byteOffset, r.d2317.byteLength);
-        const text = dec.decode(r.d2317.subarray(28)).replace(/\0+$/, '');
-        const nc = r.parents.length, rows = tableRows(text, nc);
-        def = { k: 'table', cols: r.parents.map(x => ids(x)), rows };
+        const columns = r.parents.map(id => {
+          const source = sysCandidates.get(id);
+          if (source?.cat === 0 && ((source.method === 0 && source.kind === 19) || ([73, 90].includes(source.method) && source.kind === 59))) return 'text';
+          return source?.method === 49 && source.cat === 0 && source.kind === 34 ? 'coords' : 'number';
+        });
+        def = { k: 'table', cols: r.parents.map(x => ids(x)), ...tableRows(r.d2317.subarray(28), columns) };
         r.rect = [upx(dv.getInt16(12, true)), upx(dv.getInt16(14, true)), 0, 0];
       }
       else if (r.cat === 16 && r.method === 0 && r.parents.length === 0 && r.bitmap && r.d2216?.length === 8) {
@@ -1582,7 +1806,10 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
       }
       else if (r.cat === 6 && (r.kind === 42 || r.kind === 43) && r.method === 35 && r.parents.length >= 4 && r.d2306 && r.d2306.length >= 24) {
         const dv = new DataView(r.d2306.buffer, r.d2306.byteOffset, r.d2306.byteLength);
-        def = { k: 'locus', driver: ids(r.parents[2]), out: ids(r.parents[0]), samples: Math.max(40, dv.getUint32(16, true)) };
+        const out = sysCandidates.get(r.parents[0]);
+        const image = r.kind === 43 && out?.cat === 16 && (out.kind === 78 || out.kind === 98);
+        const samples = dv.getUint32(16, true);
+        def = { k: 'locus', driver: ids(r.parents[2]), out: ids(r.parents[0]), samples: image ? samples : Math.max(40, samples) };
       }
       else if (r.cat === 6 && r.kind === 99 && (r.method === 126 || r.method === 127) && r.parents.length === 3 && r.d2306 && r.d2306.length >= 20) {
         const dv = new DataView(r.d2306.buffer, r.d2306.byteOffset, r.d2306.byteLength);
@@ -1669,6 +1896,15 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
       if (r.labelPos && r.label !== undefined && isPointDef(def) && (r.labelPos[0] !== 8 || r.labelPos[1] !== 5)) { o.labelDx = r.labelPos[0] - 2; o.labelDy = r.labelPos[1] + 1; }
       if (r.styleFont && def.k !== 'text' && def.k !== 'unknown') o.font = { ...r.styleFont };   // 2005 偏移 4：“在自定义工具中使用标签”
       if (opts.tool) o.src = { m: r.method, c: r.cat, k: r.kind, withParams: r.p3 !== undefined };   // 工具里要靠原始类型判断“前提条件要求点选什么”
+      if (def.k === 'measure' && def.m === 'coords' && r.d2300) o.src = { ...(o.src as object | undefined), coordinateCache: readCoordinateCache(r.d2300) };
+      if (def.k === 'image' && def.mime === 'image/bmp') o.src = { ...(o.src as object | undefined), whiteBitmapKey: true };
+      if (def.k === 'line' && r.method === 58 && r.cat === 9 && r.kind === 38) {
+        o.src = { ...(o.src as object | undefined), axisRole: axisDirection(id) === -1 ? 'axisY' : 'axisX', axisPi: r.d2309?.[2] === 1 };
+      }
+      // 裁剪页的图片与多边形按这个槽位叠放；图片资源另由 8004 引用。
+      if (hasClippedImage && (r.cat === 4 || r.cat === 16) && r.headIndex !== undefined) {
+        o.src = { ...(o.src as object | undefined), pictureLayer: r.headIndex };
+      }
       // 2311 与 2307 同头：偏移 12、14 是位置，偏移 28 是显示精度（实测：逐工具原版保存结果）
       const head2311 = r.d2311 && r.d2311.length >= 30 ? new DataView(r.d2311.buffer, r.d2311.byteOffset, r.d2311.byteLength) : undefined;
       if (head2311 && (def.k === 'param' || def.k === 'calc')) o.decimals = head2311.getUint16(28, true);
@@ -1701,7 +1937,11 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
     if (tfs.length) page.transforms = tfs.map(t => ({ name: t.name, src: t.src, img: t.img }));   // 对象 ID 就是 1 起的序号
     const selected = savedSelection[pi]?.filter(id => id >= 1 && id <= raw.length);
     if (selected?.length) page.savedSelection = selected;
-    for (const o of page.objects) if (o.def.k === 'sys') { const uy = page.objects.find(x => x.id === (o.def as { unitY: Id }).unitY); if (uy && uy.def.k !== 'calc' && uy.def.k !== 'measure' && uy.def.k !== 'param') uy.hidden = !(o.def.grid === 'rect' || o.def.grid === 'tri'); }   // 用“单位长度”度量定义坐标轴时（0870），unitY 是计算对象，不是点，不能被当成单位点改隐藏状态   // 方形/极坐标网格只有一个尺度，纵轴单位点不显示
+    for (const o of page.objects) if (o.def.k === 'sys') {
+      // 方形和极坐标网格省略纵轴单位点，轴线或长度度量自身的隐藏状态仍按各自的对象头读取。
+      const uy = o.def.unitY;
+      if (raw[uy - 1]?.cat === 1) page.objects[uy - 1].hidden = o.def.grid === 'square' || o.def.grid === 'polar';
+    }
     doc.pages.push(page);
   });
   if (!doc.pages.length) doc.pages.push(emptyPage());
@@ -1747,7 +1987,7 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
 
 // ======================= 自定义工具 =======================
 const cat = (parts: Uint8Array[]) => { const r = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts) { r.set(p, o); o += p.length; } return r; };
-const recBytes = (tag: number, data = new Uint8Array()) => { const b = new Uint8Array(8 + data.length), v = new DataView(b.buffer); v.setUint32(0, data.length, true); v.setUint32(4, tag, true); b.set(data, 8); return b; };
+const recBytes = (tag: number, data: Uint8Array = new Uint8Array()) => { const b = new Uint8Array(8 + data.length), v = new DataView(b.buffer); v.setUint32(0, data.length, true); v.setUint32(4, tag, true); b.set(data, 8); return b; };
 
 /** 只扫描文件里的工具段，取名称/前提条件/注释，不解析对象（载入 44 个工具文件时用，很快）。读不完整的文件返回空。 */
 export function readTools(bytes: Uint8Array): EmbeddedTool[] {
@@ -1769,6 +2009,115 @@ export function decodeToolBody(t: EmbeddedTool): { page: Page; unknown: string[]
   const bytes = cat([enc.encode('GSP4'), recBytes(1000, new Uint8Array(36)), ...body.map(r => r.raw), recBytes(1001), recBytes(901)]);
   const page = decodeGsp(bytes, { tool: true, legacyTool: t.legacy }).doc.pages[0];
   return { page, unknown: page.objects.flatMap(o => (o.def.k === 'unknown' ? [o.def.note] : [])) };
+}
+
+function modernToolText(bytes: Uint8Array): Uint8Array {
+  const parts: Uint8Array[] = [];
+  let start = 0, cursor = 0;
+  while (cursor < bytes.length) {
+    if (bytes[cursor] !== 60 || bytes[cursor + 1] !== 84) { cursor++; continue; }
+    const head = dec.decode(bytes.subarray(cursor, cursor + 12));
+    if (head.startsWith("<T''>")) { cursor += 5; continue; }
+    const prefix = /^<T([0-9A-Fa-f]+)x/.exec(head);
+    if (!prefix) throw new Unsupported('旧版工具的富文本长度记录');
+    const from = cursor + prefix[0].length, end = from + parseInt(prefix[1], 16);
+    if (end >= bytes.length || bytes[end] !== 62) throw new Unsupported('旧版工具的富文本长度记录');
+    const text = enc.encode(legacyText(bytes.subarray(from, end), true));
+    parts.push(bytes.subarray(start, cursor), enc.encode(`<T${text.length.toString(16).toUpperCase()}x`), text, new Uint8Array([62]));
+    start = cursor = end + 1;
+  }
+  return cat([...parts, bytes.subarray(start)]);
+}
+
+const legacyToolPassthrough = new Set([1002, 1003, 1203, 1204, 2002, 2003, 2007, 2008, 2201, 2211, 2306, 2307, 2308, 2309, 2310, 2311, 2314, 9006]);
+
+function upgradeLegacyTool(tool: EmbeddedTool): EmbeddedTool {
+  const rd = readRecords(cat([enc.encode('GSP4'), b64ToBytes(tool.data)]));
+  if (!rd.complete || rd.records[0]?.tag !== 1002 || rd.records.at(-1)?.tag !== 1003) throw new Unsupported('旧版工具记录不完整');
+  const bytes = cat(rd.records.map(({ tag, data, raw }) => {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    if (tag === 2000) {
+      if (data.length !== 16 || data[10] > 2) throw new Unsupported('旧版工具的对象头');
+      const head = new Uint8Array(28);
+      head.set(data.subarray(0, 15));
+      head[10] = data[10] === 0 ? 0x11 : 0x20 | data[10];
+      head[11] = 1;
+      head[17] = 191;
+      head[18] = head[19] = 0xff;
+      return recBytes(tag, head);
+    }
+    if (tag === 1201) {
+      const end = data.indexOf(0, 2);
+      if (end < 3) throw new Unsupported('旧版工具的字体记录');
+      return recBytes(tag, fontRecord(requireOriginalFont(legacyText(data.subarray(2, end), true))));
+    }
+    if ((tag === 2308 || tag === 2309) && data.length === 2) {
+      // 旧网格和轴线记录只有类型字段，新容器还读取后续标志。
+      const expanded = new Uint8Array(tag === 2308 ? 8 : 4);
+      expanded.set(data);
+      return recBytes(tag, expanded);
+    }
+    if (tag === 2306 && data.length === 32) {
+      const expanded = new Uint8Array(40);
+      expanded.set(data);
+      expanded[32] = 1;
+      return recBytes(tag, expanded);
+    }
+    if (tag === 1100 || tag === 9007) {
+      const end = data.indexOf(0);
+      if (end < 0) throw new Unsupported('旧版工具的名称或注释缺少结束符');
+      const text = enc.encode(legacyText(data.subarray(0, end), true));
+      const padded = new Uint8Array((text.length + 2) & ~1);
+      padded.set(text);
+      return recBytes(tag, padded);
+    }
+    if (tag === 2005 || tag === 2300) {
+      const isLabel = tag === 2005, header = isLabel ? 24 : 18;
+      if (data.length <= header) throw new Unsupported('旧版工具的标签或文本记录');
+      const end = header + view.getUint16(header - 2, true);
+      const size = isLabel ? (end + 2) & ~1 : (end + 4) & ~3;
+      if (data.length !== size || data[end] !== 0) throw new Unsupported('旧版工具的标签或文本记录');
+      const body = data.subarray(header, end);
+      const text = isLabel ? enc.encode(legacyText(body, true)) : modernToolText(body);
+      if (text.length > 0xffff) throw new Unsupported('旧版工具的标签或文本过长');
+      const markedEnd = header + text.length;
+      const converted = new Uint8Array(isLabel ? (markedEnd + 2) & ~1 : (markedEnd + 4) & ~3);
+      converted.set(data.subarray(0, header));
+      converted.set(text, header);
+      const out = new DataView(converted.buffer);
+      out.setUint16(header - 2, text.length, true);
+      if (!isLabel) out.setUint32(4, (markedEnd + 2) & ~1, true);
+      return recBytes(tag, converted);
+    }
+    if (!legacyToolPassthrough.has(tag)) throw new Unsupported(`旧版工具记录 ${tag}`);
+    return raw;
+  }));
+  const modern = makeTool(readRecords(cat([enc.encode('GSP4'), bytes])).records);
+  const a = decodeToolBody(tool), b = decodeToolBody(modern);
+  const wrap = (page: Page): Doc => ({ ...newDoc(''), pages: [page] });
+  const differences = compareContent(wrap(a.page), wrap(b.page));
+  const detail = a.unknown[0] ?? b.unknown[0] ?? (differences[0] && describeDifference(differences[0].path));
+  if (detail) throw new Unsupported(`旧版工具“${tool.name}”含不能完整转换的内容（${detail}）`);
+  if (tool.name !== modern.name || tool.comment !== modern.comment || String(tool.prereq) !== String(modern.prereq)) {
+    throw new Unsupported(`旧版工具“${tool.name}”的名称、注释或前提不能完整转换`);
+  }
+  return modern;
+}
+
+/** 旧工具转换已逐对象检查；原样保留旧容器时仍按原始工具记录比较。 */
+export function compareGspContent(before: Doc, after: Doc) {
+  const tools = before.tools?.map((t, i) => t.legacy && after.tools?.[i] && !after.tools[i].legacy ? upgradeLegacyTool(t) : t);
+  const differences = compareContent({ ...bitmapImagesForGsp(before, after), tools }, after);
+  for (const [pi, page] of before.pages.entries()) {
+    if (!page.objects.some(o => o.def.k === 'image-clip')) continue;
+    for (const [i, object] of page.objects.entries()) {
+      const layer = pictureLayerOf(object);
+      if (layer === undefined) continue;
+      const written = pictureLayerOf(after.pages[pi]?.objects[i]);
+      if (layer !== written) differences.push({ path: `pages.${pi}.objects.${i}.style.pictureLayer`, before: layer, after: written });
+    }
+  }
+  return differences;
 }
 
 function encodeToolGiven(out: Out, o: Obj, cx: Ctx) {
@@ -1816,12 +2165,15 @@ export function encodeToolBody(objects: Obj[], name: string, prereq: number[], c
 export function decodeFile(bytes: Uint8Array, name: string): DecodeResult {
   const head = dec.decode(bytes.subarray(0, NGSP_MAGIC.length));
   if (head === NGSP_MAGIC) {
-    const doc = JSON.parse(dec.decode(bytes.subarray(NGSP_MAGIC.length))) as Doc;
+    const { randomIterationVersion, ...doc } = JSON.parse(dec.decode(bytes.subarray(NGSP_MAGIC.length))) as Doc & { randomIterationVersion?: number };
     if (!Array.isArray(doc.pages)) throw new Error('不是有效的新版课件');
     for (const page of doc.pages as (Page & { startupButtons?: Id[] })[]) {
       if (page.startupButtons) {
         page.savedSelection ??= page.startupButtons;
         delete page.startupButtons;
+      }
+      if (randomIterationVersion !== 2) for (const o of page.objects) {
+        if (o.def.k === 'iterate' && o.def.random) o.def.legacyRandom = true;
       }
     }
     return { doc, source: { kind: 'ngsp' }, notes: [] };
@@ -1846,8 +2198,11 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
   if (before.pages.length !== doc.pages.length) return;
   const patches = new Map<RecordEntry, Uint8Array>();
   const changedSelections = new Map<number, Uint8Array>();
+  let changedLabelCounts = new Set<number>();
+  let nextStyle = 0, defaultStyleIndex: number | undefined;
   let pi = -1, oi = -1, tool = false, active = false;
   let pair: { a: Obj; b: Obj } | undefined;
+  let pointPosition: RecordEntry | undefined;
   const rd = readRecords(src.bytes);
   if (!rd.complete) return;
   const raw = parseRaw(rd.records);
@@ -1861,6 +2216,8 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       pi++; oi = -1; active = true; pair = undefined;
       const a = before.pages[pi], b = doc.pages[pi];
       if (!a || !b) return;
+      changedLabelCounts = new Set(LABEL_COUNT_TAGS.filter(tag => labelCount(a, tag) !== labelCount(b, tag)));
+      nextStyle = 0; defaultStyleIndex = undefined;
       if (pageAutoSnap(a) !== pageAutoSnap(b)) {
         if (r.data.length < 12) return;
         const bytes = Uint8Array.from(r.raw), v = new DataView(bytes.buffer);
@@ -1871,6 +2228,8 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       a.autoSnap = b.autoSnap;
       if (JSON.stringify(a.savedSelection) !== JSON.stringify(b.savedSelection)) {
         const index = new Map(a.objects.map((o, i) => [o.id, i + 1]));
+        // 选中了来源里没有的新对象：不能走定长补丁，交给后面的重建路径判断（第四十轮：否则打开课件后放一个点再保存会被误拒）
+        if (b.savedSelection?.some(id => !index.has(id))) return;
         const out = new Out();
         if (b.savedSelection?.length) out.rec(9000, selectionRecord(b.savedSelection, index));
         changedSelections.set(pi, out.bytes());
@@ -1878,17 +2237,37 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       }
     }
     if (r.tag === 1001) {
+      if (active && changedLabelCounts.size) return;
+      if (active) {
+        before.pages[pi].labelCounter = doc.pages[pi].labelCounter;
+        if (doc.pages[pi].labelCounters) before.pages[pi].labelCounters = doc.pages[pi].labelCounters;
+        else delete before.pages[pi].labelCounters;
+      }
       const record = changedSelections.get(pi);
       if (active && record?.length) patches.set(r, cat([record, r.raw]));
       active = false; pair = undefined;
     }
     if (!active) continue;
+    if (!pair && r.tag === 1203) {
+      if (defaultStyleIndex === undefined && r.data.length >= 4 && r.data[2] === 0 && r.data[3] === 0) defaultStyleIndex = nextStyle;
+      nextStyle++;
+    }
+    if (changedLabelCounts.has(r.tag)) {
+      const count = labelCount(doc.pages[pi], r.tag);
+      const max = r.tag === 2401 || r.tag === 2402 ? (0x10000 * 26) - 1 : 0xfffe;
+      if (r.data.length !== 6 || !Number.isInteger(count) || count < 0 || count > max) return;
+      const bytes = Uint8Array.from(r.raw);
+      writeLabelCount(new DataView(bytes.buffer), 8, r.tag, count);
+      patches.set(r, bytes);
+      changedLabelCounts.delete(r.tag);
+    }
     if (r.tag === 9000 && changedSelections.has(pi)) {
       if (r.data.length % 4 !== 0) return;
       patches.set(r, new Uint8Array());
     }
     if (r.tag === 2000) {
       oi++;
+      pointPosition = undefined;
       const a = before.pages[pi]?.objects[oi], b = doc.pages[pi]?.objects[oi];
       if (!a || !b || a.id !== b.id || r.data.length < 18) return;
       pair = { a, b };
@@ -1913,6 +2292,12 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
         if (a.style.dash !== b.style.dash) { bytes[off + 10] = (bytes[off + 10] & 0x0f) | ({ solid: 2, dash: 1, dot: 0 }[b.style.dash] << 4); a.style.dash = b.style.dash; }
       }
       patches.set(r, bytes);
+    } else if (r.tag === 2005 && r.data.length >= 24 && pair && pair.a.label !== undefined && pair.a.label === pair.b.label && !!pair.a.labelShown !== !!pair.b.labelShown) {
+      const bytes = Uint8Array.from(r.raw), view = new DataView(bytes.buffer);
+      if (view.getUint16(10, true) !== (pair.a.labelShown ? 1 : 0)) continue;
+      view.setUint16(10, pair.b.labelShown ? 1 : 0, true);
+      patches.set(r, bytes);
+      pair.a.labelShown = pair.b.labelShown;
     } else if (r.tag === 2300 && pair && pair.a.def.k === 'text' && pair.b.def.k === 'text') {
       const a = pair.a.def, b = pair.b.def, obj = raw.pages[pi]?.[oi];
       if (!utf8TextSource || !obj || obj.method !== 0 || obj.kind !== 19 || a.anchor !== undefined || b.anchor !== undefined || a.refs?.length || b.refs?.length || a.math || b.math || r.data.length < 20) continue;
@@ -1949,9 +2334,25 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       v.setInt16(12, fpx(b.at.x + b.w), true); v.setInt16(14, fpx(b.at.y + b.h), true);
       patches.set(r, bytes); a.at = b.at; a.w = b.w; a.h = b.h;
     } else if (r.tag === 2201 && pair && pair.a.def.k === 'free' && pair.b.def.k === 'free' && r.data.length >= 16) {
+      pointPosition = r;
       const bytes = Uint8Array.from(r.raw), v = new DataView(bytes.buffer);
       v.setFloat64(8, pair.b.def.x, true); v.setFloat64(16, pair.b.def.y, true);
       pair.a.def.x = pair.b.def.x; pair.a.def.y = pair.b.def.y;
+      patches.set(r, bytes);
+    } else if (r.tag === 2216 && r.data.length === 48 && pair && pair.a.def.k === 'image' && pair.b.def.k === 'image') {
+      const a = pair.a.def, b = pair.b.def, obj = raw.pages[pi]?.[oi];
+      if (obj?.method !== 0 || obj.parents.length !== 0 || a.mime !== 'image/png' || b.mime !== 'image/png' || a.data !== b.data || a.placement || b.placement || a.clip !== b.clip || !!a.drawing !== !!b.drawing) continue;
+      if (JSON.stringify(a.at) === JSON.stringify(b.at) && a.w === b.w && a.h === b.h && JSON.stringify(a.affine) === JSON.stringify(b.affine)) continue;
+      const res = obj.imgIndex !== undefined ? raw.resources[obj.imgIndex] : undefined;
+      if (!res || res.length <= 8) continue;
+      const rv = new DataView(res.buffer, res.byteOffset, res.byteLength);
+      const nw = rv.getUint32(0, true), nh = rv.getUint32(4, true);
+      if (!nw || !nh) continue;
+      const [aa, ab, tx, ac, ad, ty] = b.affine ?? [b.w, 0, b.at.x, 0, b.h, b.at.y];
+      const bytes = Uint8Array.from(r.raw), v = new DataView(bytes.buffer);
+      v.setFloat64(8, aa / nw, true); v.setFloat64(16, ab / nh, true); v.setFloat64(24, tx, true);
+      v.setFloat64(32, ac / nw, true); v.setFloat64(40, ad / nh, true); v.setFloat64(48, ty, true);
+      a.at = b.at; a.w = b.w; a.h = b.h; a.affine = b.affine;
       patches.set(r, bytes);
     } else if (r.tag === 2003 && r.data.length >= 12 && pair) {
       const { def: a } = pair.a, { def: b } = pair.b;
@@ -1968,8 +2369,8 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       const bytes = Uint8Array.from(r.raw), v = new DataView(bytes.buffer);
       if (v.getUint16(8, true) !== 15 || !Number.isFinite(b.t) || b.t < 0) continue;
       const type = v.getUint16(10, true);
-      if (type === 44 && r.data.length === 12 && a.abs && b.abs) {
-        v.setFloat64(12, b.t / BISECTOR_PX, true);
+      if (type === 44 && r.data.length === 12 && !a.abs && !b.abs) {
+        v.setFloat64(12, b.t / BISECTOR_PARAMETER_SCALE, true);
       } else if (isPolygonPathType(type) && r.data.length >= 16 && a.edge !== undefined && b.edge !== undefined &&
                  Number.isInteger(b.edge) && b.edge >= 0 && b.edge <= 0xffff && b.t <= 1) {
         v.setFloat64(12, b.t, true);
@@ -1995,7 +2396,25 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       v.setUint32(24, b.samples, true);
       a.samples = b.samples;
       patches.set(r, bytes);
-    } else if (r.tag === 2007) pair = undefined;
+    } else if (r.tag === 2007) {
+      if (utf8TextSource && pair) {
+        const { a, b } = pair, obj = raw.pages[pi]?.[oi];
+        if (obj && !obj.has.has(2005) && !obj.has.has(2008) && defaultStyleIndex !== undefined &&
+            a.label === undefined && b.labelShown && b.label && /^[A-Za-z](?:\[\d+\])?$/.test(b.label) &&
+            (isPointDef(b.def) || isStraightDef(b.def) || isCircleDef(b.def) || isArcDef(b.def) || b.def.k === 'circle-int' || b.def.k === 'arc-int' || b.def.k === 'locus')) {
+          const label = recBytes(2005, geometryLabelRecord(b));
+          const style = recBytes(2008, new Buf(2).u16(defaultStyleIndex).b);
+          const anchor = pointPosition ?? r;
+          patches.set(anchor, cat([label, style, patches.get(anchor) ?? anchor.raw]));
+          a.label = b.label;
+          a.labelShown = b.labelShown;
+          // 原快照省略未命名对象的 label，补上后按现有对象的字段顺序比较。
+          const fields = new Set([...Object.keys(b), ...Object.keys(a)] as (keyof Obj)[]);
+          before.pages[pi].objects[oi] = Object.fromEntries([...fields].map(key => [key, a[key]])) as unknown as Obj;
+        }
+      }
+      pair = undefined;
+    }
   }
   if ([...movedText].some(key => !textPositionReady.has(key))) return;
   // 对象数、依赖、标签、设置、工具等任何其它变化都不能走定长补丁路径。
@@ -2023,7 +2442,7 @@ export function encodeFile(doc: Doc, source: unknown): EncodeResult {
     }
     const bytes = patched ?? encodeGsp(doc, notes);
     const check = decodeGsp(bytes);
-    const differences = compareContent(doc, check.doc);
+    const differences = compareGspContent(doc, check.doc);
     if (differences.length) {
       const fields = differences.slice(0, 8).map(d => d.path);
       const descriptions = [...new Set(fields.map(describeDifference))];
@@ -2037,5 +2456,5 @@ export function encodeFile(doc: Doc, source: unknown): EncodeResult {
 }
 
 /** 新版课件 .ngsp：完整保存全部内容。 */
-export function encodeNgsp(doc: Doc): Uint8Array { return enc.encode(NGSP_MAGIC + JSON.stringify(doc)); }
+export function encodeNgsp(doc: Doc): Uint8Array { return enc.encode(NGSP_MAGIC + JSON.stringify({ ...doc, randomIterationVersion: 2 })); }
 export { parentsOf };

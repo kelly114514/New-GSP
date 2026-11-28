@@ -2,10 +2,10 @@
 import { classOf, createSystem, findSys, setGridStyle } from './core/construct';
 import { buttonSize } from './core/button';
 import { formatQ, parseExpr, usesX, type Expr } from './core/expr';
-import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type FontSpec, type Id, type Obj } from './core/model';
+import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, deletionOrder, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type FontSpec, type Id, type Obj } from './core/model';
 import type { Pt } from './core/geom';
 import { Store } from './core/store';
-import { initialPlotDomain, projectOnPath } from './core/engine';
+import { initialPlotDomain, projectOnPath, tableCellOf } from './core/engine';
 import { legacyHelpTopic } from './core/link';
 import { analyse, executeCommand, fontTargets, mergeTextSource, queryCommand, type Ctx, type Sel } from './commands';
 import { Dialogs } from './ui/dialogs';
@@ -333,11 +333,18 @@ export class App {
       'poly-fill': o => o.def.k === 'poly', 'poly-both': o => o.def.k === 'poly', 'poly-edges': o => o.def.k === 'poly', text: o => o.def.k === 'text', marker: o => o.def.k === 'stroke',
     };
     const f = filt[v.tool];
-    v.setSel(st.page.objects.filter(o => !o.hidden && (f ? f(o) : true)).map(o => o.id));
+    const ids = st.page.objects.filter(o => !o.hidden && (!f || f(o))).map(o => o.id);
+    const visible = new Set(ids);
+    v.setSel([...v.sel.filter(id => visible.has(id)), ...ids]);
   }
+  /** name 是菜单名（清除、剪切）；撤消栈里原版把“清除”记作“删除”。 */
   clearSelected(v: DocView, name: string) {
-    const ids = v.sel.slice();
-    v.store.run(`${name}${analyse(v).sameType ?? '对象'}`, () => v.store.remove(ids));
+    const ids = v.sel.slice(), st = v.store, kind = analyse(v).sameType ?? '对象';
+    st.run(`${name === '清除' ? '删除' : name}${kind}`, () => {
+      const order = deletionOrder(st.page, ids), hidden = new Set(st.page.objects.filter(o => o.hidden).map(o => o.id));
+      const gone = st.remove(ids), back = order.filter(id => gone.has(id));
+      st.setUndoInfo({ restoreOrder: back, undoSel: back.filter(id => !hidden.has(id)) });
+    });
     v.sel = [];
     this.anim.prune(v);
   }
@@ -467,7 +474,8 @@ export class App {
     let made: Obj | undefined;
     st.run('制表', () => {
       const cols = s.objs.map(o => o.id);
-      const row = cols.map(id => st.results.get(id)?.shape).map(sh => (sh?.k === 'num' ? sh.q.v : 0));
+      const precision = pageDisplay(st.doc, st.page).otherPrec;
+      const row = cols.map(id => tableCellOf(st.results.get(id)?.shape, precision));
       made = st.add({ k: 'table', cols, rows: [row] }, { at: this.nextTextPos(v) });
     });
     if (made) v.setSel([made.id]);
@@ -506,27 +514,62 @@ export class App {
     });
     if (made) v.setSel([made.id]);
   }
+  /** 原版实测（第四十轮）：选一个点以它为原点，选线段或数值以它的值为单位长度，其余情形在视图中心建系；
+   *  前两种结束后选中新建的可见对象（不含隐藏的纵轴单位点与坐标系），后一种不选任何对象。 */
   defineSystem(v: DocView, s: Sel) {
     const st = v.store;
     if (findSys(st)) { this.dlg.message('页面上已经有坐标系了。'); return; }
-    let m: Obj | undefined;
-    st.run('定义坐标系', () => { m = createSystem(st, s.pts[0] && (st.results.get(s.pts[0].id)?.shape as { p: Pt } | undefined)?.p); });
-    if (m) v.setSel([m.id]);
+    const onePoint = s.pts.length === 1 && s.n === 1 ? s.pts[0] : undefined;
+    const unit = s.n === 1 && (s.segs.length === 1 || s.objs[0].def.k === 'measure') ? s.objs[0] : undefined;
+    const before = new Set(st.page.objects.map(o => o.id));
+    st.run(unit ? '定义单位长度' : onePoint ? '定义原点' : '定义坐标系', () => { createSystem(st, undefined, { originId: onePoint?.id, unit: unit?.id }); });
+    const made = st.page.objects.filter(o => !before.has(o.id) && !o.hidden && o.def.k !== 'sys').map(o => o.id);
+    v.setSel(onePoint || unit ? made : []);
   }
-  setGrid(v: DocView, grid: 'square' | 'rect' | 'polar' | 'tri') {
+  /** 三角坐标轴（原版实测，第四十轮）：本页角度单位不是弧度时先问是否改成弧度；选“是”改单位，“否”保持，两种都建三角坐标轴。
+   *  关掉询问框（Esc）按取消处理，这一步原版没有验证。 */
+  async setGrid(v: DocView, grid: 'square' | 'rect' | 'polar' | 'tri') {
     const st = v.store;
-    st.run('网格样式', () => setGridStyle(st, findSys(st) ?? createSystem(st), grid));
+    let radians = false;
+    if (grid === 'tri' && pageDisplay(st.doc, st.page).angleUnit !== 'rad') {
+      const answer = await this.dlg.ask('三角坐标轴适合用弧度作角度单位。要把这一页的角度单位从度改成弧度吗？', ['是(Y)', '否(N)'], '三角函数');
+      if (answer === undefined) return;
+      radians = answer === '是(Y)';
+    }
+    const had = !!findSys(st);
+    st.run('网格样式', () => {
+      const existing = findSys(st);
+      // 已有坐标系时，“三角坐标轴”不改网格样式，只把横轴改成以 π 为单位（原版实测）
+      if (grid === 'tri' && existing?.def.k === 'sys') st.update(existing.id, { ...existing.def, piX: true });
+      else setGridStyle(st, existing ?? createSystem(st), grid);
+      if (radians) {
+        const cur = pageDisplay(st.doc, st.page), next = { ...cur, angleUnit: 'rad' as const };
+        delete next.fromFile;
+        if (st.page.display) st.page.display = { ...st.page.display, angleUnit: 'rad' }; else st.doc.settings.display = next;
+      }
+    });
+    // 原版实测：已有坐标系时改成矩形网格，露出来的纵轴单位点被选中
+    const sys = findSys(st);
+    if (had && grid === 'rect' && sys?.def.k === 'sys') v.setSel([sys.def.unitY]);
+    else v.setSel(v.sel.filter(id => !st.get(id)?.hidden));   // 纵轴单位点重新隐藏后，不再留在选择里
   }
   toggleGrid(v: DocView, whole: boolean) {
     const st = v.store;
     st.run(whole ? '显示坐标系' : '显示网格', () => {
       const sys = findSys(st);
       if (whole && sys) { st.setHidden([sys.id, (sys.def as { axisX: Id }).axisX, (sys.def as { axisY: Id }).axisY], !sys.hidden); return; }
-      const s = sys ?? createSystem(st);
-      if (s.def.k === 'sys') st.update(s.id, { ...s.def, showGrid: !s.def.showGrid });
+      if (!sys) { createSystem(st); return; }   // 没有坐标系时“显示网格”就是建一个带网格的坐标系（原版实测）
+      if (sys.def.k === 'sys') st.update(sys.id, { ...sys.def, showGrid: !sys.def.showGrid });
     });
   }
-  toggleGridPoints(v: DocView) { const st = v.store; const s = findSys(st); if (!s || s.def.k !== 'sys') return; const d = s.def; st.run('格点', () => st.update(s.id, { ...d, gridPoints: d.gridPoints ? undefined : true })); }
+  toggleGridPoints(v: DocView) {
+    const st = v.store;
+    st.run('格点', () => {
+      const s = findSys(st) ?? createSystem(st);   // 没有坐标系时先建一个，并开启格点（原版实测）
+      if (s.def.k !== 'sys') return;
+      const d = s.def; st.update(s.id, { ...d, gridPoints: d.gridPoints ? undefined : true });
+    });
+  }
   toggleAutoSnap(v: DocView) { const st = v.store; st.run('自动吸附网格', () => { st.page.autoSnap = !pageAutoSnap(st.page); }); }
   async plotPoint(v: DocView, s: Sel) {
     const st = v.store;
@@ -551,11 +594,13 @@ export class App {
     const st = v.store;
     if (t.def.k !== 'table' || t.def.cols.length < 2) { this.dlg.message('表格至少要有两列数据才能绘图。'); return; }
     const made: Id[] = [], d = t.def;
+    if (d.rows.some(([x, y]) => Array.isArray(x) || Array.isArray(y))) { this.dlg.message('绘制表中数据需要数值列作为横坐标和纵坐标。'); return; }
     st.run('绘制表中数据', () => {
       const sy = findSys(st) ?? createSystem(st);
-      for (let r = 0; r < d.rows.length; r++) {
-        const x = st.add({ k: 'param', name: `x${r + 1}`, value: d.rows[r][0], unit: 'none', showEdit: false }, { hidden: true });
-        const y = st.add({ k: 'param', name: `y${r + 1}`, value: d.rows[r][1], unit: 'none', showEdit: false }, { hidden: true });
+      for (const [r, [xValue, yValue]] of d.rows.entries()) {
+        if (typeof xValue !== 'number' || typeof yValue !== 'number') continue;
+        const x = st.add({ k: 'param', name: `x${r + 1}`, value: xValue, unit: 'none', showEdit: false }, { hidden: true });
+        const y = st.add({ k: 'param', name: `y${r + 1}`, value: yValue, unit: 'none', showEdit: false }, { hidden: true });
         made.push(st.add({ k: 'plotxy', x: x.id, y: y.id, sys: sy.id }).id);
       }
     });
@@ -573,7 +618,7 @@ export class App {
     v.store.run('文本格式', () => { for (const o of targets) {
       if (o.def.k === 'text') v.store.update(o.id, { ...o.def, font: apply(o.def.font), ...(o.def.runs ? { runs: o.def.runs.map(r => ({ ...r, font: apply(r.font) })) } : {}) });
       else o.font = apply(this.objectFont(v, o));
-    } });
+    } }, { history: false });
     v.invalidate();
   }
   toggleFont(v: DocView, key: 'bold' | 'italic' | 'underline') {
@@ -648,7 +693,7 @@ export class App {
       }
       case 'animate': this.anim.toggle(v, a.targets.map(id => st.get(id)).filter((x): x is Obj => !!x), a.speed, a.direction, a); break;
       case 'move': {
-        for (const [from, to] of [[a.from, a.to], ...(a.pairs ?? [])]) this.anim.moveTo(v, from, to, a.speed, a.toInitial);
+        this.anim.movePairs(v, [[a.from, a.to], ...(a.pairs ?? [])], a.speed, a.toInitial);
         break;
       }
       case 'link': {

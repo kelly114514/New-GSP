@@ -440,7 +440,7 @@ describe('撤消与事务', () => {
 
 describe('标签', () => {
   it('字母用完 Z 后接下标；删除后不回收', () => {
-    expect(labelFor(0)).toBe('A'); expect(labelFor(25)).toBe('Z'); expect(labelFor(26)).toBe('A₁'); expect(labelFor(27)).toBe('B₁');
+    expect(labelFor(0)).toBe('A'); expect(labelFor(25)).toBe('Z'); expect(labelFor(26)).toBe('A[1]'); expect(labelFor(27)).toBe('B[1]');
     const st = new Store();
     st.run('x', () => { const a = st.add({ k: 'free', x: 0, y: 0 }); st.showLabel(a.id, true); st.remove([a.id]); const b = st.add({ k: 'free', x: 0, y: 0 }); st.showLabel(b.id, true); expect(b.label).toBe('B'); });
   });

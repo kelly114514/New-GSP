@@ -186,6 +186,12 @@ export function layoutRich(ctx: CanvasRenderingContext2D, n: RichNode, refText: 
     }
     case 'sub': return row([L(n.base), shift(L(n.sub, scale * 0.65), size * 0.17)]);
     case 'root': return colored(radical(L(n.body), size), f.color);
-    case 'paren': return colored(fence(L(n.body), '(', ')', size, css(n.font, size)), n.font.color);
+    case 'paren': {
+      const font = css(n.font, size);
+      const body = n.vector && n.body.t === 'row'
+        ? row(n.body.items.flatMap((item, i) => i ? [name(ctx, ', ', font, size), L(item)] : [L(item)]))
+        : L(n.body);
+      return colored(fence(body, '(', ')', size, font), n.font.color);
+    }
   }
 }

@@ -254,14 +254,14 @@ test('菜单名称与可用状态随选择变化', async ({ page }) => {
   expect(o.map(x => x.k)).toEqual(['free', 'free', 'seg']);
 });
 
-test('显示标签：第一次显示按选择顺序分配，后选的排最前', async ({ page }) => {
+test('显示标签：先选中的未命名点先分配标签', async ({ page }) => {
   await points(page, [[200, 200], [300, 200], [400, 200]]);
-  await page.keyboard.press('Control+a');
+  await click(page, 600, 500);
+  await click(page, 300, 200);
+  await click(page, 400, 200);
+  await click(page, 200, 200);
   await page.keyboard.press('Control+k');
-  const o = await objects(page);
-  // 全选后选择顺序是创建顺序；最后选中的先拿 A（原版实测）
-  expect(o.map(x => x.label).sort()).toEqual(['A', 'B', 'C']);
-  expect(o.find(x => x.id === 3)!.label).toBe('A');
+  expect((await objects(page)).map(x => x.label)).toEqual(['C', 'A', 'B']);
 });
 
 test('新建参数对话框：Shift+Ctrl+P 建立参数', async ({ page }) => {

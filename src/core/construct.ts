@@ -4,7 +4,7 @@ import * as G from './geom';
 import type { Pt } from './geom';
 import { CM } from './expr';
 import { remapDef } from './remap';
-import { byId, isArcDef, isCircleDef, isInteriorDef, isMeasureDef, isPathDef, isPointDef, isStraightDef, parentsOf, ancestors, descendants, type AngleBy, type Def, type Id, type Obj, type Page, type RatioBy, type TranslateBy } from './model';
+import { baseGeometryDef, byId, isArcDef, isCircleDef, isInteriorDef, isMeasureDef, isPathDef, isPointDef, isStraightDef, parentsOf, ancestors, descendants, type AngleBy, type Def, type Id, type Obj, type Page, type RatioBy, type TranslateBy } from './model';
 import { imagePixelSize } from './image';
 import { defaultWarpSamples } from './warp';
 import type { Store } from './store';
@@ -50,7 +50,16 @@ export function constructOnce(st: Store, def: ReusableConstruction, recompute = 
     const other = parentsOf(o.def);
     return other.every((id, i) => id === refs[i]) || unordered && other[0] === refs[1] && other[1] === refs[0];
   });
-  return existing ?? st.add(def, {}, recompute);
+  if (existing) return existing;
+  // 原版实测（第四十轮）：在同两点已有的更长的对象上新建线段（或在直线上新建射线），底下那条改成虚线
+  if (def.k === 'seg' || def.k === 'ray') {
+    for (const o of st.page.objects) {
+      const d = o.def;
+      if (!(d.k === 'line' || (d.k === 'ray' && def.k === 'seg'))) continue;
+      if ((d.a === def.a && d.b === def.b) || (d.a === def.b && d.b === def.a)) o.style = { ...o.style, dash: 'dash' };
+    }
+  }
+  return st.add(def, {}, recompute);
 }
 
 export function addSegmentLike(st: Store, kind: 'seg' | 'ray' | 'line', a: Id, b: Id): Obj {
@@ -290,16 +299,25 @@ export function reflectBy(st: Store, ids: Id[], mirror: Id) { return transformOb
 export function findSys(st: Store): Obj | undefined { return st.page.objects.find(o => o.def.k === 'sys'); }
 
 /** 建立默认坐标系（原点 + 两个单位点 + 两条轴），位置取页面中心附近。 */
-export function createSystem(st: Store, origin?: Pt): Obj {
+export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; unit?: Id } = {}): Obj {
   const v = st.ctx.view ?? { x0: 0, y0: 0, x1: 800, y1: 600 };
   const o = origin ?? { x: Math.round((v.x0 + v.x1) / 2 / 8) * 8, y: Math.round((v.y0 + v.y1) / 2 / 8) * 8 };
-  const org = st.add({ k: 'free', x: o.x, y: o.y }, { style: { color: '#ff0000', pointSize: 2, width: 2, dash: 'solid' } });
+  const org = (options.originId !== undefined ? st.get(options.originId) : undefined) ?? st.add({ k: 'free', x: o.x, y: o.y }, { style: { color: '#ff0000', pointSize: 2, width: 2, dash: 'solid' } });
+  const axisStyle = { color: '#606060', pointSize: 1, width: 1, dash: 'solid' } as const;
+  const sysStyle = { color: '#c0c0c0', pointSize: 1, width: 1, dash: 'solid' } as const;
+  // 对象顺序与原版一致（第四十轮实测）：原点、横轴单位点、横轴、隐藏的纵轴单位点、纵轴、坐标系
+  if (options.unit !== undefined) {   // 选中线段或数值时：单位长度取它的值
+    const ax = st.add({ k: 'axis-line', axis: 'x', origin: org.id, unit: options.unit, mode: 'distance' }, { style: axisStyle });
+    const uy = st.add({ k: 'axis-unit', axis: ax.id, direction: 'y' }, { hidden: true });
+    const ay = st.add({ k: 'line', a: org.id, b: uy.id }, { style: axisStyle });
+    return st.add({ k: 'sys', origin: org.id, unitX: options.unit, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false }, { style: sysStyle });
+  }
   const ux = st.add({ k: 'translate', src: org.id, by: { mode: 'rect', dx: 1, dy: 0 } });
+  const ax = st.add({ k: 'line', a: org.id, b: ux.id }, { style: axisStyle });
   const uy = st.add({ k: 'translate', src: org.id, by: { mode: 'rect', dx: 0, dy: 1 } });
   uy.hidden = true;   // 方形网格：x、y 同一尺度，只露出原点和横轴单位点；矩形网格再露出纵轴单位点（见 setGridStyle）
-  const ax = st.add({ k: 'line', a: org.id, b: ux.id }, { style: { color: '#606060', pointSize: 1, width: 1, dash: 'solid' } });
-  const ay = st.add({ k: 'line', a: org.id, b: uy.id }, { style: { color: '#606060', pointSize: 1, width: 1, dash: 'solid' } });
-  return st.add({ k: 'sys', origin: org.id, unitX: ux.id, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false }, { style: { color: '#c0c0c0', pointSize: 1, width: 1, dash: 'solid' } });
+  const ay = st.add({ k: 'line', a: org.id, b: uy.id }, { style: axisStyle });
+  return st.add({ k: 'sys', origin: org.id, unitX: ux.id, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false }, { style: sysStyle });
 }
 
 /** 切换网格样式：矩形和三角网格的两个方向各有单位点；方形和极坐标只有一个尺度，纵向单位跟随横向。 */
@@ -307,7 +325,7 @@ export function setGridStyle(st: Store, sys: Obj, grid: 'square' | 'rect' | 'pol
   if (sys.def.k !== 'sys') return;
   const uy = st.get(sys.def.unitY), ux = st.get(sys.def.unitX), two = grid === 'rect' || grid === 'tri';
   st.update(sys.id, { ...sys.def, grid, showGrid: true });
-  if (uy) uy.hidden = !two;
+  if (uy && isPointDef(uy.def)) uy.hidden = !two;
   if (!two && ux?.def.k === 'translate' && ux.def.by.mode === 'rect' && uy?.def.k === 'translate' && uy.def.by.mode === 'rect') st.update(uy.id, { ...uy.def, by: { ...uy.def.by, dy: ux.def.by.dx, dyPx: ux.def.by.dxPx } });
 }
 
@@ -343,7 +361,11 @@ export function labelMeasured(st: Store, refs: Id[]) {
   }
 }
 
-/** 轨迹：驱动点（路径上的点）与它的依赖点。 */
-export function constructLocus(st: Store, driver: Id, out: Id): Obj { return st.add({ k: 'locus', driver, out, samples: 200 }); }
+/** 轨迹：驱动点（路径上的点）与依赖它的对象。 */
+export function constructLocus(st: Store, driver: Id, out: Id): Obj {
+  const source = st.get(out);
+  const samples = source && baseGeometryDef(st.page, source.def).k === 'image' ? 31 : 500;   // 原版新建轨迹的默认采样数（第四十轮实测：另存后 2306 为 500）
+  return st.add({ k: 'locus', driver, out, samples });
+}
 
 export { pathPointAt, isPathDef };

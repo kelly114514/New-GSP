@@ -3,6 +3,16 @@ import type { Pt } from './geom';
 import type { Expr } from './expr';
 
 export type Id = number;
+export interface TableTextCell { text: string; markup: string }
+export type TableCell = number | [number, number] | TableTextCell | 'undefined' | 'positive-infinity' | 'negative-infinity';
+
+export function formatTableCell(value: TableCell, format: (v: number) => string): string {
+  if (value === 'undefined') return '未定义';
+  if (value === 'positive-infinity') return '∞';
+  if (value === 'negative-infinity') return '−∞';
+  if (Array.isArray(value)) return `(${format(value[0])}, ${format(value[1])})`;
+  return value && typeof value === 'object' ? value.text : format(value);
+}
 export type Dash = 'solid' | 'dash' | 'dot';
 export type UnitKind = 'none' | 'angle' | 'distance';
 
@@ -62,7 +72,7 @@ export type Def =
   // 绘图函数（图片函数）：手绘的一笔在坐标系里的 y(x)（原版采集 probe_pic：方法 122）
   | { k: 'picfunc'; stroke: Id; sys: Id; profile?: Pt[][]; height?: true; heightRaster?: string }
   | { k: 'func'; name: string; expr: Expr; param: string; derivativeOf?: Id; form?: FuncForm; symbol?: boolean }   // form 缺省为 y=f(x)；symbol：显示成“y = …”而不是“f(x) = …”
-  | { k: 'table'; cols: Id[]; rows: number[][]; showEdit?: boolean }
+  | { k: 'table'; cols: Id[]; rows: TableCell[][]; textHeaders?: (TableTextCell | null)[]; showEdit?: boolean }
   | { k: 'sys'; origin: Id; unitX: Id; unitY: Id; axisX: Id; axisY: Id; grid: GridStyle; showGrid: boolean; snap: boolean; gridPoints?: true; shift?: number; piX?: true; piY?: true }
   // 杂项
   | { k: 'text'; text: string; at: Pt; w: number; h: number; anchor?: Id; off?: Pt; font: FontSpec; runs?: TextRun[]; refs?: Id[]; math?: import('../gsp/richtext').RichNode; mathText?: string }   // math：含分数、上下标、根号的原版标记结构，text 未改动（等于 mathText）时按它排版   // 附着在点上时位置 = 点 + off；文字里的 k 显示 refs[k] 的数值
@@ -74,7 +84,7 @@ export type Def =
   | { k: 'custom-image'; src: Id; pre: Id; img: Id; body: Id[]; samples: number; distortion: number }
   | { k: 'stroke'; pts: Pt[] }
   // 迭代：pre 是前像（点或数值），maps[j][i] 是第 j 个映射里 pre[i] 的初象，body 是前像的后代里目标和初象依赖的那部分（顺序不重要）
-  | { k: 'iterate'; pre: Id[]; maps: Id[][]; body: Id[]; depth: { fixed: number } | { param: Id }; finalOnly?: boolean; salt?: number; random?: true }   // random：前像中的路径点每层取随机位置
+  | { k: 'iterate'; pre: Id[]; maps: Id[][]; body: Id[]; depth: { fixed: number } | { param: Id }; finalOnly?: boolean; salt?: number; random?: true; legacyRandom?: true }
   // 迭代象：迭代 iter 把 src 在各次迭代里的像都画出来
   | { k: 'iterimg'; src: Id; iter: Id }
   // 迭代数据表：第一列是迭代序号（列名固定是 n，原版互读时用参数 k 验证过），其后每列是一个数值初象在各层状态下的值（原版采集 probe_itertable：方法 92）
@@ -157,11 +167,14 @@ export interface CustomTransform { name: string; src: Id; img: Id }
 export interface ColorBy { param: Id; from: number; to: number; mode: 'color' | 'gray'; cycle: 'none' | 'one' | 'two' }
 export interface AnimDef { speed: 'slow' | 'medium' | 'fast' | number; direction: 'forward' | 'backward' | 'bounce' | 'random' }
 
+export type LabelFamily = 'straight' | 'circle' | 'arc' | 'disk' | 'sector' | 'locus';
+
 export interface Page {
   name: string;
   objects: Obj[];
   nextId: Id;
   labelCounter: number;      // 点标签的分配序号（不回收）
+  labelCounters?: Partial<Record<LabelFamily, number>>;   // 其他对象各自已分配的标签数
   /** 原版页级自动吸附；未设置时兼容早期新版课件中坐标系的 snap。 */
   autoSnap?: boolean;
   /** 原版可为不同页面保存不同的显示设置；未提供的项目继承文档设置。 */
@@ -353,6 +366,19 @@ import { exprRefs } from './expr';
 
 export function childrenOf(p: Page, id: Id): Obj[] { return p.objects.filter(o => parentsOf(o.def).includes(id)); }
 
+/** 原版删除对象再撤消时的排列（第四十轮实测）：先放选中的对象（按选择顺序），再对每个选中对象先序遍历其后代，子对象按页面逆序访问，已出现的不重复。 */
+export function deletionOrder(p: Page, ids: Iterable<Id>): Id[] {
+  const starts = [...new Set(ids)], out: Id[] = [...starts], seen = new Set<Id>(starts);
+  const visit = (id: Id) => {
+    for (const child of childrenOf(p, id).reverse()) {
+      if (seen.has(child.id)) continue;
+      seen.add(child.id); out.push(child.id); visit(child.id);
+    }
+  };
+  for (const id of starts) visit(id);
+  return out;
+}
+
 /** 传递闭包：依赖于 ids 中任何一个对象的所有对象 ID（不含 ids 自身）。 */
 export function descendants(p: Page, ids: Iterable<Id>): Set<Id> {
   const set = new Set<Id>(ids), out = new Set<Id>();
@@ -369,6 +395,20 @@ export function ancestors(p: Page, ids: Iterable<Id>): Set<Id> {
   const visit = (id: Id) => { for (const par of parentsOf(map.get(id)?.def ?? { k: 'unknown', note: '' })) if (!out.has(par)) { out.add(par); visit(par); } };
   for (const id of ids) { want.add(id); visit(id); }
   return out;
+}
+
+/** 已着色或变换的对象按最初的几何原象分类。 */
+export function baseGeometryDef(page: Page, def: Def): Def {
+  const visited = new Set<Id>();
+  while (def.k === 'colorize' || def.k === 'translate' || def.k === 'rotate' || def.k === 'dilate' || def.k === 'reflect') {
+    const id = def.src;
+    if (visited.has(id)) break;
+    visited.add(id);
+    const source = byId(page, id);
+    if (!source) break;
+    def = source.def;
+  }
+  return def;
 }
 
 export const isPointDef = (d: Def) => ['free', 'onpath', 'mid', 'inter', 'translate', 'rotate', 'dilate', 'reflect', 'plotxy', 'plotfix', 'axispt', 'axis-unit', 'pointval', 'combine', 'iterpt', 'custom-point'].includes(d.k);

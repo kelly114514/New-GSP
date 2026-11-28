@@ -1,12 +1,12 @@
 /** 对话框：分组、选项顺序与默认值按界面规格；文字用自己的话。全部是 DOM 模态框，返回 Promise。 */
 import type { App } from '../app';
 import { exprToText, fmtNum, FUNCS, formatQ, parseExpr, ParseError, type Expr } from '../core/expr';
-import { evaluateExpression, type Shape } from '../core/engine';
+import { evaluateExpression, tableCellOf, type Shape } from '../core/engine';
 import { classOf, createSystem, findSys, marksUsable } from '../core/construct';
 import { hitAll } from '../core/hit';
 import { isExternalActionUrl } from '../core/link';
 import type { AngleBy, DisplayPrefs, FuncForm, Id, Obj, RatioBy, TextCat, TextStyle, TranslateBy, UnitKind } from '../core/model';
-import { childrenOf, pageDisplay, parentsOf, TEXT_CATS, TEXT_DEFAULTS } from '../core/model';
+import { childrenOf, formatTableCell, pageDisplay, parentsOf, TEXT_CATS, TEXT_DEFAULTS } from '../core/model';
 import { labelFor } from '../core/store';
 import type { Sel } from '../commands';
 import { defaultParameterAnimation, makeParameterAnimation } from '../gsp/animation';
@@ -87,10 +87,10 @@ export class Dialogs {
   message(text: string): Promise<void> {
     return this.modal<boolean>('提示', h('div', { class: 'dlg-text' }, text), () => ({ ok: true }), '确定', { noCancel: true, noHelp: true }).then(() => undefined);
   }
-  ask(text: string, labels: string[]): Promise<string | undefined> {
+  ask(text: string, labels: string[], title = '确认'): Promise<string | undefined> {
     return new Promise(resolve => {
       const btns = labels.map((l, i) => h('button', { class: i === 0 ? 'primary' : '', onclick: () => finish(l) }, l));
-      const box = h('div', { class: 'dlg', role: 'dialog' }, h('div', { class: 'dlg-title' }, '确认'), h('div', { class: 'dlg-body dlg-text' }, text), h('div', { class: 'dlg-btns' }, ...btns));
+      const box = h('div', { class: 'dlg', role: 'dialog' }, h('div', { class: 'dlg-title' }, title), h('div', { class: 'dlg-body dlg-text' }, text), h('div', { class: 'dlg-btns' }, ...btns));
       const back = h('div', { class: 'dlg-back' }, box);
       const finish = (v: string | undefined) => { document.removeEventListener('keydown', onKey, true); back.remove(); this.open = !!document.querySelector('.dlg-back'); resolve(v); };
       const onKey = (e: KeyboardEvent) => { if ([...document.querySelectorAll('.dlg-back')].pop() === back && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(undefined); } };
@@ -597,14 +597,15 @@ export class Dialogs {
     const r = await this.modal('添加表中数据', h('div', {}, h('div', { class: 'row' }, '把各列当前的值作为新的一行添加到表格，重复 ', n, ' 次。')), () => this.guard(() => Math.max(1, Math.min(500, Math.round(this.parseNum(n.value, '行数'))))), '添加');
     if (!r) return;
     st.run('添加表中数据', () => {
-      const row = d.cols.map(id => { const s = st.results.get(id)?.shape; return s?.k === 'num' ? s.q.v : 0; });
+      const precision = pageDisplay(st.doc, st.page).otherPrec;
+      const row = d.cols.map(id => tableCellOf(st.results.get(id)?.shape, precision));
       st.update(t.id, { ...d, rows: [...d.rows, ...Array.from({ length: r }, () => [...row])] });
     });
   }
   async deleteTableData(v: DocView, t: Obj) {
     if (t.def.k !== 'table') return;
     const d = t.def, st = v.store;
-    const boxes = d.rows.map((row, i) => h('label', { class: 'check' }, h('input', { type: 'checkbox' }), `第 ${i + 1} 行：${row.map(x => x.toFixed(2)).join('，')}`));
+    const boxes = d.rows.map((row, i) => h('label', { class: 'check' }, h('input', { type: 'checkbox' }), `第 ${i + 1} 行：${row.map(x => formatTableCell(x, v => Number(v).toFixed(2))).join('，')}`));
     const r = await this.modal('删除表中数据', h('div', { class: 'list' }, ...boxes), () => ({ ok: boxes.map(b => (b.firstChild as HTMLInputElement).checked) }), '删除');
     if (r) st.run('删除表中数据', () => st.update(t.id, { ...d, rows: d.rows.filter((_, i) => !r[i]) }));
   }

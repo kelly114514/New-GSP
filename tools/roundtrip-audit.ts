@@ -4,8 +4,8 @@
  */
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
-import { compareContent, type ContentDifference } from '../src/gsp/semantic';
+import { compareGspContent, decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
+import type { ContentDifference } from '../src/gsp/semantic';
 
 const root = process.argv[2];
 if (!root) throw new Error('用法：npx tsx tools/roundtrip-audit.ts <样例目录> [报告.json]');
@@ -39,7 +39,7 @@ for (const f of files(root)) {
   }
   encoded++;
   if (Buffer.from(output).equals(Buffer.from(bytes))) sourceRebuildExact++;
-  const differences = compareContent(a.doc, decodeGsp(output).doc);
+  const differences = compareGspContent(a.doc, decodeGsp(output).doc);
   if (!differences.length) continue;
   diffFiles++;
   if (differences.some(d => d.path.includes('.def.'))) definitionDiffFiles++;

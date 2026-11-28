@@ -6,8 +6,8 @@ import { drawWarp, strokeWarpOutline } from './warp-draw';
 import { boxOf, tableSizes, type Rect } from '../core/hit';
 import { display as numDisplay, formatPlain, formatQ, exprToText, type Expr } from '../core/expr';
 import { functionExpression, type Results, type Shape } from '../core/engine';
-import { TEXT_DEFAULTS, type DisplayPrefs, type Id, type Obj, type Page, type TextCat, type TextRun } from '../core/model';
-import { byId, defaultValueDisplay, parentsOf, TEXT_REF } from '../core/model';
+import { TEXT_DEFAULTS, type DisplayPrefs, type Id, type Obj, type Page, type TableCell, type TextCat, type TextRun } from '../core/model';
+import { byId, defaultValueDisplay, formatTableCell, parentsOf, TEXT_REF } from '../core/model';
 import { fontAt, normalizeRuns } from '../core/text-runs';
 import { TAU } from '../core/geom';
 import type { Pt } from '../core/geom';
@@ -680,6 +680,11 @@ export function labelAnchor(o: Obj, s: Shape | undefined): Pt | undefined {
   if (s.k === 'circle') return { x: s.c.c.x + s.c.r * 0.707 + (o.labelDx ?? 4), y: s.c.c.y - s.c.r * 0.707 + (o.labelDy ?? -14) };
   if (s.k === 'arc') return { x: s.c.x + s.r * Math.cos(s.a0 + s.sweep / 2) + (o.labelDx ?? 4), y: s.c.y - s.r * Math.sin(s.a0 + s.sweep / 2) + (o.labelDy ?? -14) };
   if (s.k === 'poly') { const c = s.pts.reduce((a, p) => ({ x: a.x + p.x / s.pts.length, y: a.y + p.y / s.pts.length }), { x: 0, y: 0 }); return { x: c.x + (o.labelDx ?? 0), y: c.y + (o.labelDy ?? 0) }; }
+  if (s.k === 'disk') return { x: s.c.x + (o.labelDx ?? -13), y: s.c.y - s.r + (o.labelDy ?? -34) };
+  if (s.k === 'sector') {
+    const angle = s.a0 + 0.25;
+    return { x: s.c.x + s.r * Math.cos(angle) + (o.labelDx ?? -33), y: s.c.y - s.r * Math.sin(angle) + (o.labelDy ?? -8) };
+  }
   if (s.k === 'paths' && s.paths[0]?.length) { const p = s.paths[0][Math.floor(s.paths[0].length / 2)]; return { x: p.x + 4, y: p.y - 12 }; }
   return undefined;
 }
@@ -1048,6 +1053,8 @@ function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, 
   const labels: string[] = [];
   const headers = Array.from({ length: cols }, (_, i) => {
     const source = sources[i];
+    const textHeader = o.def.k === 'table' ? o.def.textHeaders?.[i] : undefined;
+    if (textHeader) { labels.push(textHeader.text); return undefined; }
     const label = (source && measureName(page, results, source)) || (o.def.k === 'itertable' && i === 0 ? 'n' : s.cols[i]?.name ?? '');
     labels.push(label);
     // 迭代数据表的列沿用数值初象名称。普通测量表的表头才展开公式。
@@ -1061,7 +1068,8 @@ function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, 
     return layoutExpr(ctx, { t: 'bin', op: '/', a: { t: 'ref', id: 0 }, b: { t: 'ref', id: 1 } }, { ...options, nameOf: id => names[id] });
   });
   const headH = Math.max(o.def.k === 'itertable' ? rowH : 22 * scale, ...headers.map(h => h ? Math.ceil(h.asc + h.desc + 4 * scale) : 0));
-  const cell = (v: number, i: number) => Number.isNaN(Number(v)) ? '∞' : (i === 0 && s.intFirst ? String(v) : formatPlain(Number(v))).replace('-', '−');
+  const cell = (v: TableCell, i: number) => formatTableCell(v, value => Number.isNaN(Number(value)) ? '∞'
+    : (i === 0 && s.intFirst ? String(value) : formatPlain(Number(value))).replace('-', '−'));
   // 列宽只与内容、字体和表头有关：同一份结果（s.rows 是同一个数组）重绘时不再逐格量字。
   const key = `${ctx.font}|${JSON.stringify(labels)}|${headers.map(h => h?.w ?? 0).join(',')}|${scale}`;
   let cache = tableWidthCache.get(s.rows);

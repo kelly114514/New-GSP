@@ -28,8 +28,9 @@ it.each(['deg', 'rad', 'dir'] as const)('原版格式保存角度单位 %s 和�
   expect(reopened.results.get(4)?.shape).toMatchObject({ k: 'num', q: { v: angleUnit === 'deg' ? 90 : -90, u: 'angle' } });
 });
 
-it('角平分线上的点按原版类型 44 写出，读回后能沿射线移动', () => {
+it('角平分线上的点按原版类型 44 写出，拖动和换角后保留路径参数', () => {
   const st = new Store();
+  const scale = 15 * Math.sqrt(10);
   const path = st.run('画角平分线', () => {
     const a = st.add({ k: 'free', x: 434, y: 134 }).id;
     const v = st.add({ k: 'free', x: 234, y: 134 }).id;
@@ -42,12 +43,12 @@ it('角平分线上的点按原版类型 44 写出，读回后能沿射线移动
   const rec = readRecords(encoded.bytes).records.find(r => r.tag === 2003)!;
   const data = new DataView(rec.data.buffer, rec.data.byteOffset, rec.data.byteLength);
   expect(data.getUint16(2, true)).toBe(44);
-  expect(data.getFloat64(4, true)).toBeCloseTo(1.4000714);
+  expect(data.getFloat64(4, true)).toBeCloseTo(66 / scale, 10);
   const decoded = decodeGsp(encoded.bytes);
   const restored = new Store(decoded.doc);
-  const drag = projectOnPath(restored.page, restored.results, path, { x: 366, y: 266 }, true)!;
-  expect(drag.abs).toBe(true);
-  restored.run('拖动', () => restored.update(pt.id, { k: 'onpath', path, t: drag.t, abs: true }));
+  const drag = projectOnPath(restored.page, restored.results, path, { x: 366, y: 266 })!;
+  expect(drag.abs).toBeUndefined();
+  restored.run('拖动', () => restored.update(pt.id, { k: 'onpath', path, t: drag.t }));
   const shape = restored.results.get(pt.id)?.shape;
   expect(shape?.k).toBe('pt');
   if (shape?.k !== 'pt') throw new Error('附着点无定义');
@@ -57,7 +58,24 @@ it('角平分线上的点按原版类型 44 写出，读回后能沿射线移动
   if (!saved.ok) throw new Error(saved.reason);
   const records = readRecords(saved.bytes).records;
   expect(records.filter(r => r.tag !== 2003)).toEqual(readRecords(encoded.bytes).records.filter(r => r.tag !== 2003));
-  expect(decodeGsp(saved.bytes).doc.pages[0].objects.at(-1)?.def).toMatchObject({ t: drag.t, abs: true });
+  const savedPoint = decodeGsp(saved.bytes).doc.pages[0].objects.at(-1)?.def;
+  expect(savedPoint).toMatchObject({ k: 'onpath', path, t: drag.t });
+  expect(savedPoint).not.toHaveProperty('abs');
+
+  const measured = restored.add({ k: 'measure', m: 'pointvalue', refs: [pt.id, path] });
+  const plotted = restored.add({ k: 'pointval', path, value: measured.id });
+  const value = restored.results.get(measured.id)?.shape;
+  expect(value?.k === 'num' && value.q.v).toBeCloseTo(132 / scale, 10);
+  expect(restored.results.get(plotted.id)?.shape).toEqual(shape);
+
+  restored.run('改变夹角', () => restored.moveFree(3, 434, 334));
+  const moved = restored.results.get(pt.id)?.shape;
+  if (moved?.k !== 'pt') throw new Error('改变夹角后附着点无定义');
+  expect(moved.p.x).toBeCloseTo(234 + 132 * (1 + Math.SQRT1_2), 10);
+  expect(moved.p.y).toBeCloseTo(134 + 132 * Math.SQRT1_2, 10);
+  restored.run('改变为平角', () => restored.moveFree(3, 34, 134));
+  expect(restored.results.get(path)?.status).toBe('undefined');
+  expect(restored.results.get(pt.id)?.status).toBe('undefined');
 });
 
 it('多边形附着点保留原版边参数，父多边形恢复后继续求值', () => {

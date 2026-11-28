@@ -29,6 +29,22 @@ describe('局部文本样式', () => {
     st.add({ k: 'text', text: '甲乙', at: { x: 10, y: 10 }, w: 100, h: 30, font: f, runs: [{ text: '甲', font: f }, { text: '乙', font: f }] });
     expect(encodeFile(st.doc, undefined).ok).toBe(true);
   });
+  it('空白行和空的下标基底使用原版可读的文字占位', () => {
+    const st = new Store(newDoc('空白公式'));
+    const text = '甲\n\n乙';
+    st.add({ k: 'text', text, at: { x: 16, y: 16 }, w: 80, h: 80, font: f,
+      runs: [{ text: '甲', font: { ...f, bold: true } }, { text: '\n\n乙', font: f }] });
+    const subscript: RichNode = { t: 'sub', base: { t: 'row', items: [] }, sub: { t: 'run', text: 'x', font: f } };
+    st.add({ k: 'text', text: '_(x)', at: { x: 16, y: 120 }, w: 80, h: 50, font: f, math: subscript, mathText: '_(x)' });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const markup = readRecords(saved.bytes).records.filter(r => r.tag === 2300).map(r => new TextDecoder().decode(r.data.subarray(18)));
+    expect(markup[0]).toContain("<H<T''>>");
+    expect(markup[1]).toContain("<-<T''>");
+    const [plain, formula] = decodeFile(saved.bytes, '空白公式.gsp').doc.pages[0].objects;
+    expect(plain.def).toMatchObject({ text });
+    expect(formula.def).toMatchObject({ math: subscript });
+  });
   it('分段样式在动态引用展开、换行和原版格式读回后保留', () => {
     const st = new Store(newDoc('文本'));
     const param = st.add({ k: 'param', name: 'a', value: 5.5, unit: 'none', showEdit: true }, { at: { x: 10, y: 10 } });
@@ -86,14 +102,17 @@ describe('局部文本样式', () => {
   });
   it('分数公式结构写入原版格式后仍可按公式排版', () => {
     const st = new Store(newDoc('公式'));
-    const text = 'z→1z', math: RichNode = { t: 'col', items: [{ t: 'row', items: [
-      { t: 'run', text: 'z→', font: f },
-      { t: 'frac', num: { t: 'run', text: '1', font: f }, den: { t: 'run', text: 'z', font: f } },
-    ] }] };
-    const o = st.add({ k: 'text', text, at: { x: 20, y: 20 }, w: 100, h: 50, font: f, math, mathText: text });
-    const encoded = encodeFile(st.doc, undefined); expect(encoded.ok).toBe(true);
-    if (!encoded.ok) return;
-    expect(decodeFile(encoded.bytes, 'x.gsp').doc.pages[0].objects[0].def).toEqual(o.def);
+    const font = { ...f, name: 'Arial', size: 24, bold: true, color: '#000080' };
+    const text = 'z→1z';
+    const row: RichNode = { t: 'row', items: [
+      { t: 'run', text: 'z→', font },
+      { t: 'frac', num: { t: 'run', text: '1', font }, den: { t: 'run', text: 'z', font } },
+    ] };
+    const objects = ([row, { t: 'col', items: [row] }] satisfies RichNode[]).map((math, index) =>
+      st.add({ k: 'text', text, at: { x: 20, y: 20 + index * 70 }, w: 100, h: 50, font, math, mathText: text }));
+    const encoded = encodeFile(st.doc, undefined);
+    if (!encoded.ok) throw new Error(encoded.reason);
+    expect(decodeFile(encoded.bytes, 'x.gsp').doc.pages[0].objects.map(o => o.def)).toEqual(objects.map(o => o.def));
   });
   it('上下标、根号和括号结构写入原版格式后保留', () => {
     const x: RichNode = { t: 'run', text: 'x', font: f }, two: RichNode = { t: 'run', text: '2', font: f };
@@ -107,6 +126,32 @@ describe('局部文本样式', () => {
       const encoded = encodeFile(st.doc, undefined); expect(encoded.ok).toBe(true);
       if (encoded.ok) expect(decodeFile(encoded.bytes, 'x.gsp').doc.pages[0].objects[0].def).toEqual(o.def);
     }
+  });
+  it('含公式的文本保留编辑时非数字下标括号的字体样式', () => {
+    const st = new Store(newDoc('公式'));
+    const font = { ...f, italic: true, color: '#000080' };
+    const math: RichNode = { t: 'sub', base: { t: 'run', text: 'Q', font }, sub: { t: 'run', text: 'n', font }, font };
+    const text = 'Q_(n)';
+    st.add({ k: 'text', text, at: { x: 20, y: 20 }, w: 100, h: 50, font: f,
+      math, mathText: text, runs: [{ text, font }] });
+    const encoded = encodeFile(st.doc, undefined);
+    if (!encoded.ok) throw new Error(encoded.reason);
+    const back = decodeFile(encoded.bytes, 'x.gsp').doc.pages[0].objects[0].def;
+    expect(back).toMatchObject({ math, mathText: text });
+    if (back.k !== 'text') throw new Error('缺公式文本');
+    expect(back.runs?.map(r => r.text).join('')).toBe(text);
+    expect(back.runs?.every(r => r.font.italic && r.font.color === font.color)).toBe(true);
+  });
+  it('向量标记重编码后保留括号和分量分隔', () => {
+    const st = new Store(newDoc('公式'));
+    const components: RichNode[] = [{ t: 'run', text: 'x', font: f }, { t: 'run', text: 'y', font: f }];
+    const math: RichNode = { t: 'paren', body: { t: 'row', items: components }, font: f, vector: true };
+    const text = '(x, y)';
+    st.add({ k: 'text', text, at: { x: 20, y: 20 }, w: 100, h: 50, font: f, math, mathText: text });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const result = decodeFile(saved.bytes, 'x.gsp').doc.pages[0].objects[0].def;
+    expect(result).toMatchObject({ math, text });
   });
   it('画布绘制各段字体和颜色', () => {
     const calls: { text: string; font: string; color: string }[] = [];

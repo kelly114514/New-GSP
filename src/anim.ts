@@ -3,7 +3,7 @@ import { motionPathParameter, pathPointAt, polygonEdgeAt, projectOnPath, type Sh
 import { dragSysUnit } from './core/construct';
 import * as G from './core/geom';
 import { ancestors, parentsOf, type ButtonAction, type Id, type Obj, type Page } from './core/model';
-import { animationScalar, defaultParameterAnimation, parameterAnimation } from './gsp/animation';
+import { animationScalar, defaultParameterAnimation, originalAnimationOptions, parameterAnimation, targetAnimationSpec } from './gsp/animation';
 import type { Store } from './core/store';
 import type { App } from './app';
 import type { DocView } from './ui/docview';
@@ -14,8 +14,9 @@ type Direction = 'forward' | 'backward' | 'bounce' | 'random';
 const ANIMATION_PX_PER_SEC = { slow: 35, medium: 105, fast: 175, high: 600 };
 type AnimateButton = Extract<ButtonAction, { type: 'animate' }>;
 type ParamRun = NonNullable<ReturnType<typeof parameterAnimation>> & { initial: number; elapsed: number; distance: number };
-interface Run { view: DocView; page: Page; id: Id; dir: Direction; rate: number; factor: number; sign: 1 | -1; v?: { x: number; y: number }; param?: ParamRun }
-interface Move { view: DocView; page: Page; id: Id; from: G.Pt; to: G.Pt; elapsed: number; dur: number; follow?: { id: Id; speed: Speed }; t?: [number, number]; value?: [number, number]; sys?: Id }
+interface PathOnceRun { initialT: number; traveled: number }
+interface Run { view: DocView; page: Page; id: Id; dir: Direction; rate: number; factor: number; sign: 1 | -1; v?: { x: number; y: number }; param?: ParamRun; pathOnce?: PathOnceRun }
+interface Move { view: DocView; page: Page; id: Id; from: G.Pt; to: G.Pt; elapsed: number; dur: number; group?: object; follow?: { id: Id; speed: Speed }; t?: [number, number]; value?: [number, number]; sys?: Id }
 export interface AnimatorRuntime { now(): number; random(): number; requestFrame(cb: FrameRequestCallback): number; cancelFrame(id: number): void }
 const DEFAULT_RUNTIME: AnimatorRuntime = {
   now: () => performance.now(), random: () => Math.random(),
@@ -117,28 +118,49 @@ export class Animator {
     if (allOn) { this.stopFor(view, targets); }
     else for (const o of targets) {
       if (this.isAnimating(view, o.id)) continue;
-      const d = dir ?? o.anim?.direction ?? 'forward';
+      const buttonIndex = button ? button.targets.indexOf(o.id) : -1;
+      const spec = button ? targetAnimationSpec(button, buttonIndex >= 0 ? buttonIndex : 0) : undefined;
+      const d = (buttonIndex >= 0 ? spec?.direction : dir) ?? o.anim?.direction ?? 'forward';
       const ang = this.runtime.random() * Math.PI * 2;
       const st = view.store;
-      const numeric = o.def.k === 'param' ? button ? parameterAnimation(button, o.def.unit)
+      const targetIdx = buttonIndex >= 0 ? buttonIndex : 0;
+      const numeric = o.def.k === 'param' ? button ? parameterAnimation(button, o.def.unit, targetIdx)
         : speed === undefined && !o.anim ? defaultParameterAnimation(o.def.unit) : undefined : undefined;
+      if (o.def.k === 'param' && !numeric && button) {
+        const raw = originalAnimationOptions(button.gspOptions);
+        if (raw) {
+          const base = raw.length >= 4 + 32 * (targetIdx + 1) ? 4 + 32 * targetIdx : 4;
+          const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+          if (dv.getFloat32(base + 8, true) !== 0 || dv.getFloat32(base + 16, true) !== 25600) continue;
+        }
+      }
       const initial = o.def.k === 'param' ? st.ctx.valOverride?.get(o.id) ?? o.def.value : 0;
       if (numeric && (initial > numeric.max || initial < numeric.min) && d !== 'random') continue;
       const sign = d === 'backward' || d === 'bounce' && numeric && initial === numeric.max ? -1 : 1;
-      const rate = numeric ? numeric.amount / numeric.interval : this.animationRate(o, speed ?? o.anim?.speed ?? 'medium');
+      const targetSpeed = (buttonIndex >= 0 ? spec?.speed : speed) ?? o.anim?.speed ?? 'medium';
+      const rate = numeric ? numeric.amount / numeric.interval : this.animationRate(o, targetSpeed);
       const param = numeric ? { ...numeric, initial, elapsed: numeric.discrete || d === 'random' ? numeric.interval : 0, distance: 0 } : undefined;
-      this.runs.push({ view, page: st.page, id: o.id, dir: d, rate, factor: 1, sign, param, v: o.def.k === 'free' ? { x: Math.cos(ang), y: Math.sin(ang) } : undefined });
+      const onceFlag = (buttonIndex >= 0 ? spec?.once : button?.once) ?? false;
+      const pathOnce = o.def.k === 'onpath' && onceFlag ? {
+        initialT: st.ctx.tOverride?.get(o.id) ?? motionPathParameter(o.def, st.results.get(o.def.path)?.shape),
+        traveled: 0,
+      } : undefined;
+      this.runs.push({ view, page: st.page, id: o.id, dir: d, rate, factor: 1, sign, param, pathOnce, v: o.def.k === 'free' ? { x: Math.cos(ang), y: Math.sin(ang) } : undefined });
     }
     this.paused = false;
     if (this.runs.length) this.app.motion.show();   // 动画开始时运动控制台自动出现
     this.kick(); this.app.refresh();
   }
-  moveTo(view: DocView, from: Id, to: Id, speed: Speed, initial = false) {
+  movePairs(view: DocView, pairs: [Id, Id][], speed: Speed, initial = false) {
+    const group = pairs.length > 1 ? {} : undefined;
+    for (const [from, to] of pairs) this.moveTo(view, from, to, speed, initial, group);
+  }
+  moveTo(view: DocView, from: Id, to: Id, speed: Speed, initial = false, group?: object) {
     const st = view.store, a = st.results.get(from)?.shape, targetDef = st.get(to)?.def;
     const b = initial && targetDef?.k === 'free' ? { k: 'pt' as const, p: { x: targetDef.x, y: targetDef.y } } : st.results.get(to)?.shape;
     const def = st.get(from)?.def;
     if (a?.k === 'num' && b?.k === 'num' && def?.k === 'param') {
-      this.moves.push({ view, page: st.page, id: from, from: { x: 0, y: 0 }, to: { x: 0, y: 0 }, value: [a.q.v, b.q.v], elapsed: 0, dur: speed === 'high' ? 0.01 : 0.5 }); this.kick(); return;
+      this.moves.push({ view, page: st.page, id: from, from: { x: 0, y: 0 }, to: { x: 0, y: 0 }, value: [a.q.v, b.q.v], elapsed: 0, dur: speed === 'high' ? 0.01 : 0.5, group }); this.kick(); return;
     }
     if (a?.k !== 'pt' || b?.k !== 'pt') return;
     const sys = st.page.objects.find(o => o.def.k === 'sys' && [o.def.unitX, o.def.unitY].includes(from));
@@ -149,19 +171,33 @@ export class Animator {
     from = driver.id;
     if (driverDef?.k !== 'free' && driverDef?.k !== 'onpath' && !sys) return;
     let t: [number, number] | undefined;
+    let moveDist = G.dist(a.p, b.p);
     if (driverDef?.k === 'onpath') {
+      const pathShape = st.results.get(driverDef.path)?.shape;
       const p = projectOnPath(st.page, st.results, driverDef.path, driver.target, !!driverDef.abs); if (!p) return;
+      const startT = st.ctx.tOverride?.get(from) ?? motionPathParameter(driverDef, pathShape);
       let target = p.t;
-      if (st.results.get(driverDef.path)?.shape?.k === 'circle') target = driverDef.t + ((target - driverDef.t + Math.PI) % G.TAU + G.TAU) % G.TAU - Math.PI;
-      t = [st.ctx.tOverride?.get(from) ?? motionPathParameter(driverDef, st.results.get(driverDef.path)?.shape), target];
+      if (pathShape?.k === 'circle') {
+        target = startT + ((target - startT + Math.PI) % G.TAU + G.TAU) % G.TAU - Math.PI;
+        moveDist = Math.abs(target - startT) * pathShape.c.r;
+      } else if (pathShape?.k === 'disk') {
+        moveDist = Math.abs(target - startT) * pathShape.r;
+      } else if (pathShape?.k === 'arc' || pathShape?.k === 'sector') {
+        moveDist = Math.abs(target - startT) * pathShape.r * pathShape.sweep;
+      } else if (pathShape?.k === 'poly') {
+        moveDist = Math.abs(target - startT) * G.polygonPerimeter(pathShape.pts);
+      } else {
+        moveDist = G.dist(start.p, p.p);
+      }
+      t = [startT, target];
     }
-    const dur = this.moveDuration(G.dist(a.p, b.p), speed);
+    const dur = this.moveDuration(moveDist, speed);
     const follow = !initial && !t && !sys && def?.k === 'free' && targetDef?.k === 'free' ? { id: to, speed } : undefined;
-    this.moves.push({ view, page: st.page, id: from, from: start.p, to: driver.target, elapsed: 0, dur, follow, ...(t ? { t } : {}), ...(sys ? { sys: sys.id } : {}) });
+    this.moves.push({ view, page: st.page, id: from, from: start.p, to: driver.target, elapsed: 0, dur, group, follow, ...(t ? { t } : {}), ...(sys ? { sys: sys.id } : {}) });
     const delta = G.sub(driver.target, start.p);
     for (const id of driver.along ?? []) {
       const shape = st.results.get(id)?.shape;
-      if (shape?.k === 'pt') this.moves.push({ view, page: st.page, id, from: shape.p, to: G.add(shape.p, delta), elapsed: 0, dur });
+      if (shape?.k === 'pt') this.moves.push({ view, page: st.page, id, from: shape.p, to: G.add(shape.p, delta), elapsed: 0, dur, group });
     }
     this.kick();
   }
@@ -209,10 +245,22 @@ export class Animator {
         const absolute = o.def.abs && path.k === 'line';
         let step = absolute ? advance : advance / len;
         if (path.k === 'circle' || path.k === 'disk') step = advance / Math.max(1, len) * G.TAU;
-        const lo = path.k === 'line' && path.s.ext !== 'segment' ? (absolute ? (path.s.ext === 'ray' ? 0 : -1500) : -2) : 0;
-        const hi = absolute ? 1500 : path.k === 'line' && path.s.ext !== 'segment' ? 3 : path.k === 'circle' || path.k === 'disk' ? Infinity : 1;
+        const isRay = path.k === 'line' && path.s.ext === 'ray';
+        const isLine = path.k === 'line' && path.s.ext === 'line';
+        const lo = isRay ? 0 : isLine ? (absolute ? -1500 : -2) : 0;
+        const hi = absolute ? 1500 : isRay ? 2 : isLine ? 3 : path.k === 'circle' || path.k === 'disk' ? Infinity : 1;
         const wraps = path.k === 'poly' || path.k === 'circle' || path.k === 'disk';
         if (r.dir === 'random') r.sign = this.runtime.random() < 0.05 ? (r.sign === 1 ? -1 : 1) : r.sign;
+        if (r.pathOnce && r.dir !== 'bounce') {
+          const cyclePx = wraps ? len : absolute ? hi - lo : (hi - lo) * len;
+          r.pathOnce.traveled += advance;
+          if (r.pathOnce.traveled >= cyclePx) {
+            st.ctx.tOverride.set(r.id, r.pathOnce.initialT);
+            this.runs = this.runs.filter(run => run !== r);
+            mark(r.view, r.id);
+            continue;
+          }
+        }
         t += step * r.sign;
         if (!wraps) t = cycleValue(r, t, lo, hi);
         st.ctx.tOverride.set(r.id, t);
@@ -285,31 +333,37 @@ export class Animator {
     return distance / (typeof speed === 'number' ? speed : ANIMATION_PX_PER_SEC[speed]);
   }
 
-  /** 同时移动的自由目标按其终点计算，所有动作入队后才解析，避免取决于按钮顺序。 */
+  /** 同时移动的自由目标按其终点计算，且同一移动按钮内的多组点按最长耗时同步到达。 */
   private resolveMoveTargets() {
-    if (!this.moves.some(m => m.follow)) return;
-    const targets = new Map<DocView, Map<Id, Move>>();
-    for (const move of this.moves) {
-      if (move.t || move.value || move.sys) continue;
-      const group = targets.get(move.view) ?? new Map<Id, Move>();
-      group.set(move.id, move);
-      targets.set(move.view, group);
-    }
-    for (const move of this.moves) {
-      if (!move.follow) continue;
-      const group = targets.get(move.view);
-      const visited = new Set<Id>([move.id]);
-      let target = group?.get(move.follow.id);
-      while (target) {
-        if (visited.has(target.id)) { target = undefined; break; }
-        visited.add(target.id);
-        const next = target.follow && group?.get(target.follow.id);
-        if (!next) break;
-        target = next;
+    if (this.moves.some(m => m.follow)) {
+      const targets = new Map<DocView, Map<Id, Move>>();
+      for (const move of this.moves) {
+        if (move.t || move.value || move.sys) continue;
+        const group = targets.get(move.view) ?? new Map<Id, Move>();
+        group.set(move.id, move);
+        targets.set(move.view, group);
       }
-      if (!target || G.dist(move.to, target.to) < G.EPS) continue;
-      move.to = target.to;
-      move.dur = this.moveDuration(G.dist(move.from, move.to), move.follow.speed);
+      for (const move of this.moves) {
+        if (!move.follow) continue;
+        const group = targets.get(move.view);
+        const visited = new Set<Id>([move.id]);
+        let target = group?.get(move.follow.id);
+        while (target) {
+          if (visited.has(target.id)) { target = undefined; break; }
+          visited.add(target.id);
+          const next = target.follow && group?.get(target.follow.id);
+          if (!next) break;
+          target = next;
+        }
+        if (!target || G.dist(move.to, target.to) < G.EPS) continue;
+        move.to = target.to;
+        move.dur = this.moveDuration(G.dist(move.from, move.to), move.follow.speed);
+      }
+    }
+    if (this.moves.some(m => m.group)) {
+      const maxDur = new Map<object, number>();
+      for (const m of this.moves) if (m.group) maxDur.set(m.group, Math.max(maxDur.get(m.group) ?? 0, m.dur));
+      for (const m of this.moves) if (m.group) m.dur = maxDur.get(m.group)!;
     }
   }
 

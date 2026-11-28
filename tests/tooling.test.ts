@@ -284,4 +284,73 @@ describe('创建工具 → 编码 → 解析 → 应用', () => {
     expect(acceptsInput('number', st.get(par)!)).toBe(true);
     expect(acceptsInput('number', st.get(co)!)).toBe(false);
   });
+  it('派生点、角度与比值度量、直线及圆弧路径作为显式前提写入 .gsp 后可解码并重放', () => {
+    const st = new Store();
+    const a = st.add({ k: 'free', x: 100, y: 150 });
+    const b = st.add({ k: 'free', x: 260, y: 150 });
+    const c = st.add({ k: 'free', x: 200, y: 270 });
+    const d = st.add({ k: 'free', x: 340, y: 270 });
+    const sAB = st.add({ k: 'seg', a: a.id, b: b.id });
+    const sCD = st.add({ k: 'seg', a: c.id, b: d.id });
+    const midAB = st.add({ k: 'mid', seg: sAB.id });
+    const lAC = st.add({ k: 'line', a: a.id, b: c.id });
+    const lBD = st.add({ k: 'line', a: b.id, b: d.id });
+    const interP = st.add({ k: 'inter', a: lAC.id, b: lBD.id, branch: 0 });
+    const cir = st.add({ k: 'circle', c: midAB.id, p: interP.id });
+    const angM = st.add({ k: 'measure', m: 'angle', refs: [a.id, c.id, b.id] }, { at: { x: 20, y: 20 } });
+    const rotPt = st.add({ k: 'rotate', src: b.id, center: a.id, angle: { mode: 'value', m: angM.id } });
+    const ratioM = st.add({ k: 'measure', m: 'ratio', refs: [sAB.id, sCD.id] }, { at: { x: 20, y: 50 } });
+    const dilPt = st.add({ k: 'dilate', src: b.id, center: a.id, ratio: { mode: 'value', m: ratioM.id } });
+    const perpL = st.add({ k: 'perp', pt: c.id, line: sAB.id });
+    const parOut = st.add({ k: 'parallel', pt: d.id, line: perpL.id });
+    const arc3 = st.add({ k: 'arc3', a: a.id, b: c.id, c: b.id });
+    const sectorOut = st.add({ k: 'arc-int', arc: arc3.id, mode: 'sector' });
+
+    const doc = new Store().doc;
+    doc.tools = [
+      ['派生点作圆', [midAB.id, interP.id, cir.id]],
+      ['角度旋转', [a.id, b.id, angM.id, rotPt.id]],
+      ['比值缩放', [a.id, b.id, ratioM.id, dilPt.id]],
+      ['直线平行', [perpL.id, d.id, parOut.id]],
+      ['圆弧扇形', [arc3.id, sectorOut.id]],
+    ].map(([name, sel]) => {
+      const made = createToolObjects(st.page, sel as number[]);
+      if ('error' in made) throw new Error(made.error);
+      // 编码器根据前提类型生成占位记录，只有工具作品保留构造依赖。
+      for (const o of made.objects.filter(o => !made.prereq.includes(o.id))) {
+        for (const p of parentsOf(o.def)) expect(made.objects.some(x => x.id === p)).toBe(true);
+      }
+      if (name === '派生点作圆') {
+        expect(made.objects.filter(o => made.prereq.includes(o.id)).map(o => o.def.k)).toEqual(['free', 'free']);
+      }
+      return encodeToolBody(made.objects, name as string, made.prereq);
+    });
+    const saved = encodeFile(doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const decodedTools = (decodeFile(saved.bytes, 't.gsp').doc.tools ?? []).map(emb => buildTool(emb, decodeToolBody(emb).page));
+    expect(decodedTools.map(t => t.inputs.map(i => i.kind))).toEqual([
+      ['point', 'point'], ['point', 'point', 'number'], ['point', 'point', 'number'], ['straight', 'point'], ['curve'],
+    ]);
+    const target = new Store();
+    const p1 = target.add({ k: 'free', x: 50, y: 100 });
+    const p2 = target.add({ k: 'free', x: 210, y: 100 });
+    const p3 = target.add({ k: 'free', x: 130, y: 220 });
+    const seg = target.add({ k: 'seg', a: p1.id, b: p2.id });
+    const mid = target.add({ k: 'mid', seg: seg.id });
+    const ln = target.add({ k: 'line', a: p1.id, b: p3.id });
+    const ang = target.add({ k: 'measure', m: 'angle', refs: [p1.id, p3.id, p2.id] });
+    const rat = target.add({ k: 'param', name: 'r', value: 0.5, unit: 'none', showEdit: true });
+    const arc = target.add({ k: 'arc3', a: p1.id, b: p3.id, c: p2.id });
+    for (const [tool, picks] of [
+      [decodedTools[0], [mid.id, p3.id]],
+      [decodedTools[1], [p1.id, p2.id, ang.id]],
+      [decodedTools[2], [p1.id, p2.id, rat.id]],
+      [decodedTools[3], [ln.id, p2.id]],
+      [decodedTools[4], [arc.id]],
+    ] as const) {
+      const out = applyTool(target, tool, [...picks], () => ({ x: 10, y: 10 }));
+      expect(out.length).toBeGreaterThan(0);
+      expect(out.every(o => target.results.get(o.id)?.status === 'ok')).toBe(true);
+    }
+  });
 });

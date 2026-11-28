@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { decodeGsp, encodeGsp } from '../src/gsp/codec';
-import { legacyBitmap } from '../src/gsp/bitmap';
+import { decode as decodePng } from 'fast-png';
+import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
+import { bitmapPng, legacyBitmap } from '../src/gsp/bitmap';
 import { evaluatePage } from '../src/core/engine';
 
 describe('原版页面剩余对象的证据回归', () => {
@@ -16,6 +17,26 @@ describe('原版页面剩余对象的证据回归', () => {
     expect(bmp.bytes.subarray(14)).toEqual(record.subarray(12));
     expect(legacyBitmap(record.slice(0, -1))).toBeUndefined();
     v.setInt32(16, 0x7fffffff, true); expect(legacyBitmap(record)).toBeUndefined();
+  });
+  it('无压缩位图转换时保留行序、忽略行填充及 32 位保留字节', () => {
+    for (const [bits, height] of [[24, 2], [32, -2]]) {
+      const record = new Uint8Array(12 + 40 + 16);
+      record.set(new TextEncoder().encode(' DIB'));
+      const v = new DataView(record.buffer);
+      v.setUint32(12, 40, true); v.setInt32(16, 2, true); v.setInt32(20, height, true);
+      v.setUint16(24, 1, true); v.setUint16(26, bits, true);
+      const top = bits === 24 ? [0, 0, 255, 0, 255, 0, 7, 8] : [0, 0, 255, 0, 0, 255, 0, 13];
+      const bottom = bits === 24 ? [255, 0, 0, 255, 255, 255, 9, 10] : [255, 0, 0, 128, 255, 255, 255, 255];
+      record.set(height < 0 ? [...top, ...bottom] : [...bottom, ...top], 52);
+      const bmp = legacyBitmap(record)!;
+      const encoded = bitmapPng(bmp.bytes);
+      if (!encoded) throw Error('位图转换失败');
+      const png = decodePng(encoded);
+      expect([png.width, png.height, png.channels]).toEqual([2, 2, 3]);
+      expect([...png.data]).toEqual([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+      expect([...decodePng(bitmapPng(bmp.bytes, true)!).data]).toEqual([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]);
+      expect(bitmapPng(bmp.bytes.slice(0, -1))).toBeUndefined();
+    }
   });
   const fixture = resolve(import.meta.dirname, '../../reference/raw/runtime/fixtures-p1/arc-measure.gsp');
   it.skipIf(!existsSync(fixture))('原版新建三点弧，度量→弧长，方法44读取与重新写入', () => {
@@ -34,5 +55,14 @@ describe('原版页面剩余对象的证据回归', () => {
     if (image?.def.k !== 'image') return;
     expect(image.def.w).toBeGreaterThan(0); expect(image.def.h).toBeGreaterThan(0);
     expect(Buffer.from(image.def.data, 'base64').subarray(0, 2).toString()).toBe('BM');
+    const saved = encodeFile(doc, undefined);
+    if (!saved.ok) throw Error(saved.reason);
+    const written = decodeGsp(saved.bytes).doc;
+    expect(written.pages[7].objects[38].def).toMatchObject({ k: 'image', mime: 'image/png', at: image.def.at, w: 308, h: 40 });
+    const png = written.pages[7].objects[38].def;
+    if (png.k !== 'image') throw Error('图片重读失败');
+    expect(decodePng(Buffer.from(png.data, 'base64')).data[3]).toBe(0);
+    expect([13, 15, 27, 53].map(id => written.pages[0].objects[id - 1].label)).toEqual(['m2', 'm6', 'm1', 'm10']);
+    expect(image.def.mime).toBe('image/bmp');
   });
 });

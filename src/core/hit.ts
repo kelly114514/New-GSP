@@ -3,7 +3,7 @@ import { isLine, type Shape } from './engine';
 import { warpHit } from './warp';
 import * as G from './geom';
 import type { Pt } from './geom';
-import type { Id, Obj, Page } from './model';
+import { formatTableCell, type Id, type Obj, type Page } from './model';
 import { classOf } from './construct';
 import type { Results } from './engine';
 
@@ -32,7 +32,11 @@ export function boxOf(o: Obj, r: Shape | undefined): Rect | undefined {
     if (actual) return { x0: o.at.x, y0: o.at.y, x1: o.at.x + actual.w, y1: o.at.y + actual.h };
     const scale = Math.max(1, (o.font?.size ?? (r.k === 'table' ? 14 : 18)) / (r.k === 'table' ? 14 : 18));
     // 表格的尺寸与 render.ts 的 drawTable 一致（没有画布时按每字符约 7.9 像素估算列宽）。
-    const tableW = r.k === 'table' ? Array.from({ length: Math.max(1, r.cols.length) }, (_, i) => Math.max(r.cols[i]?.name.length ?? 0, ...r.rows.map(row => (Number.isFinite(row[i]) ? (r.intFirst && i === 0 ? String(row[i]) : Math.abs(row[i]).toFixed(2)) : '∞').length + (row[i] < 0 ? 1 : 0))) * 7.9 * scale + 10 * scale).reduce((a, b) => a + b, 0) : 0;
+    const tableW = r.k === 'table' ? Array.from({ length: Math.max(1, r.cols.length) }, (_, i) => {
+      const cell = (value: number) => Number.isFinite(value) ? (r.intFirst && i === 0 ? String(value) : value.toFixed(2)) : '∞';
+      const width = r.rows.reduce((max, row) => Math.max(max, formatTableCell(row[i], cell).length), r.cols[i]?.name.length ?? 0);
+      return width * 7.9 * scale + 10 * scale;
+    }).reduce((a, b) => a + b, 0) : 0;
     const w = r.k === 'table' ? tableW : 150 * scale, h = r.k === 'table' ? (22 + 20 * r.rows.length) * scale : 20 * scale;
     return { x0: o.at.x, y0: o.at.y, x1: o.at.x + w, y1: o.at.y + h };
   }

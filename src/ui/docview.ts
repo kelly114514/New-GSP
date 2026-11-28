@@ -111,6 +111,7 @@ export class DocView {
   constructor(public app: App, store: Store) {
     this.fallbackDisplay = structuredClone(app.settings.display ?? DEFAULT_DISPLAY);
     this.store = store;
+    store.selection = () => this.sel;
     this.el.className = 'docwin';
     this.title.className = 'doctitle';
     this.canvas.className = 'cv'; this.trace.className = 'cv'; this.overlay.className = 'cv';

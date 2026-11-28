@@ -504,7 +504,9 @@ export function createToolObjects(page: Page, selection: Id[]): { objects: Obj[]
   const prereq = inputIds.map(id => order.get(id)!);
   if (!prereq.length) return { error: '选中的对象没有可用的前提条件' };
   const objects = list.map((o): Obj => {
-    const def = remapDef(JSON.parse(JSON.stringify(givenDefs.get(o.id) ?? o.def)), order);
+    const rawDef = givenDefs.get(o.id);
+    const baseDef = rawDef && isPointDef(rawDef) ? { k: 'free' as const, x: 0, y: 0 } : (rawDef ?? o.def);
+    const def = remapDef(JSON.parse(JSON.stringify(baseDef)), order);
     return { id: order.get(o.id)!, def: def.k === 'free' ? { k: 'free', x: 0, y: 0 } : def, style: { ...o.style }, hidden: sel.has(o.id) ? o.hidden : true, labelShown: !!o.toolLabel && o.labelShown, ...(o.toolLabel ? { toolLabel: true } : {}), ...(o.toolLabel && o.label ? { label: o.label } : {}), ...(o.trace ? { trace: true } : {}), ...(o.at ? { at: { ...o.at } } : {}) };
   });
   return { objects, prereq };

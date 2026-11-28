@@ -5,7 +5,7 @@ import { acceptsInput, applyTool, initialToolPathParameter, inputKindOf, toolInp
 import { readRichText } from '../src/gsp/richtext';
 import { remapDef } from '../src/core/remap';
 import { defaultStyle, type Obj } from '../src/core/model';
-import { decodeGsp, encodeGsp, readTools } from '../src/gsp/codec';
+import { decodeGsp, decodeToolBody, encodeFile, encodeGsp, readTools } from '../src/gsp/codec';
 import { readRecords } from '../src/gsp/records';
 import { clipStraight, drawPage, measureName } from '../src/ui/render';
 
@@ -17,6 +17,26 @@ const rec = (tag: number, data: Uint8Array = new Uint8Array()) => {
 const concat = (parts: Uint8Array[]) => { const b = new Uint8Array(parts.reduce((s, p) => s + p.length, 0)); let i = 0; for (const p of parts) { b.set(p, i); i += p.length; } return b; };
 
 describe('工具兼容修复', () => {
+  it('旧工具正文以新版记录保存时保留中文名、标签和前提', () => {
+    const sig = new Uint8Array(28); sig[0] = 4;
+    const point = new Uint8Array(16); point[6] = 1; point[8] = 4;
+    const position = new Uint8Array(16), xy = new DataView(position.buffer);
+    xy.setFloat64(0, 20, true); xy.setFloat64(8, 40, true);
+    const text = new Uint8Array([0xb2, 0xe2, 0xca, 0xd4, 0, 0]);
+    const label = new Uint8Array(30); label[0] = 6; label[22] = 4; label.set(text, 24);
+    const prereq = new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0]);
+    const legacy = readTools(concat([new TextEncoder().encode('GSP4'), rec(900, sig), rec(1002, new Uint8Array(36)),
+      rec(1100, text), rec(2000, point), rec(2005, label), rec(2201, position), rec(2007), rec(1204, prereq), rec(1003), rec(901)]))[0];
+    expect(legacy.legacy).toBe(true);
+    const st = new Store(); st.doc.tools = [legacy];
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const modern = readTools(saved.bytes)[0];
+    expect(modern).toMatchObject({ name: '测试', prereq: [1] });
+    expect(modern.legacy).toBeUndefined();
+    expect(decodeToolBody(modern).page.objects[0]).toMatchObject({ label: '测试', def: { k: 'free', x: 20, y: 40 }, style: { dash: 'dash', width: 1 } });
+  });
+
   it('渐近线附近的虚线轨迹只提交可见线段，普通与彩色轨迹都不绘制巨大屏外段', () => {
     const st = new Store(), o = object(1, { k: 'locus', driver: 2, out: 3, samples: 40 }); o.style.dash = 'dot';
     st.page.objects = [o];

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { encode as encodePng } from 'fast-png';
 import { Store } from '../src/core/store';
 import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
 import { parameterAnimation } from '../src/gsp/animation';
@@ -164,6 +165,34 @@ test('数据：新建参数、计算引用参数、制表、添加表中数据�
   expect(await kinds(page)).toContain('plotxy');
 });
 
+test('制表与添加表中数据保留同一列的两组坐标对', async ({ page }) => {
+  await scene(page);
+  await select(page, [1]);
+  await exec(page, 36964);
+  const coord = await page.evaluate(() => window.__app.active.store.page.objects.find((o: { def: { m?: string } }) => o.def.m === 'coords').id);
+  await select(page, [coord]);
+  await exec(page, 36972);
+  const table = await page.evaluate(() => window.__app.active.store.page.objects.at(-1).id);
+  const before = await page.evaluate(id => window.__app.active.store.get(id).def.rows[0][0], table);
+  expect(before).toHaveLength(2);
+  await page.evaluate(() => {
+    const store = window.__app.active.store;
+    store.run('移动测量点', () => store.update(1, { ...store.get(1).def, x: 270, y: 310 }));
+  });
+  await select(page, [table]);
+  const added = exec(page, 36973);
+  await expect(dlgTitle(page)).toHaveText('添加表中数据'); await ok(page); await added;
+  const rows = await page.evaluate(id => window.__app.active.store.get(id).def.rows, table);
+  expect(rows[0][0]).toEqual(before);
+  expect(rows[1][0]).toHaveLength(2);
+  expect(rows[1][0]).not.toEqual(before);
+  const deleted = exec(page, 36974);
+  await expect(dlgTitle(page)).toHaveText('删除表中数据');
+  await expect(page.locator('.dlg .check').first()).toContainText(`(${before[0].toFixed(2)}, ${before[1].toFixed(2)})`);
+  await page.locator('.dlg .check input').first().check(); await ok(page); await deleted;
+  expect(await page.evaluate(id => window.__app.active.store.get(id).def.rows, table)).toEqual([rows[1]]);
+});
+
 test('参数动画与路径点动画：开始、暂停，不修改构造定义；追踪留下痕迹', async ({ page }) => {
   await scene(page);
   await select(page, [4]); await exec(page, 36924);       // 线段上的点
@@ -305,6 +334,20 @@ test('选择父对象/子对象、全选、清除（删除依赖对象）', asyn
   expect(await kinds(page)).toEqual(['free', 'free', 'seg']);        // A 的线段 AB 和圆随之删除，BC 保留
 });
 
+test('全选保留已选顺序，父子对象只选可见项，显示隐藏对象按逆序选中', async ({ page }) => {
+  await scene(page);
+  await select(page, [3, 5]); await exec(page, 36911);
+  const selected = () => page.evaluate(() => window.__app.active.sel);
+  await select(page, [2]); await exec(page, 36889);
+  expect(await selected()).toEqual([2, 1, 4, 6]);
+  await select(page, [6, 4]); await exec(page, 36890);
+  expect(await selected()).toEqual([1, 2]);
+  await select(page, [2]); await exec(page, 36891);
+  expect(await selected()).toEqual([4]);
+  await exec(page, 36912);
+  expect(await selected()).toEqual([5, 3]);
+});
+
 test('锁定的界面选项：显示文本工具栏、运动控制台、隐藏工具箱', async ({ page }) => {
   await exec(page, 36921); await expect(page.locator('#textbar')).toBeVisible();
   await exec(page, 36922); await expect(page.locator('.motion')).toBeVisible();
@@ -337,6 +380,29 @@ test('轨迹：圆上的点与它的中点构造轨迹', async ({ page }) => {
   await exec(page, 36938);
   const n = await page.evaluate(() => { const o = window.__app.active.store.page.objects.at(-1); return window.__app.active.store.results.get(o.id).shape.paths[0].length; });
   expect(n).toBeGreaterThan(100);
+});
+
+test('轨迹：路径点和随动图片可用构造命令生成图片轨迹', async ({ page }) => {
+  await scene(page);
+  const png = encodePng({ width: 1, height: 1, channels: 3, data: Uint8Array.of(252, 0, 199) });
+  const { driver, out } = await page.evaluate(data => {
+    const store = window.__app.active.store;
+    const driver = store.add({ k: 'onpath', path: 4, t: 0.4 }).id;
+    const out = store.add({ k: 'image', data, mime: 'image/png', at: { x: 0, y: 0 }, w: 1, h: 1,
+      placement: { kind: 'center', center: driver, sx: 4, sy: 4, angle: 0 } }).id;
+    return { driver, out };
+  }, Buffer.from(png).toString('base64'));
+  await select(page, [out, driver]);
+  expect((await page.evaluate(() => window.__app.queryMenu(36938))).enabled).toBe(true);
+  await exec(page, 36938);
+  const { doc, id, count } = await page.evaluate(() => {
+    const view = window.__app.active, id = view.sel[0];
+    return { doc: view.store.doc, id, count: view.store.results.get(id).shape.items.length };
+  });
+  expect(count).toBe(31);
+  const saved = encodeFile(doc, undefined);
+  if (!saved.ok) throw new Error(saved.reason);
+  expect(decodeGsp(saved.bytes).doc.pages[0].objects.find(o => o.id === id)?.def).toEqual({ k: 'locus', driver, out, samples: 31 });
 });
 
 test('信息工具：单击对象出现气泡，再点别的对象前一个气泡保留', async ({ page }) => {

@@ -8,7 +8,7 @@ import {
 import { derive, q } from './core/expr';
 import { evaluateExpression, functionExpression } from './core/engine';
 import type { Obj, Id, MeasureKind, Def } from './core/model';
-import { ancestors, descendants, isPathDef, pageAutoSnap, parentsOf } from './core/model';
+import { ancestors, baseGeometryDef, descendants, isPathDef, pageAutoSnap, parentsOf } from './core/model';
 import { typeName } from './ui/render';
 import { canBePreimage, changeDepth } from './core/iterate';
 import { runIteration } from './ui/iterate';
@@ -70,11 +70,6 @@ const allOf = (s: Sel, list: Obj[]) => s.n > 0 && list.length === s.n;
 
 /** “应用于度量过的对象”：度量后给对象显示标签，度量值的名字才用得上它们。 */
 const autoLabel = (c: Ctx, refs: Id[]) => { if (c.app.settings.autoLabelMeasured) labelMeasured(c.view.store, refs); };
-/** 重做：恢复的对象（新出现的）成为选择；否则保持原选择。 */
-function redoSelect(c: Ctx, before: Set<Id>) {
-  const back = c.view.store.page.objects.filter(o => !before.has(o.id)).map(o => o.id);
-  c.view.setSel(back.length ? back : c.view.sel);
-}
 /** 没有标记时，从可见点中标记离绘图区中心最近的点。 */
 function transformCenter(v: DocView): Id {
   const st = v.store, marked = v.marks.center;
@@ -95,7 +90,7 @@ function transformCenter(v: DocView): Id {
 function setStyleCmd(patch: (c: Ctx) => Partial<Obj['style']>, name: string, filter: (s: Sel) => Obj[]): CmdDef {
   return {
     enabled: (_c, s) => filter(s).length > 0,
-    run: (c, s) => { const ids = filter(s).map(o => o.id); c.view.store.run(name, () => c.view.store.setStyle(ids, patch(c))); },
+    run: (c, s) => { const ids = filter(s).map(o => o.id); c.view.store.run(name, () => c.view.store.setStyle(ids, patch(c)), { history: false }); },
   };
 }
 
@@ -169,8 +164,22 @@ def(36874, { run: c => c.app.print(c.view) });
 def(36875, { run: async c => { await c.app.quit(); } });
 
 // ---------------- 编辑 ----------------
-def(36876, { name: c => (c.shift && c.view.store.canUndo ? '撤消所有' : c.view.store.undoName ? `撤消${c.view.store.undoName}` : '撤消'), enabled: c => c.view.store.canUndo && !c.view.textEdit, run: c => { if (c.shift) while (c.view.store.canUndo) c.view.store.doUndo(); else c.view.store.doUndo(); c.view.setSel(c.view.sel); } });
-def(36877, { name: c => (c.shift && c.view.store.canRedo ? '重做所有' : c.view.store.redoName ? `重做${c.view.store.redoName}` : '重做'), enabled: c => c.view.store.canRedo && !c.view.textEdit, run: c => { const before = new Set(c.view.store.page.objects.map(o => o.id)); if (c.shift) while (c.view.store.canRedo) c.view.store.doRedo(); else c.view.store.doRedo(); redoSelect(c, before); } });
+def(36876, {
+  name: c => (c.shift && c.view.store.canUndo ? '撤消所有' : c.view.store.undoName ? `撤消${c.view.store.undoName}` : '撤消'), enabled: c => c.view.store.canUndo && !c.view.textEdit,
+  run: c => {
+    const st = c.view.store; let sel: Id[] | undefined;
+    if (c.shift) while (st.canUndo) sel = st.doUndo(); else sel = st.doUndo();
+    c.view.setSel(sel ?? c.view.sel);
+  },
+});
+def(36877, {
+  name: c => (c.shift && c.view.store.canRedo ? '重做所有' : c.view.store.redoName ? `重做${c.view.store.redoName}` : '重做'), enabled: c => c.view.store.canRedo && !c.view.textEdit,
+  run: c => {
+    const st = c.view.store, before = new Set(st.page.objects.map(o => o.id)); let sel: Id[] | undefined;
+    if (c.shift) while (st.canRedo) sel = st.doRedo(); else sel = st.doRedo();
+    c.view.setSel(sel ?? st.page.objects.filter(o => !before.has(o.id)).map(o => o.id));
+  },
+});
 def(36878, { enabled: (_c, s) => s.n > 0, run: c => { c.app.copy(c.view); c.app.clearSelected(c.view, '剪切'); } });
 def(36879, { enabled: (_c, s) => s.n > 0, run: c => c.app.copy(c.view) });
 def(36880, { name: c => (c.app.clipboardIsImage() ? (analyse(c.view).images.length ? '粘贴替换图片' : '粘贴图片') : '粘贴'), enabled: c => c.app.canPaste(), run: c => c.app.paste(c.view) });
@@ -179,8 +188,20 @@ def(36889, {
   name: c => { const t = c.app.toolSelectAllName(c.view); return t ? `选择所有${t}` : '全选'; },
   run: c => c.app.selectAll(c.view),
 });
-def(36890, { enabled: (_c, s) => s.objs.some(o => parentsOf(o.def).length > 0), run: (c, s) => { const ids = new Set<Id>(); for (const o of s.objs) for (const p of parentsOf(o.def)) ids.add(p); c.view.setSel([...ids]); } });
-def(36891, { enabled: (c, s) => s.objs.some(o => c.view.store.page.objects.some(x => parentsOf(x.def).includes(o.id))), run: (c, s) => { const ids = new Set<Id>(); for (const o of s.objs) for (const x of c.view.store.page.objects) if (parentsOf(x.def).includes(o.id)) ids.add(x.id); c.view.setSel([...ids]); } });
+def(36890, {
+  enabled: (_c, s) => s.objs.some(o => parentsOf(o.def).length > 0),
+  run: (c, s) => {
+    const ids = new Set(s.objs.flatMap(o => parentsOf(o.def)));
+    c.view.setSel(c.view.store.page.objects.filter(o => !o.hidden && ids.has(o.id)).map(o => o.id));
+  },
+});
+def(36891, {
+  enabled: (c, s) => s.objs.some(o => c.view.store.page.objects.some(x => parentsOf(x.def).includes(o.id))),
+  run: c => {
+    const selected = new Set(c.view.sel);
+    c.view.setSel(c.view.store.page.objects.filter(o => !o.hidden && parentsOf(o.def).some(id => selected.has(id))).map(o => o.id));
+  },
+});
 def(36892, {
   name: (_c, s) => (s.interiors.length ? `剪裁图片到${typeName(s.interiors[0]).replace('内部', '')}` : '剪裁图片到多边形'),
   enabled: (_c, s) => s.images.length === 1 && s.interiors.some(o => o.def.k === 'poly') && s.n === 2,
@@ -277,22 +298,33 @@ def(32893, { enabled: (c, s) => !!c.view.textEdit || fontTargets(s).length > 0, 
 def(36911, {
   name: (_c, s) => (s.n ? `隐藏${s.sameType ?? '对象'}` : '隐藏对象'),
   enabled: (_c, s) => s.n > 0,
-  run: (c, s) => { const ids = s.objs.map(o => o.id); c.view.store.run(`隐藏${s.sameType ?? '对象'}`, () => c.view.store.setHidden(ids, true)); c.view.setSel([]); },
+  run: (c, s) => { const ids = s.objs.map(o => o.id); c.view.store.run(`隐藏${s.sameType ?? '对象'}`, () => { c.view.store.setUndoInfo({ undoSel: ids.slice().reverse() }); c.view.store.setHidden(ids, true); }); c.view.setSel([]); },
 });
 function hiddenUserObjects(st: Store): Obj[] {
   // 方形坐标系的纵向单位点默认隐藏，是内部构造对象，不算“隐藏对象”；显示全部隐藏也不能改动它。
   const implicit = new Set(st.page.objects.flatMap(o => o.def.k === 'sys' ? [o.def.unitY] : []));
   return st.page.objects.filter(o => o.hidden && !implicit.has(o.id));
 }
-def(36912, { enabled: c => hiddenUserObjects(c.view.store).length > 0, run: c => { const hidden = hiddenUserObjects(c.view.store); c.view.store.run('显示所有隐藏', () => c.view.store.setHidden(hidden.map(o => o.id), false)); } });
+def(36912, {
+  enabled: c => hiddenUserObjects(c.view.store).length > 0,
+  run: c => {
+    const st = c.view.store;
+    const shown = hiddenUserObjects(st), ids = shown.map(o => o.id).reverse(), types = new Set(shown.map(typeName));
+    st.run(`显示${types.size === 1 ? [...types][0] : '对象'}`, () => { st.setUndoInfo({ undoSel: [], redoSel: ids }); st.setHidden(ids, false); });
+    c.view.setSel(ids);
+  },
+});
+function labelTargets(st: Store, objects: Obj[]): Obj[] {
+  const ids = new Set(objects.flatMap(o => o.def.k === 'poly' ? o.def.pts : [o.id]));
+  return [...ids].map(id => st.get(id)).filter((o): o is Obj => !!o);
+}
 def(36913, {
-  name: (_c, s) => (s.geo.length && s.geo.every(o => o.labelShown) ? '隐藏标签' : '显示标签'),
+  name: (c, s) => (s.geo.length && labelTargets(c.view.store, s.geo).every(o => o.labelShown) ? '隐藏标签' : '显示标签'),
   enabled: (_c, s) => s.geo.length > 0,
   run: (c, s) => {
-    const st = c.view.store, target = s.geo;
+    const st = c.view.store, target = labelTargets(st, s.geo);
     const show = !target.every(o => o.labelShown);
-    // 标签第一次分配时按选择顺序：最后选中的排在最前（原版实测）
-    st.run(show ? '显示标签' : '隐藏标签', () => { const order = show ? [...target].reverse() : target; for (const o of order) st.showLabel(o.id, show); });
+    st.run(show ? '显示标签' : '隐藏标签', () => { for (const o of target) st.showLabel(o.id, show); }, { history: false });
   },
 });
 def(36914, {
@@ -304,7 +336,7 @@ def(36915, {
   name: (_c, s) => (s.geo.length && s.geo.every(o => o.trace) ? '取消追踪' : '追踪'),
   enabled: (_c, s) => s.geo.length > 0 || s.objs.some(o => o.def.k === 'iterimg'),
   checked: (_c, s) => [...s.geo, ...s.objs.filter(o => o.def.k === 'iterimg')].every(o => o.trace),
-  run: (c, s) => { const targets = [...s.geo, ...s.objs.filter(o => o.def.k === 'iterimg')]; const on = !targets.every(o => o.trace); c.view.store.run('追踪', () => { for (const o of targets) o.trace = on; }); },
+  run: (c, s) => { const targets = [...s.geo, ...s.objs.filter(o => o.def.k === 'iterimg')]; const on = !targets.every(o => o.trace); c.view.store.run('追踪', () => { for (const o of targets) o.trace = on; }, { history: false }); },
 });
 def(36916, { enabled: c => c.view.hasTraces, run: c => c.view.eraseTraces() });
 /** 动画命令（原版采集 probe_animstate）：有动画在跑且没有选择时，四个命令管全部（暂停动画、全部加速、全部减速、停止所有运动）；
@@ -375,8 +407,14 @@ def(36934, {
     c.view.setSel(made);
   },
 });
+/** 原版实测（第四十轮）：圆上的弧要求两个点都正好在圆上（偏离 0.01 个像素就灰），圆心不行。 */
+const onCircle = (st: Store, circle: Obj, pts: Obj[]) => {
+  const shape = st.results.get(circle.id)?.shape;
+  if (shape?.k !== 'circle') return false;
+  return pts.every(p => { const r = st.results.get(p.id)?.shape; return r?.k === 'pt' && Math.abs(Math.hypot(r.p.x - shape.c.c.x, r.p.y - shape.c.c.y) - shape.c.r) < 1e-3; });
+};
 def(36935, {
-  enabled: (_c, s) => s.n === 3 && s.circles.length === 1 && s.pts.length === 2,
+  enabled: (c, s) => s.n === 3 && s.circles.length === 1 && s.pts.length === 2 && onCircle(c.view.store, s.circles[0], s.pts),
   run: (c, s) => { let m: Obj | undefined; c.view.store.run('构造弧', () => { m = constructArcOnCircle(c.view.store, s.circles[0].id, s.pts[0].id, s.pts[1].id); s.circles[0].style.dash = 'dash'; }); if (m) c.view.setSel([m.id]); },
 });
 def(36936, { enabled: (_c, s) => allOf(s, s.pts) && s.n === 3, run: (c, s) => { let m: Obj | undefined; c.view.store.run('构造弧', () => { m = constructOnce(c.view.store, { k: 'arc3', a: s.pts[0].id, b: s.pts[1].id, c: s.pts[2].id }); }); if (m) c.view.setSel([m.id]); } });
@@ -386,15 +424,17 @@ def(36937, {
   run: (c, s) => { let m: Obj[] = []; c.view.store.run('构造内部', () => { m = constructInterior(c.view.store, s.objs); }); c.view.setSel(m.map(o => o.id)); },
 });
 def(36938, {
-  enabled: (c, s) => s.n === 2 && s.onpath.length >= 1 && s.pts.length === 2 && locusPair(c, s) !== undefined,
+  enabled: (c, s) => locusPair(c, s) !== undefined,
   run: (c, s) => { const pair = locusPair(c, s)!; let m: Obj | undefined; c.view.store.run('构造轨迹', () => { m = constructLocus(c.view.store, pair[0], pair[1]); }); if (m) c.view.setSel([m.id]); },
 });
 function locusPair(c: Ctx, s: Sel): [Id, Id] | undefined {
+  if (s.n !== 2 || !s.onpath.length) return undefined;
   const st = c.view.store;
-  const [a, b] = s.pts;
+  const [a, b] = s.objs;
+  const validOutput = (o: Obj) => s.pts.includes(o) || (s.images.includes(o) && baseGeometryDef(st.page, o.def).k === 'image');
   const dependsOn = (x: Obj, root: Id): boolean => x.id !== root && (() => { const seen = new Set<Id>(); const walk = (id: Id): boolean => { if (id === root) return true; if (seen.has(id)) return false; seen.add(id); const o = st.get(id); return !!o && parentsOf(o.def).some(walk); }; return walk(x.id); })();
-  if (a.def.k === 'onpath' && dependsOn(b, a.id)) return [a.id, b.id];
-  if (b.def.k === 'onpath' && dependsOn(a, b.id)) return [b.id, a.id];
+  if (a.def.k === 'onpath' && validOutput(b) && dependsOn(b, a.id)) return [a.id, b.id];
+  if (b.def.k === 'onpath' && validOutput(a) && dependsOn(a, b.id)) return [b.id, a.id];
   return undefined;
 }
 
@@ -563,6 +603,7 @@ def(36963, {
     st.run('度量点的值', () => {
       for (const p of s.pts) {
         const path = s.paths[0]?.id ?? (p.def.k === 'onpath' ? p.def.path : undefined);
+        if (path !== undefined) autoLabel(c, [path, p.id]);   // 原版先给路径的端点、再给这个点显示标签
         if (path !== undefined) made.push(st.add({ k: 'measure', m: 'pointvalue', refs: [p.id, path] }, { at: c.app.nextTextPos(c.view) }).id);
       }
     });

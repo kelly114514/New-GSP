@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { encode as encodePng } from 'fast-png';
 import { Store } from '../src/core/store';
 import { decodeGsp, encodeFile } from '../src/gsp/codec';
 import { readRecords } from '../src/gsp/records';
@@ -24,6 +25,31 @@ function independentCircle(degenerate = false) {
 }
 
 describe('轨迹保存与原版互读', () => {
+  it.each(['seg', 'circle'] as const)('图片沿%s取样，保留记录数并按路径种类处理端点', pathKind => {
+    const st = new Store();
+    const a = st.add({ k: 'free', x: 220, y: 220 }).id;
+    const b = st.add({ k: 'free', x: 360, y: 220 }).id;
+    const path = st.add(pathKind === 'seg' ? { k: 'seg', a, b } : { k: 'circle', c: a, p: b }).id;
+    const driver = st.add({ k: 'onpath', path, t: 0.4 }).id;
+    const png = encodePng({ width: 1, height: 1, channels: 3, data: Uint8Array.of(252, 0, 199) });
+    const out = st.add({ k: 'image', data: Buffer.from(png).toString('base64'), mime: 'image/png', at: { x: 0, y: 0 }, w: 1, h: 1,
+      placement: { kind: 'center', center: driver, sx: 4, sy: 4, angle: 0 } }).id;
+    const trace = st.add({ k: 'locus', driver, out, samples: 2 });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const loaded = new Store(decodeGsp(saved.bytes).doc);
+    expect(loaded.get(trace.id)?.def).toEqual(trace.def);
+    const shape = loaded.results.get(trace.id)?.shape;
+    if (shape?.k !== 'multi') throw new Error('图片轨迹未求值');
+    const boxes = shape.items.map(box => {
+      if (box.k !== 'box' || !box.image) throw new Error('图片轨迹含无效落印');
+      return [Math.round(box.at.x + 2), Math.round(box.at.y + 2)];
+    });
+    expect(boxes).toEqual(pathKind === 'seg'
+      ? [[220, 220], [255, 220], [290, 220], [325, 220], [360, 220]]
+      : [[360, 220], [263, 87], [107, 138], [107, 302], [263, 353]]);
+  });
+
   it('独立圆路径、点和非点轨迹写出后保留路径与实际求值', () => {
     const { st, traces, path } = independentCircle();
     const encoded = encodeFile(st.doc, undefined);

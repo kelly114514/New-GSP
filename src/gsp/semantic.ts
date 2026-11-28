@@ -77,7 +77,7 @@ export function documentContent(doc: Doc): unknown {
     settings: { ...doc.settings, display: doc.pages[0] ? pageDisplay(doc, doc.pages[0]) : { ...DEFAULT_DISPLAY, ...doc.settings.display } }, paper: doc.paper, tools: doc.tools ?? [],
     pages: doc.pages.map(page => {
       const ids = new Map(page.objects.map((o, i) => [o.id, i + 1]));
-      return { name: page.name, labelCounter: page.labelCounter, autoSnap: pageAutoSnap(page), display: pageDisplay(doc, page), transforms: (page.transforms ?? []).map(t => ({ ...t, src: ids.get(t.src) ?? t.src, img: ids.get(t.img) ?? t.img })), savedSelection: (page.savedSelection ?? []).map(id => ids.get(id) ?? id), objects: page.objects.map(o => objectContent(o, page, ids)) };
+      return { name: page.name, labelCounter: page.labelCounter, labelCounters: page.labelCounters ?? {}, autoSnap: pageAutoSnap(page), display: pageDisplay(doc, page), transforms: (page.transforms ?? []).map(t => ({ ...t, src: ids.get(t.src) ?? t.src, img: ids.get(t.img) ?? t.img })), savedSelection: (page.savedSelection ?? []).map(id => ids.get(id) ?? id), objects: page.objects.map(o => objectContent(o, page, ids)) };
     }),
   };
 }

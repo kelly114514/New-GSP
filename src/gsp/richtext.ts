@@ -3,6 +3,20 @@ import type { FontSpec, TextRun } from '../core/model';
 
 /** 仅接受含文本、行列和已核验字体属性的标记；其它来源内容不能被整段替换。 */
 export function isPlainTextMarkup(bytes: Uint8Array): boolean {
+  return isMarkup(bytes, head => head === 'VL' || head === 'H' || /^S(?:#[0-9a-f]+|P[0-9a-f]*|[WSU][12]|[RGL][0-9a-f]+)*$/i.test(head));
+}
+
+/** 坐标度量的缓存可带备选容器与下标，但不能引用本页序号或字体表。 */
+export function isCoordinateCacheMarkup(bytes: Uint8Array): boolean {
+  return isMarkup(bytes, head => head === '?1' || head === 'H' || head === '-' || /^S(?:#[0-9a-f]+|[WSU][12]|[RGL][0-9a-f]+)*$/i.test(head), true);
+}
+
+/** 原版表格的说明文字快照不引用本页对象或字体序号。 */
+export function isTableTextMarkup(bytes: Uint8Array): boolean {
+  return bytes.length > 0 && isMarkup(bytes, head => ['VL', 'H', '-', '+', '0', 'SS1', 'SS2'].includes(head), true, '0');
+}
+
+function isMarkup(bytes: Uint8Array, accepts: (head: string) => boolean, requireChildren = false, emptyHead?: string): boolean {
   let at = 0;
   const ascii = (a: number, b: number) => String.fromCharCode(...bytes.subarray(a, b));
   const element = (depth: number): boolean => {
@@ -20,7 +34,8 @@ export function isPlainTextMarkup(bytes: Uint8Array): boolean {
     const start = at;
     while (at < bytes.length && bytes[at] !== 60 && bytes[at] !== 62) at++;
     const head = ascii(start, at);
-    if (head !== 'VL' && head !== 'H' && !/^S(?:#[0-9a-f]+|P[0-9a-f]*|[WSU][12]|[RGL][0-9a-f]+)*$/i.test(head)) return false;
+    if (head === emptyHead) return bytes[at++] === 62;
+    if (!accepts(head) || (requireChildren && bytes[at] !== 60)) return false;
     while (at < bytes.length && bytes[at] === 60) if (!element(depth + 1)) return false;
     return bytes[at++] === 62;
   };
@@ -112,10 +127,10 @@ export type RichNode =
   | { t: 'row'; items: RichNode[] }
   | { t: 'col'; items: RichNode[] }
   | { t: 'frac'; num: RichNode; den: RichNode }
-  | { t: 'sup'; base: RichNode; exp: RichNode }
-  | { t: 'sub'; base: RichNode; sub: RichNode }
+  | { t: 'sup'; base: RichNode; exp: RichNode; font?: FontSpec }
+  | { t: 'sub'; base: RichNode; sub: RichNode; font?: FontSpec }
   | { t: 'root'; body: RichNode }
-  | { t: 'paren'; body: RichNode; font: FontSpec };
+  | { t: 'paren'; body: RichNode; font: FontSpec; vector?: true };
 
 const STRUCT = new Set(['frac', 'sup', 'sub', 'root', 'paren']);
 export const hasStructure = (n: RichNode): boolean => STRUCT.has(n.t) || ((n.t === 'row' || n.t === 'col') && n.items.some(hasStructure));
@@ -129,7 +144,7 @@ export function readRichTextTree(bytes: Uint8Array, refCount: number, firstRef: 
     catch { return new TextDecoder('gbk').decode(data); }
   };
   const row = (items: RichNode[]): RichNode => (items.length === 1 ? items[0] : { t: 'row', items });
-  const element = (font: FontSpec): RichNode => {
+  const element = (font: FontSpec, vectorRows = false): RichNode => {
     if (bytes[at++] !== 60) { valid = false; return { t: 'row', items: [] }; }
     if (bytes[at] === 84) {
       at++;
@@ -148,7 +163,7 @@ export function readRichTextTree(bytes: Uint8Array, refCount: number, firstRef: 
     let directRef = false;
     while (at < bytes.length && bytes[at] === 60 && valid) {
       if (bytes[at + 1] === 63) directRef = true;
-      children.push(element(current));
+      children.push(element(current, head === '{'));
     }
     if (bytes[at++] !== 62) valid = false;
     const ref = /^\?1?x(?:([AD])(?=[0-9a-f]{4}$))?([0-9a-f]{1,4})$/i.exec(head);
@@ -161,15 +176,19 @@ export function readRichTextTree(bytes: Uint8Array, refCount: number, firstRef: 
     }
     const glyph = GLYPHS[head];
     if (glyph) return { t: 'run', text: glyph, font: { ...current } };
-    if (head === '{') return { t: 'paren', body: row(children), font: { ...current } };
+    if (head === '{') return { t: 'paren', body: row(children), font: { ...current }, vector: true };
     if (head === '(') return { t: 'paren', body: row(children), font: { ...current } };
     if (head === '/' && children.length === 2) return { t: 'frac', num: children[0], den: children[1] };
     if (head === 'R' && children.length >= 1) return { t: 'root', body: row(children) };
-    if (head === '+' && children.length === 2) return { t: 'sup', base: children[0], exp: children[1] };
-    if (head === '-' && children.length === 2) return { t: 'sub', base: children[0], sub: children[1] };
+    if ((head === '+' || head === '-') && children.length === 2) {
+      // 平铺编辑时，非数字上下标生成的括号沿用本层样式。
+      const override = JSON.stringify(current) === JSON.stringify(base) ? {} : { font: { ...current } };
+      return head === '+' ? { t: 'sup', base: children[0], exp: children[1], ...override }
+        : { t: 'sub', base: children[0], sub: children[1], ...override };
+    }
     const alternative = /^\?(\d+)$/.exec(head);
     if (alternative) return children[Math.max(0, Number(alternative[1]) - 1)] ?? { t: 'row', items: [] };
-    if (head.startsWith('V') && !directRef) return { t: 'col', items: children };
+    if (head.startsWith('V') && !vectorRows && !directRef) return { t: 'col', items: children };
     return row(children);
   };
   const items: RichNode[] = [];

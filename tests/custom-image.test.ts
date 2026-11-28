@@ -4,6 +4,7 @@ import { encode } from 'fast-png';
 import { Store } from '../src/core/store';
 import { applyCustomTransform, createSystem } from '../src/core/construct';
 import { decodeFile, decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
+import { readRecords } from '../src/gsp/records';
 import { compareContent } from '../src/gsp/semantic';
 import { hitAll } from '../src/core/hit';
 import { warpGrid } from '../src/core/warp';
@@ -157,6 +158,37 @@ describe('自定义变换作用于图片（方法 96）', () => {
     st.recompute();
     expect(drawn(st, partial.id)).toBeGreaterThan(0);
     expect(drawn(st, partial.id)).toBeLessThan(drawn(st, full.id) * 0.7);
+  });
+
+  it('裁剪图片旋转再平移时保留原裁剪尺寸和多边形依赖', () => {
+    const st = new Store();
+    const picture = { k: 'image', data: png(8, 6), mime: 'image/png', at: { x: 100, y: 100 }, w: 80, h: 60 } as const;
+    const image = st.add(picture, { hidden: true, src: { pictureLayer: 2 } });
+    const pts = [[100, 100], [140, 100], [140, 160], [100, 160]].map(([x, y]) => st.add({ k: 'free', x, y }).id);
+    const poly = st.add({ k: 'poly', pts }, { src: { pictureLayer: 4 } });
+    const clip = st.add({ k: 'image-clip', src: image.id, clip: poly.id, size: [8, 6, 4, 6] }, { src: { pictureLayer: 5 } });
+    const center = st.add({ k: 'free', x: 150, y: 200 });
+    const angle = st.add({ k: 'param', name: 'a', value: 90, unit: 'angle', showEdit: true }, { at: { x: 20, y: 20 } });
+    const rotated = st.add({ k: 'rotate', src: clip.id, center: center.id, angle: { mode: 'value', m: angle.id } });
+    const translated = st.add({ k: 'translate', src: rotated.id, by: { mode: 'vector', from: pts[0], to: pts[1] } });
+    st.add({ ...picture, at: { x: 10, y: 10 } });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw Error(saved.reason);
+
+    const records = readRecords(saved.bytes).records;
+    expect(records.filter(r => r.tag === 1300)).toHaveLength(1);
+    expect(records.filter(r => r.tag === 8004).map(r => [...r.data])).toEqual([[0, 0], [0, 0]]);
+    const sizes = records.filter(r => r.tag === 2316).map(r => {
+      const data = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+      return [0, 4, 8, 12].map(i => data.getUint32(i, true));
+    });
+    expect(sizes).toEqual([[8, 6, 8, 6], [8, 6, 4, 6], [8, 6, 4, 6], [8, 6, 4, 6], [8, 6, 8, 6]]);
+    const reopened = new Store(decodeGsp(saved.bytes).doc);
+    expect([image, poly, clip].map(o => reopened.get(o.id)?.src)).toEqual([{ pictureLayer: 2 }, { pictureLayer: 4 }, { pictureLayer: 5 }]);
+    const moved = reopened.results.get(translated.id)?.shape;
+    expect(moved?.k === 'box' ? moved.image?.clips?.[0] : undefined).toHaveLength(4);
+    reopened.moveFree(pts[1], 150, 100);
+    expect(reopened.results.get(translated.id)?.shape).not.toEqual(moved);
   });
 
   it('格数按采样数和长宽比分配，超过上限时按比例减少', () => {

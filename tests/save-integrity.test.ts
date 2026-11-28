@@ -6,7 +6,8 @@ import { compareContent, sourceSnapshot } from '../src/gsp/semantic';
 import { DEFAULT_DISPLAY, defaultStyle, newDoc, pageDisplay, type Doc, type Def } from '../src/core/model';
 import { readRecords } from '../src/gsp/records';
 import { Store } from '../src/core/store';
-import { evaluatePage } from '../src/core/engine';
+import { evaluatePage, tableCellOf } from '../src/core/engine';
+import { createSystem } from '../src/core/construct';
 import { applyDisplay, valueText } from '../src/ui/render';
 
 function pointDoc() {
@@ -24,6 +25,220 @@ function rejectWithoutLoss(doc: Doc, path: string) {
 }
 
 describe('保存完整性与失败保护', () => {
+  it('重编码保留数字页名、参数精度及参数和函数的工具标签', () => {
+    const st = new Store();
+    st.page.name = '141';
+    st.add({ k: 'param', name: 'n', value: 259182.0076495277, unit: 'none', showEdit: true }, { at: { x: 40, y: 40 }, toolLabel: true });
+    st.add({ k: 'func', name: 'f', expr: { t: 'x' }, param: 'x' }, { at: { x: 40, y: 80 }, toolLabel: true });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const back = decodeGsp(saved.bytes).doc;
+    expect(compareContent(st.doc, back)).toEqual([]);
+    expect(back.pages[0].objects[0].def).toMatchObject({ value: 259182.0076495277 });
+  });
+
+  it('旧版课件的 GBK 页名能够读出并以 UTF-8 重编码', () => {
+    const doc = pointDoc();
+    doc.pages[0].name = 'Page1';
+    const bytes = encodeGsp(doc);
+    const records = readRecords(bytes).records;
+    bytes[records.find(r => r.tag === 900)!.offset + 8] = 4;
+    bytes.set([0xc7, 0xf2, 0xcc, 0xe5, 0, 0], records.find(r => r.tag === 1100)!.offset + 8);
+    const input = decodeGsp(bytes);
+    expect(input.doc.pages[0].name).toBe('球体');
+    expect(encodeFile(input.doc, input.source)).toMatchObject({ ok: true, bytes });
+    expect(decodeGsp(encodeGsp(input.doc)).doc.pages[0].name).toBe('球体');
+  });
+
+  it('十进制小常量重编码后仍是表达式中的单个常量', () => {
+    const st = new Store();
+    const expr = { t: 'bin', op: '*', a: { t: 'num', v: 1e-11 }, b: { t: 'x' } } as const;
+    st.add({ k: 'func', name: 'f', expr, param: 'x' }, { at: { x: 40, y: 80 } });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    expect(decodeGsp(saved.bytes).doc.pages[0].objects[0].def).toMatchObject({ expr });
+  });
+
+  it('引用对象的计算和函数使用各自的方法号，计算保留单位类型', () => {
+    const st = new Store();
+    const angle = st.add({ k: 'param', name: 'a', value: 60, unit: 'angle', showEdit: true }, { at: { x: 30, y: 30 } });
+    const length = st.add({ k: 'param', name: 'd', value: 8, unit: 'distance', showEdit: true }, { at: { x: 30, y: 60 } });
+    const a = st.add({ k: 'calc', expr: { t: 'ref', id: angle.id }, unit: 'none' }, { at: { x: 30, y: 90 } });
+    const b = st.add({ k: 'calc', expr: { t: 'ref', id: length.id }, unit: 'angle' }, { at: { x: 30, y: 120 } });
+    st.add({ k: 'func', name: 'f', param: 'x', expr: { t: 'bin', op: '+', a: { t: 'x' }, b: { t: 'ref', id: length.id } } }, { at: { x: 30, y: 150 } });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const headers = readRecords(saved.bytes).records.filter(r => r.tag === 2000).slice(-3);
+    expect(headers.map(r => {
+      const header = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+      return [header.getUint16(0, true), header.getUint16(8, true)];
+    })).toEqual([[48, 51], [48, 49], [71, 57]]);
+    const back = new Store(decodeGsp(saved.bytes).doc);
+    expect(back.results.get(a.id)?.shape).toEqual({ k: 'num', q: { v: 60, u: 'angle' } });
+    expect(back.results.get(b.id)?.shape).toEqual({ k: 'num', q: { v: 8, u: 'distance' } });
+  });
+
+  it('重编码保留普通表格的标签', () => {
+    const st = new Store();
+    const n = st.add({ k: 'param', name: 'n', value: 2, unit: 'none', showEdit: true }, { at: { x: 30, y: 30 } });
+    st.add({ k: 'table', cols: [n.id], rows: [[1], [2]] }, { at: { x: 30, y: 60 }, label: 'T[1]' });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    expect(decodeGsp(saved.bytes).doc.pages[0].objects[1].label).toBe('T[1]');
+  });
+
+  it('给来源轨迹显示标签时保留原采样记录，隐藏后保留已分配编号', () => {
+    const st = new Store();
+    const a = st.add({ k: 'free', x: 120, y: 140 }).id;
+    const b = st.add({ k: 'free', x: 300, y: 140 }).id;
+    const segment = st.add({ k: 'seg', a, b }).id;
+    const driver = st.add({ k: 'onpath', path: segment, t: 0.5 }).id;
+    const product = st.add({ k: 'translate', src: driver, by: { mode: 'rect', dx: 0, dy: 40 } }).id;
+    const locus = st.add({ k: 'locus', driver, out: product, samples: 50 }).id;
+    const bytes = encodeGsp(st.doc);
+    const inputSampling = readRecords(bytes).records.find(r => r.tag === 2306)!;
+    bytes[inputSampling.offset + 8 + 24] = 0x5c;
+
+    const input = decodeGsp(bytes);
+    const loaded = new Store(input.doc);
+    loaded.showLabel(a, true);
+    loaded.showLabel(locus, true);
+    const saved = encodeFile(loaded.doc, input.source);
+    if (!saved.ok) throw new Error(saved.reason);
+    const sampling = (file: Uint8Array) => readRecords(file).records.find(r => r.tag === 2306)?.data;
+    expect(sampling(saved.bytes)).toEqual(sampling(bytes));
+    const firstObject = readRecords(saved.bytes).records.map(r => r.tag);
+    expect(firstObject.slice(firstObject.indexOf(2000), firstObject.indexOf(2007) + 1)).toEqual([2000, 2005, 2008, 2201, 2007]);
+
+    const reopened = decodeGsp(saved.bytes);
+    const hidden = new Store(reopened.doc);
+    expect(hidden.get(locus)).toMatchObject({ label: 'L[1]', labelShown: true });
+    hidden.showLabel(locus, false);
+    const savedHidden = encodeFile(hidden.doc, reopened.source);
+    if (!savedHidden.ok) throw new Error(savedHidden.reason);
+    const page = decodeGsp(savedHidden.bytes).doc.pages[0];
+    expect(page.objects.at(-1)).toMatchObject({ label: 'L[1]', labelShown: false });
+    expect(page.labelCounters).toEqual({ locus: 1 });
+    expect(sampling(savedHidden.bytes)).toEqual(sampling(bytes));
+  });
+
+  it('坐标对与数值能存入同一表格，历史行和末行都保留', () => {
+    const st = new Store();
+    const sys = createSystem(st, { x: 100, y: 100 });
+    const point = st.add({ k: 'free', x: 48, y: 135 }, { label: 'P' });
+    const coords = st.add({ k: 'measure', m: 'coords', refs: [point.id, sys.id] }, { at: { x: 20, y: 40 } });
+    const n = st.add({ k: 'param', name: 'n', value: 2, unit: 'none', showEdit: true }, { at: { x: 20, y: 65 } });
+    const last = tableCellOf(st.results.get(coords.id)?.shape, 2);
+    expect(Array.isArray(last)).toBe(true);
+    const table = st.add({ k: 'table', cols: [coords.id, n.id], rows: [[[-1.23, 4.56], 7], [last, 2]] }, { at: { x: 200, y: 40 } });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    expect(decodeGsp(saved.bytes).doc.pages[0].objects.at(-1)?.def).toEqual(table.def);
+  });
+
+  it('无定义的坐标度量保留来源缓存，交点恢复后写入新坐标', () => {
+    const st = new Store();
+    const [a, b, c, d] = [[80, 100], [220, 100], [150, 40], [150, 180]].map(([x, y]) => st.add({ k: 'free', x, y }));
+    const line1 = st.add({ k: 'line', a: a.id, b: b.id });
+    const line2 = st.add({ k: 'line', a: c.id, b: d.id });
+    const point = st.add({ k: 'inter', a: line1.id, b: line2.id, branch: 0 }, { label: 'P' });
+    const sys = createSystem(st, { x: 120, y: 170 });
+    const measure = st.add({ k: 'measure', m: 'coords', refs: [point.id, sys.id] }, { at: { x: 225, y: 80 }, hidden: true });
+    const write = (doc: Doc) => {
+      const saved = encodeFile(doc, undefined);
+      if (!saved.ok) throw new Error(saved.reason);
+      return saved.bytes;
+    };
+    const markup = (bytes: Uint8Array) => {
+      const record = readRecords(bytes).records.find(r => r.tag === 2300)!;
+      const size = new DataView(record.data.buffer, record.data.byteOffset, record.data.byteLength).getUint16(16, true);
+      return new TextDecoder().decode(record.data.subarray(18, 18 + size));
+    };
+
+    const initial = write(st.doc);
+    const reopened = new Store(decodeGsp(initial).doc);
+    reopened.moveFree(d.id, 220, 40);
+    expect(reopened.results.get(measure.id)?.status).toBe('undefined');
+    const cached = decodeFile(encodeNgsp(reopened.doc), '缓存.ngsp').doc;
+    expect(markup(write(cached))).toBe(markup(initial));
+    const withFontReference = structuredClone(cached);
+    withFontReference.pages[0].objects.find(o => o.id === measure.id)!.src = { coordinateCache: '<SP1<T1xP>>' };
+    expect(encodeFile(withFontReference, undefined)).toMatchObject({ ok: false, unsupported: ['坐标度量的来源缓存尚不能完整写回'] });
+
+    st.moveFree(d.id, 220, 40);
+    expect(markup(write(st.doc))).toBe("<T''>");
+    const restored = new Store(cached);
+    restored.moveFree(d.id, 260, 180);
+    expect(restored.results.get(measure.id)?.shape).toMatchObject({ k: 'coords' });
+    const updated = markup(write(restored.doc));
+    expect(updated).toContain('<T4x2.04>');
+    expect(updated).not.toBe(markup(initial));
+  });
+
+  it('表格保留有向角及特殊数值，只有可见表格要求末行与当前值一致', () => {
+    const st = new Store();
+    st.page.display = { angleUnit: 'dir' };
+    const den = st.add({ k: 'param', name: 'd', value: 0, unit: 'none', showEdit: true }, { at: { x: 10, y: 10 } });
+    const values = [1, -1, 0].map((v, i) => {
+      const magnitude = { t: 'num', v: Math.abs(v) } as const;
+      const a = v < 0 ? { t: 'neg', a: magnitude } as const : magnitude;
+      return st.add({ k: 'calc', unit: 'none', expr: { t: 'bin', op: '/', a, b: { t: 'ref', id: den.id } } }, { at: { x: 10, y: 40 + 24 * i } });
+    });
+    const angle = st.add({ k: 'param', name: 'a', value: 270, unit: 'angle', showEdit: true }, { at: { x: 10, y: 120 } });
+    const cols = [...values, angle].map(o => o.id);
+    const results = evaluatePage(st.page, undefined, undefined, { angleUnit: 'dir' });
+    const last = cols.map(id => tableCellOf(results.get(id)?.shape, 2));
+    expect(last).toEqual(['positive-infinity', 'negative-infinity', 'undefined', 270]);
+    const table = st.add({ k: 'table', cols, rows: [[7, 'undefined', 'positive-infinity', 15], last] }, { at: { x: 40, y: 160 } });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    expect(decodeGsp(saved.bytes).doc.pages[0].objects.at(-1)?.def).toEqual(table.def);
+    expect(decodeFile(encodeNgsp(st.doc), '表格.ngsp').doc.pages[0].objects.at(-1)?.def).toEqual(table.def);
+    st.update(table.id, { ...table.def, k: 'table', cols, rows: [[0, 'negative-infinity', 'undefined', 270]] });
+    expect(encodeFile(st.doc, undefined)).toMatchObject({ ok: false, unsupported: ['原版会重算与当前列值不同的表格最后一行'] });
+    st.get(table.id)!.hidden = true;
+    const hidden = encodeFile(st.doc, undefined);
+    if (!hidden.ok) throw new Error(hidden.reason);
+    expect(decodeGsp(hidden.bytes).doc.pages[0].objects.at(-1)).toMatchObject({
+      hidden: true, def: { k: 'table', cols, rows: [[0, 'negative-infinity', 'undefined', 270]] },
+    });
+  });
+
+  it('隐藏表格保留说明文字快照和带下标的表头，拒绝含对象引用的快照', () => {
+    const st = new Store();
+    const number = st.add({ k: 'param', name: 'n', value: 5, unit: 'none', showEdit: true }, { at: { x: 50, y: 30 } });
+    const text = st.add({ k: 'text', text: '当前值', at: { x: 50, y: 55 }, w: 80, h: 24,
+      font: { name: 'Arial', size: 18, bold: false, italic: false, underline: false, color: '#000000' } });
+    const snapshot = { text: '²旧值', markup: '<VL<H<+<0><T1x2>><T6x旧值>>>' };
+    const def = { k: 'table' as const, cols: [number.id, text.id], rows: [[2, snapshot]],
+      textHeaders: [null, { text: 't₁', markup: '<-<T1xt><T1x1>>' }] };
+    const table = st.add(def, { hidden: true, at: { x: 50, y: 90 } });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    expect(decodeGsp(saved.bytes).doc.pages[0].objects.at(-1)).toMatchObject({ hidden: true, def });
+    st.update(table.id, { ...def, rows: [[2, { ...snapshot, markup: '<?x1>' }]] });
+    expect(encodeFile(st.doc, undefined)).toMatchObject({ ok: false, unsupported: ['表格包含无法写入的说明文字'] });
+  });
+
+  it('较长的轨迹依赖链不会写入采样标志位', () => {
+    const st = new Store();
+    const a = st.add({ k: 'free', x: 30, y: 30 }).id, b = st.add({ k: 'free', x: 130, y: 30 }).id;
+    const seg = st.add({ k: 'seg', a, b }).id;
+    const driver = st.add({ k: 'onpath', path: seg, t: 0.5 }).id;
+    let out = driver;
+    for (let i = 0; i < 14; i++) {
+      const chord = st.add({ k: 'seg', a: out, b }).id;
+      out = st.add({ k: 'mid', seg: chord }).id;
+    }
+    st.add({ k: 'locus', driver, out, samples: 40 });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const record = readRecords(saved.bytes).records.find(r => r.tag === 2306);
+    expect(record).toBeDefined();
+    if (!record) throw new Error('缺轨迹采样记录');
+    expect(new DataView(record.data.buffer, record.data.byteOffset, record.data.byteLength).getUint16(20, true)).toBe(4);
+  });
+
   it('圆心弧和弧内区域的变换保留几何类型与填充透明度', () => {
     const st = new Store();
     const c = st.add({ k: 'free', x: 160, y: 160 }).id;
@@ -48,6 +263,33 @@ describe('保存完整性与失败保护', () => {
     reopened.moveFree(a, 250, 160);
     expect(reopened.results.get(images[1])?.shape).toMatchObject({ k: 'sector', segment: false, r: 90 });
     expect(reopened.results.get(images[2])?.shape).toMatchObject({ k: 'sector', segment: true, r: 90 });
+  });
+
+  it('圆心弧按角度参数和角标平移、按角标旋转（方法 23/26/119）可无损写出并读回', () => {
+    const st = new Store();
+    const c = st.add({ k: 'free', x: 200, y: 200 }).id;
+    const a = st.add({ k: 'free', x: 280, y: 200 }).id;
+    const b = st.add({ k: 'free', x: 200, y: 120 }).id;
+    const arc = st.add({ k: 'arc-center', c, a, b }).id;
+    const seg = st.add({ k: 'seg', a: c, b: a }).id;
+    const dist = st.add({ k: 'measure', m: 'length', refs: [seg] }, { at: { x: 20, y: 20 } }).id;
+    const theta = st.add({ k: 'param', name: 'theta', value: 45, unit: 'angle', showEdit: true }, { at: { x: 20, y: 50 } }).id;
+    const mark = st.add({ k: 'angle-mark', a, v: c, b, count: 1, mode: 'minor',
+      appearance: { size: 2, flags: 0, reserved: 0, fill: 0xfefefe } }).id;
+    const t23 = st.add({ k: 'translate', src: arc, by: { mode: 'polar', dist: { fixed: 2 }, angle: { m: theta } } }).id;
+    const t26 = st.add({ k: 'translate', src: arc, by: { mode: 'polar', dist: { m: dist }, angle: { m: theta } } }).id;
+    const r119 = st.add({ k: 'rotate', src: arc, center: c, angle: { mode: 'mark', m: mark } }).id;
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw Error(saved.reason);
+    const headers = readRecords(saved.bytes).records.filter(r => r.tag === 2000).slice(-3);
+    expect(headers.map(r => [r.data[0], r.data[6], r.data[8]])).toEqual([[23, 12, 67], [26, 12, 67], [119, 12, 67]]);
+    const reopened = new Store(decodeGsp(saved.bytes).doc);
+    expect(reopened.get(t23)?.def).toMatchObject({ k: 'translate', by: { mode: 'polar', dist: { fixed: 2 }, angle: { m: theta } } });
+    expect(reopened.get(t26)?.def).toMatchObject({ k: 'translate', by: { mode: 'polar', dist: { m: dist }, angle: { m: theta } } });
+    expect(reopened.get(r119)?.def).toMatchObject({ k: 'rotate', center: c, angle: { mode: 'mark', m: mark } });
+    expect(reopened.results.get(t23)?.shape?.k).toBe('arc');
+    expect(reopened.results.get(t26)?.shape?.k).toBe('arc');
+    expect(reopened.results.get(r119)?.shape?.k).toBe('arc');
   });
 
   it('9000 记录保存普通对象的选中顺序，清空选择时删除记录', () => {
@@ -267,6 +509,57 @@ describe('保存完整性与失败保护', () => {
     expect(paths).toContain('pages.0.name');
     expect(paths).toContain('pages.0.transforms.0');
     expect(sourceSnapshot(a)).not.toEqual(sourceSnapshot(b));
+  });
+  it('方法 122 图片函数与绘图函数支持含断点的 .gsp 写入、源记录拖动补丁及超出范围转存保护', async () => {
+    const { encode: encodePng } = await import('fast-png');
+    const { createSystem, dragSysUnit } = await import('../src/core/construct');
+    const w = 40, h = 20, rgba = new Uint8Array(w * h * 4);
+    for (let x = 0; x < w; x++) {
+      if (x >= 16 && x < 24) continue; // 中间透明断列
+      const y0 = x < 16 ? 4 : 12;
+      for (let y = y0; y < y0 + 3; y++) { const i = (y * w + x) * 4; rgba[i] = 200; rgba[i + 3] = 255; }
+    }
+    const pngB64 = Buffer.from(encodePng({ width: w, height: h, data: rgba, channels: 4, depth: 8 })).toString('base64');
+    for (const drawing of [false, true]) {
+      const st = new Store();
+      const sys = createSystem(st, { x: 100, y: 200 });
+      if (sys.def.k !== 'sys') throw new Error('缺坐标系');
+      dragSysUnit(st, sys, sys.def.unitX, { x: 120, y: 200 }); // 1 单位 = 20 px
+      const img = st.add({ k: 'image', data: pngB64, mime: 'image/png', at: { x: 100, y: 160 }, w, h, ...(drawing ? { drawing: true as const } : {}) });
+      const pf = st.add({ k: 'picfunc', stroke: img.id, sys: sys.id, height: true }, { at: { x: 10, y: 10 }, label: 'f' });
+      const plot = st.add({ k: 'plot', sys: sys.id, func: pf.id, lo: -0.2, hi: 2.2, samples: 121 });
+      const cLeft = st.add({ k: 'calc', expr: { t: 'call', func: pf.id, a: { t: 'num', v: 0.4 } }, unit: 'none' }, { at: { x: 10, y: 40 } });
+      const cGap = st.add({ k: 'calc', expr: { t: 'call', func: pf.id, a: { t: 'num', v: 1.0 } }, unit: 'none' }, { at: { x: 10, y: 70 } });
+      const cRight = st.add({ k: 'calc', expr: { t: 'call', func: pf.id, a: { t: 'num', v: 1.6 } }, unit: 'none' }, { at: { x: 10, y: 100 } });
+      const first = encodeFile(st.doc, undefined);
+      if (!first.ok) throw new Error(first.reason);
+      expect(first.ext).toBe('gsp');
+
+      // 读回并检验两段断点与拖动依赖、2216 定长补丁保存
+      const back = decodeGsp(first.bytes);
+      const st2 = new Store(back.doc);
+      const ps = st2.results.get(plot.id)?.shape;
+      expect(ps?.k === 'paths' && ps.paths.length).toBe(2);
+      expect(st2.results.get(cGap.id)?.status).toBe('undefined');
+      expect(st2.results.get(cRight.id)?.shape?.k).toBe('num');
+      const v0 = (st2.results.get(cLeft.id)?.shape as { q?: { v: number } })?.q?.v ?? 0;
+      const img2 = st2.page.objects.find(o => o.def.k === 'image')!;
+      st2.run('拖动位图', () => st2.update(img2.id, { ...(img2.def as Extract<Def, { k: 'image' }>), at: { x: 100, y: 140 } }));
+      const v1 = (st2.results.get(cLeft.id)?.shape as { q?: { v: number } })?.q?.v ?? 0;
+      expect(v1 - v0).toBeCloseTo(1, 5);
+      // 检查来源记录补丁保留了拖动坐标。
+      const patchedSave = encodeFile(st2.doc, back.source);
+      if (!patchedSave.ok) throw new Error(patchedSave.reason);
+      expect(patchedSave.ext).toBe('gsp');
+      const moved = decodeGsp(patchedSave.bytes).doc.pages[0].objects.find(o => o.def.k === 'image');
+      expect(moved?.def).toMatchObject({ at: { x: 100, y: 140 } });
+    }
+    // 超出已验证范围（heightRaster 或折线笔迹）拒绝 .gsp，提示转存 .ngsp
+    const bad = new Store();
+    const sysB = createSystem(bad, { x: 100, y: 200 });
+    const stroke = bad.add({ k: 'stroke', pts: [{ x: 100, y: 180 }, { x: 160, y: 170 }] });
+    bad.add({ k: 'picfunc', stroke: stroke.id, sys: sysB.id });
+    expect(encodeFile(bad.doc, undefined).ok).toBe(false);
   });
 });
 

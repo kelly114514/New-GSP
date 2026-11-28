@@ -4,7 +4,7 @@ import { Store } from '../src/core/store';
 import { decodeFile, encodeFile, encodeNgsp } from '../src/gsp/codec';
 import type { Id } from '../src/core/model';
 
-it('数值和表格的字体操作可撤消，并在保存后保留样式', () => {
+it('数值和表格的字体操作不进撤消栈（原版如此），并在保存后保留样式', () => {
   const st = new Store(); let parameter: Id = 0, table: Id = 0;
   st.run('构造', () => {
     parameter = st.add({ k: 'param', name: 't', value: 2, unit: 'none', showEdit: true }, { at: { x: 10, y: 10 } }).id;
@@ -30,8 +30,7 @@ it('数值和表格的字体操作可撤消，并在保存后保留样式', () =
   draftTable.rows[0][0] = 8;
   expect(encodeFile(stale, undefined)).toMatchObject({ ok: false, unsupported: ['原版会重算与当前列值不同的表格最后一行'] });
   expect(decodeFile(encodeNgsp(st.doc), '字体.ngsp').doc).toEqual(st.doc);
+  expect(st.undoName).toBe('构造');
   st.doUndo();
-  expect(st.get(parameter)?.font?.size).toBe(18);
-  st.doUndo();
-  expect(st.get(parameter)?.font).toBeUndefined();
+  expect(st.page.objects).toHaveLength(0);
 });
