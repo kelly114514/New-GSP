@@ -54,6 +54,7 @@ function deepest(root: HTMLElement): HTMLElement {
 }
 /** 处理菜单打开时的按键；onTop(±1) 在顶层切换相邻菜单（右键菜单没有）。返回 true 表示已处理。 */
 function menuKey(e: KeyboardEvent, root: HTMLElement, onTop: ((d: 1 | -1) => void) | undefined, close: () => void): boolean {
+  if (onTop && e.altKey && e.key.length !== 1) return false;
   const box = deepest(root), rows = rowsOf(box), cur = rows.find(r => r.classList.contains('hot')), i = cur ? rows.indexOf(cur) : -1;
   const openSub = (row: HTMLElement) => { const s = subOf(row)!; s.classList.add('show'); const first = rowsOf(s)[0]; if (first) setHot(s, first); };
   const fire = (row: HTMLElement) => { if (subOf(row)) openSub(row); else if (!row.classList.contains('disabled')) row.click(); };
@@ -76,10 +77,10 @@ function menuKey(e: KeyboardEvent, root: HTMLElement, onTop: ((d: 1 | -1) => voi
       if (box !== root) { box.classList.remove('show'); return true; }
       close(); return true;
   }
-  if (e.ctrlKey || e.altKey || e.metaKey || e.key.length !== 1) return false;
+  if (e.ctrlKey || (e.altKey && !onTop) || e.metaKey || e.key.length !== 1) return false;
   // 访问字母：唯一匹配直接执行；同一字母有多项时在它们之间移动（Windows 菜单的规矩）
   const ch = e.key.toUpperCase(), hits = rows.filter(r => r.dataset.access === ch);
-  if (!hits.length) return true;
+  if (!hits.length) return !e.altKey;
   if (hits.length === 1) { setHot(box, hits[0]); fire(hits[0]); return true; }
   setHot(box, hits[(hits.indexOf(cur as HTMLElement) + 1) % hits.length]);
   return true;
@@ -89,6 +90,9 @@ export function buildMenus(app: App, onlyRefresh = false) {
   if (onlyRefresh && entries.length && transformSig(app) === menuSig) { refreshStates(app); return; }
   menuSig = transformSig(app);
   const bar = app.menubar;
+  bar.onmousedown = e => {
+    if (e.button === 0 && app.active?.textEdit) e.preventDefault();
+  };
   bar.replaceChildren();
   entries = [];
   const close = () => { openTop?.classList.remove('open'); openTop = undefined; bar.querySelectorAll('.top.open').forEach(t => t.classList.remove('open')); bar.querySelectorAll('.hot').forEach(t => t.classList.remove('hot')); bar.querySelectorAll('.dropdown.show').forEach(t => t.classList.remove('show')); };
@@ -104,7 +108,7 @@ export function buildMenus(app: App, onlyRefresh = false) {
         const sub = makeItems(it.children, it.name ?? '');
         if (it.name === '颜色') {
           const sw = document.createElement('div'); sw.className = 'swrow';
-          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.onmousedown = e => e.preventDefault(); b.onclick = () => { const v = app.active; v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c })); closeMenus(); }; sw.append(b); }
+          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.onmousedown = e => e.preventDefault(); b.onclick = () => { const v = app.active; if (!v.agentLocked) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); closeMenus(); }; sw.append(b); }
           sub.prepend(sw);
         }
         row.append(sub);
@@ -153,15 +157,20 @@ export function buildMenus(app: App, onlyRefresh = false) {
     document.addEventListener('mousedown', e => { if (!(e.target as HTMLElement).closest('#menubar')) closeMenus(); }, true);
     window.addEventListener('keydown', e => {
       if (e.key === 'Shift' && !shiftDown) { shiftDown = true; if (openTop) refreshStates(app); }
-      if (e.altKey && !e.ctrlKey && /^[a-z]$/i.test(e.key)) {
+      if (app.dlg.open) return;
+      // 当前层先解释访问字母，即使用户仍按住 Alt。
+      if (openTop) {
+        const dd = openTop.querySelector(':scope > .dropdown') as HTMLElement;
+        const handled = menuKey(e, dd, d => openIdx([...app.menubar.children].indexOf(openTop!) + d), () => {
+          closeMenus();
+          if (e.key === 'Escape') app.clearStatus();
+        });
+        if (handled) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && /^[a-z]$/i.test(e.key)) {
         const name = Object.entries(ACCESS).find(([, k]) => k === e.key.toUpperCase())?.[0];
         const idx = (menuSpec as { name: string }[]).findIndex(m => m.name === name);
-        if (idx >= 0 && !app.dlg.open) { e.preventDefault(); e.stopImmediatePropagation(); openIdx(idx); return; }
-      }
-      if (openTop && !e.altKey) {
-        const dd = openTop.querySelector(':scope > .dropdown') as HTMLElement;
-        const handled = menuKey(e, dd, d => openIdx([...app.menubar.children].indexOf(openTop!) + d), closeMenus);
-        if (handled) { e.preventDefault(); e.stopImmediatePropagation(); }
+        if (idx >= 0) { e.preventDefault(); e.stopImmediatePropagation(); openIdx(idx); }
       }
     }, true);
     window.addEventListener('keyup', e => { if (e.key === 'Shift') { shiftDown = false; if (openTop) refreshStates(app); } }, true);
@@ -184,7 +193,14 @@ function refreshStates(app: App) {
   }
   if (win) {
     win.querySelectorAll('.docitem').forEach(x => x.remove());
-    app.docs.forEach((d, i) => { const r = document.createElement('div'); r.className = 'item docitem'; r.innerHTML = `<span class="ck">${d === app.active ? '✓' : ''}</span><span class="nm">${i + 1} ${d.store.doc.name}</span>`; r.onclick = () => { app.focusDoc(d); (document.activeElement as HTMLElement)?.blur(); }; win.append(r); });
+    app.docs.forEach((d, i) => {
+      const r = document.createElement('div'); r.className = 'item docitem';
+      const check = document.createElement('span'); check.className = 'ck'; check.textContent = d === app.active ? '✓' : '';
+      const name = document.createElement('span'); name.className = 'nm'; name.textContent = `${i + 1} ${d.store.doc.name}${d.agentLocked ? '（Agent 正在编辑）' : ''}`;
+      r.append(check, name);
+      r.onclick = () => { app.focusDoc(d); (document.activeElement as HTMLElement)?.blur(); };
+      win.append(r);
+    });
   }
   for (const e of entries) {
     const st = queryCommand(e.id, ctx);
@@ -256,7 +272,7 @@ export class ContextMenu {
           const sub = document.createElement('div'); sub.className = 'dropdown';
           const sw = document.createElement('div'); sw.className = 'swrow';
           const colorEnabled = queryCommand(36909, ctx).enabled;
-          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.disabled = !colorEnabled; b.onclick = () => { this.hide(); v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c })); }; sw.append(b); }
+          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.disabled = !colorEnabled; b.onclick = () => { this.hide(); if (!v.agentLocked) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); }; sw.append(b); }
           sub.append(sw);
           if (colorEnabled) { const other = document.createElement('div'); other.className = 'item'; other.dataset.access = 'O'; other.innerHTML = '<span class="ck"></span><span class="nm">其它(O)…</span>'; other.onclick = () => { this.hide(); void this.app.exec(36909); }; sub.append(other); }
           row.append(sub);
@@ -264,8 +280,9 @@ export class ContextMenu {
         } else {
           const id = it.cmd!, st = queryCommand(id, ctx), s = analyse(v);
           const spec = (menuSpec as { items: Item[] }[]).flatMap(m => flat(m.items)).find(i => i.id === id);
-          const name = withAccess(it.label ? it.label(s, v) : st.name ?? spec?.name ?? '', spec?.access);
-          if (spec?.access) row.dataset.access = spec.access;
+          const access = id === 36915 && s.n === 1 && s.objs[0].def.k === 'seg' ? 'T' : spec?.access;
+          const name = withAccess(it.label ? it.label(s, v) : st.name ?? spec?.name ?? '', access);
+          if (access) row.dataset.access = access;
           row.onmouseenter = () => setHot(into, row);
           const d = commands.get(id);
           row.innerHTML = `<span class="ck">${st.checked ? '✓' : ''}</span><span class="nm"></span>`;

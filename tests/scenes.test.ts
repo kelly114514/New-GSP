@@ -50,7 +50,7 @@ const ORIGINAL_ID: Record<number, number> = { [-1]: 57664 };
 // 这些是原版发行版带的外部链接；新版依项目规则不复制原版的帮助/社区链接入口。
 const INTENTIONAL_OMISSIONS = new Set([36866, 36867, 45056, 45057, 45058, 45059, 45061, 45062, 45063, 45064, 45066, 45067, 45068, 45069, 45071]);
 
-interface Extra { sel: Id[]; running?: boolean; animating?: Id[]; canPaste?: boolean; clipboardImage?: boolean; undone?: boolean }
+interface Extra { sel: Id[]; running?: boolean; animating?: Id[]; canPaste?: boolean; clipboardImage?: boolean; undone?: boolean; hasTraces?: boolean }
 type Scene = (st: Store) => Id[] | Extra;
 const free = (st: Store, x: number, y: number) => st.add({ k: 'free', x, y }).id;
 const measure = (st: Store, refs: Id[]) => st.add({ k: 'measure', m: 'length', refs }, { at: { x: 10, y: 10 } }).id;
@@ -88,7 +88,7 @@ const SCENES: Record<string, Scene> = {
   '1 点 + 1 参数（参数最后选）': st => [free(st, 100, 100), param(st)],
   '1 个参数': st => [param(st)],
   '有隐藏对象、无选择': st => { st.add({ k: 'free', x: 1, y: 1 }, { hidden: true }); return []; },
-  '有追踪踪迹、无选择': st => { st.add({ k: 'free', x: 1, y: 1 }, { trace: true }); return []; },
+  '有追踪踪迹、无选择': st => { st.add({ k: 'free', x: 1, y: 1 }, { trace: true }); return { sel: [], hasTraces: true }; },
   '线上的点': st => [st.add({ k: 'onpath', path: seg(st), t: 0.5 }).id],
   '1 个操作类按钮': st => [button(st, free(st, 1, 1))],
   '2 个操作类按钮': st => { const p = free(st, 1, 1); st.setHidden([p], true); return [button(st, p), button(st, p)]; },
@@ -152,7 +152,7 @@ const KNOWN_DIFF: Record<string, number[]> = {
 };   // 36977：原版选中位图时也可用（“定义图片函数”），新版只做手绘笔迹的绘图函数
 
 function ctxFor(st: Store, sel: Id[], x: Partial<Extra> = {}, shift = false): Ctx {
-  const view = { store: st, sel, marks: {}, textEdit: undefined, hasTraces: st.page.objects.some(o => o.trace), tool: 'move' };
+  const view = { store: st, sel, marks: {}, textEdit: undefined, hasTraces: !!x.hasTraces, tool: 'move' };
   const app = { anim: { isAnimating: (id: Id) => !!x.animating?.includes(id), running: !!x.running, paused: false, involves: (_v: unknown, objs: { id: Id }[]) => objs.some(o => !!x.animating?.includes(o.id)) }, settings: { autoSnap: false }, clipboardIsImage: () => !!x.clipboardImage, canPaste: () => !!x.canPaste, textbarVisible: false, motion: { visible: false }, toolboxVisible: true, toolSelectAllName: () => undefined };
   return { app: app as never, view: view as never, shift };
 }
@@ -307,9 +307,9 @@ it('Shift 合并点和参数，保留参数及其依赖，并用原版附着文�
 });
 
 describe('应用状态相关的命令', () => {
-  const view = (st: Store, sel: Id[] = []) => ({ store: st, sel, marks: {}, textEdit: undefined, hasTraces: st.page.objects.some(o => o.trace), tool: 'move' });
+  const view = (st: Store, sel: Id[] = [], hasTraces = false) => ({ store: st, sel, marks: {}, textEdit: undefined, hasTraces, tool: 'move' });
   const app = (x: Partial<Extra> = {}) => ({ anim: { isAnimating: (id: Id) => !!x.animating?.includes(id), running: !!x.running, paused: false, involves: (_v: unknown, objs: { id: Id }[]) => objs.some(o => !!x.animating?.includes(o.id)) }, settings: { autoSnap: false }, clipboardIsImage: () => false, canPaste: () => !!x.canPaste, textbarVisible: false, motion: { visible: false }, toolboxVisible: true, toolSelectAllName: () => undefined });
-  const q = (id: number, st: Store, sel: Id[] = [], x: Partial<Extra> = {}) => queryCommand(id, { app: app(x) as never, view: view(st, sel) as never, shift: false });
+  const q = (id: number, st: Store, sel: Id[] = [], x: Partial<Extra> = {}) => queryCommand(id, { app: app(x) as never, view: view(st, sel, x.hasTraces) as never, shift: false });
   it('动画进行中：加速、减速、停止动画可用；没有动画时灰', () => {
     const st = new Store();
     for (const id of [36918, 36919, 36920]) { expect(q(id, st).enabled).toBe(false); expect(q(id, st, [], { running: true }).enabled).toBe(true); }
@@ -329,13 +329,15 @@ describe('应用状态相关的命令', () => {
     expect(q(36876, st).name).toBe('撤消构造点'); st.doUndo();
     expect(q(36877, st).enabled).toBe(true); expect(q(36877, st).name).toBe('重做构造点'); expect(q(36876, st).enabled).toBe(false);
   });
-  it('有隐藏对象时“显示所有隐藏”可用；有追踪时“擦除追踪踪迹”可用，与选择无关', () => {
+  it('有隐藏对象时“显示所有隐藏”可用；有踪迹时“擦除追踪踪迹”可用，与选择无关', () => {
     const st = new Store();
     expect(q(36912, st).enabled).toBe(false); expect(q(36916, st).enabled).toBe(false);
     createSystem(st);
     expect(q(36912, st).enabled).toBe(false); // 方形坐标系的内部纵向单位点默认隐藏，不属于用户隐藏对象
     st.run('x', () => { st.add({ k: 'free', x: 1, y: 1 }, { hidden: true }); st.add({ k: 'free', x: 2, y: 2 }, { trace: true }); });
-    expect(q(36912, st).enabled).toBe(true); expect(q(36916, st).enabled).toBe(true);
+    expect(q(36912, st).enabled).toBe(true);
+    expect(q(36916, st).enabled).toBe(false);
+    expect(q(36916, st, [], { hasTraces: true }).enabled).toBe(true);
   });
   it('保存：空白未修改文档置灰，发生改动后可用', () => {
     const st = new Store();
@@ -381,7 +383,7 @@ describe('应用状态相关的命令', () => {
       angle = st.add({ k: 'measure', m: 'angle', refs: [a, b, c] }).id;
     });
     const v = { ...view(st, [point, distance]), setSel(ids: Id[]) { this.sel = ids; } };
-    const c = { app: { ...app(), refresh() {}, flashStatus() {} } as never, view: v as never, shift: false };
+    const c = { app: { ...app(), refresh() {}, flashStatus() {}, clearStatus() {} } as never, view: v as never, shift: false };
     await executeCommand(36944, c);
     expect(v.marks).toEqual({ distance });
     expect(v.sel).toEqual([point]);

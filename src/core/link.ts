@@ -19,6 +19,9 @@ export function legacyHelpTopic(url: string): string | undefined {
 }
 
 export function isExternalActionUrl(url: string): boolean {
-  return /^https?:\/\/[^\s"<>]+$/i.test(url) ||
-    /^mailto:[a-z0-9._+-]+@[a-z0-9.-]+$/i.test(url);
+  if (new TextEncoder().encode(url).length >= 2000 || /[\s\p{Cc}"<>]/u.test(url)) return false;
+  if (/^https?:\/\/[^/\\]/i.test(url)) {
+    try { return !!new URL(url).hostname; } catch { return false; }
+  }
+  return /^mailto:[a-z0-9._+-]+@[a-z0-9.-]+$/i.test(url);
 }

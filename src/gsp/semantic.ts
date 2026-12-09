@@ -46,6 +46,12 @@ function objectContent(o: Obj, page: Page, ids: Map<number, number>) {
   }
   if (def.k === 'iterate') { delete def.salt; def.body.sort((a, b) => a - b); }
   if (def.k === 'custom-point' || def.k === 'custom-image') def.body.sort((a, b) => a - b);
+  if (def.k === 'button' && def.action.type === 'hideshow') {
+    const a = def.action;
+    a.fade ??= true;
+    a.select ??= true;
+    if (a.mode !== 'toggle') a.first = a.mode;
+  }
   // 附着文本的位置由父点和 off 决定，at 是导入时的缓存；不拿缓存冒充构造变化。
   if (def.k === 'text' && def.anchor !== undefined && def.off) def.at = { x: 0, y: 0 };
   let base = o;

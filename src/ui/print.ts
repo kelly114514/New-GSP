@@ -1,9 +1,9 @@
 /** 打印与打印预览：把页面渲染到离屏画布，再切成一张张纸交给系统打印。
  * 比例 100 表示正好放进一页，更大就铺到多张纸上（原版实测 probe_bigprint2：100 → “1页”，200 → “1页-2页”，内容跨过纸边继续）。 */
-import { drawPage } from './render';
+import { applyDisplay, drawPage, measureTable } from './render';
 import type { DocView } from './docview';
-import type { Page } from '../core/model';
-import { evaluatePage } from '../core/engine';
+import { pageDisplay, type Page } from '../core/model';
+import { evaluatePage, type Results } from '../core/engine';
 
 /** 页面上是否有可打印的内容（原版空白文档会提示，不进预览）。 */
 export function hasPrintable(page: Page): boolean { return page.objects.some(o => !o.hidden); }
@@ -15,12 +15,12 @@ const paperOf = (v: DocView) => { const p = v.store.doc.paper; const [w, h] = PA
 
 interface Chart { canvas: HTMLCanvasElement; w: number; h: number; k: number }   // w、h 是页面（逻辑像素）大小，k 是画布像素 / 逻辑像素
 
-/** 把一页上所有可见内容画到一张画布上（含四周留白）。 */
-function renderChart(v: DocView, maxSide: number, pageIndex?: number): Chart {
-  const st = v.store, page = pageIndex !== undefined ? st.doc.pages[pageIndex] : st.page;
-  const results = page === st.page ? st.results : evaluatePage(page, undefined, undefined, st.ctx);
+function chartBounds(ctx: CanvasRenderingContext2D, page: Page, results: Results) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  const grow = (x: number, y: number) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
+  const grow = (x: number, y: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+  };
   for (const o of page.objects) {
     if (o.hidden) continue;
     const s = results.get(o.id)?.shape; if (!s) continue;
@@ -31,20 +31,33 @@ function renderChart(v: DocView, maxSide: number, pageIndex?: number): Chart {
     else if (s.k === 'poly') s.pts.forEach(p => grow(p.x, p.y));
     else if (s.k === 'paths') s.paths.forEach(pa => pa.forEach(p => grow(p.x, p.y)));
     else if (s.k === 'box') { grow(s.at.x, s.at.y); grow(s.at.x + s.w, s.at.y + s.h); }
-    else if (o.at) { grow(o.at.x, o.at.y); grow(o.at.x + 200, o.at.y + 24); }
+    else if (o.at) {
+      const { w, h } = s.k === 'table' ? measureTable(ctx, page, results, o, s) : { w: 200, h: 24 };
+      grow(o.at.x, o.at.y); grow(o.at.x + w, o.at.y + h);
+    }
   }
-  if (!Number.isFinite(x0)) { x0 = 0; y0 = 0; x1 = 400; y1 = 300; }
-  const pad = 20; x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
-  x0 = Math.max(x0, v.scroll.x - 4000); y0 = Math.max(y0, v.scroll.y - 4000);
-  x1 = Math.min(x1, x0 + 8000); y1 = Math.min(y1, y0 + 8000);
-  const w = Math.max(100, Math.ceil(x1 - x0)), h = Math.max(100, Math.ceil(y1 - y0));
-  const k = Math.min(1, maxSide / Math.max(w, h));
-  const c = document.createElement('canvas'); c.width = Math.ceil(w * k); c.height = Math.ceil(h * k);
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-  ctx.setTransform(k, 0, 0, k, -x0 * k, -y0 * k);
-  drawPage(ctx, page, results, { selection: new Set(), hideHidden: true, view: { x0, y0, x1, y1 } });
-  return { canvas: c, w, h, k };
+  if (!Number.isFinite(x1 - x0) || !Number.isFinite(y1 - y0)) { x0 = 0; y0 = 0; x1 = 400; y1 = 300; }
+  const pad = 20;
+  return { x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad };
+}
+
+/** 把一页上所有可见内容画到一张画布上（含四周留白）。 */
+function renderChart(v: DocView, maxSide: number, pageIndex?: number): Chart {
+  const st = v.store, page = pageIndex !== undefined ? st.doc.pages[pageIndex] : st.page;
+  const prefs = pageDisplay(st.doc, page, v.fallbackDisplay);
+  const results = page === st.page ? st.results : evaluatePage(page, undefined, undefined, { view: st.ctx.view, angleUnit: prefs.angleUnit });
+  const c = document.createElement('canvas'), ctx = c.getContext('2d')!;
+  const previous = applyDisplay(prefs);
+  try {
+    const view = chartBounds(ctx, page, results);
+    const w = Math.max(100, Math.ceil(view.x1 - view.x0)), h = Math.max(100, Math.ceil(view.y1 - view.y0));
+    const k = Math.min(1, maxSide / Math.max(w, h));
+    c.width = Math.ceil(w * k); c.height = Math.ceil(h * k);
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.setTransform(k, 0, 0, k, -view.x0 * k, -view.y0 * k);
+    drawPage(ctx, page, results, { selection: new Set(), hideHidden: true, view });
+    return { canvas: c, w, h, k };
+  } finally { applyDisplay(previous); }
 }
 
 export function renderPageImage(v: DocView, maxSide = 3000, pageIndex?: number): { url: string; w: number; h: number } {

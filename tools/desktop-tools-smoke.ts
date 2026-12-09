@@ -27,6 +27,7 @@ const fixtures = groups.flatMap((g, gi) => g.tools.map((ref, ti) => {
 }));
 const child = spawn(exe, [], { stdio: 'ignore', env: { ...process.env,
   NEW_GSP_TEST_RECOVERY_DIR: join(dir, 'recovery'),
+  NEW_GSP_TEST_UI: '1',
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows`,
   WEBVIEW2_USER_DATA_FOLDER: join(dir, 'profile') } });
 try {

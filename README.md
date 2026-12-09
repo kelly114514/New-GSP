@@ -20,6 +20,8 @@ npm run tauri -- build --bundles nsis                      # release 程序与�
 npx tsx tools/survey-tools.ts  # 工具静态识别报告
 npx tsx tools/desktop-tools-smoke.ts <new-gsp.exe>  # 本机工具整库桌面重放与保存读回
 npx tsx tools/desktop-save-smoke.ts <new-gsp.exe>  # 本轮保存/启动冒烟（隔离恢复，不改剪贴板）
+npx tsx tools/desktop-agent-smoke.ts <new-gsp.exe> --heavy --bench  # 普通启动、CLI、MCP、续跑、重型迭代和批量效率
+npx tsx tools/agent-tool-library-smoke.ts <new-gsp.exe>  # 正常桌面窗口经正式 CLI 重放本机工具库
 npx tsx tools/desktop-smoke.ts <new-gsp.exe> <样本.gsp>    # 真实 Tauri 窗口冒烟
 npx tsx tools/installer-check.ts <安装包.exe> <样本.gsp>   # 安装→扫描→冒烟→卸载
 ```
@@ -49,6 +51,8 @@ npx tsx tools/check-interop.ts <输入.gsp> <另存.gsp>
 文档入口：[进度](docs/进度.md)（含未完成项）、[兼容性报告](docs/兼容性报告.md)、[功能矩阵](docs/功能矩阵.md)、[使用说明](docs/使用说明.md)。
 
 当前保存策略与审查整改见 [保存完整性修复](docs/保存完整性修复.md)。修改过的导入文件无法证明原格式信息完整保留时，会要求转存当前模型为 `.ngsp`；原文件保留。
+
+本机 Agent 接入、批量作图示例和当前验收结果见 [Agent 控制接口](docs/Agent控制接口.md)。
 
 本机原版工具库的载入、整库结果与原版互读证据见 [工具兼容验证](docs/工具兼容验证.md)。
 

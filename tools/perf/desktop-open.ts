@@ -22,6 +22,7 @@ const dir = mkdtempSync(join(tmpdir(), 'gsp-open-'));
 const port = 9300 + process.pid % 300;
 const child = spawn(resolve(exe), [], { stdio: 'ignore', windowsHide: true, env: {
   ...process.env, NEW_GSP_TEST_RECOVERY_DIR: join(dir, 'recovery'), WEBVIEW2_USER_DATA_FOLDER: join(dir, 'profile'),
+  NEW_GSP_TEST_UI: '1',
   WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
 } });
 const stop = () => {

@@ -66,7 +66,7 @@ export function evalExpr(e: Expr, env: EvalEnv): Q | undefined {
 function evalIn(e: Expr, env: EvalEnv): Q | undefined {
   const evalExpr = evalIn;
   switch (e.t) {
-    case 'num': return e.ang && radianMode ? q(1) : inMode(q(e.v, e.u ?? 'none'));
+    case 'num': return Number.isFinite(e.v) ? (e.ang && radianMode ? q(1) : inMode(q(e.v, e.u ?? 'none'))) : undefined;
     case 'ref': return inMode(env.ref(e.id));
     case 'x': return env.x;
     case 'neg': { const a = evalExpr(e.a, env); return a && q(-a.v, a.u); }
@@ -116,19 +116,26 @@ function evalIn(e: Expr, env: EvalEnv): Q | undefined {
 const finiteQ = (v: number, u: Unit): Q | undefined => (Number.isNaN(v) ? undefined : q(v, u));
 
 // ---------------- 文本 <-> AST ----------------
-const PREC: Record<string, number> = { '+': 1, '-': 1, '*': 2, '/': 2, '^': 4 };
+export const EXPR_PRECEDENCE = { '+': 1, '-': 1, '*': 2, '/': 2, '^': 4 };
 
 export function exprToText(e: Expr, nameOf: (id: number) => string, parentPrec = 0, varName = 'x'): string {
   switch (e.t) {
-    case 'num': return e.c ? (e.c === 'pi' ? 'π' : 'e') : fmtNum(e.v) + (e.u === 'angle' ? '°' : e.u === 'distance' ? ' cm' : '');
+    case 'num': {
+      if (e.c) return e.c === 'pi' ? 'π' : 'e';
+      const literal = String(e.v) + (e.u === 'angle' ? '°' : e.u === 'distance' ? ' cm' : '');
+      return e.v < 0 && parentPrec >= EXPR_PRECEDENCE['^'] ? `(${literal})` : literal;
+    }
     case 'ref': return nameOf(e.id);
     case 'x': return varName;
-    case 'neg': return '-' + exprToText(e.a, nameOf, 3, varName);
+    case 'neg': {
+      const text = '-' + exprToText(e.a, nameOf, 3, varName);
+      return parentPrec >= EXPR_PRECEDENCE['^'] ? `(${text})` : text;
+    }
     case 'fn': return `${e.name}(${exprToText(e.a, nameOf, 0, varName)})`;
     case 'call': return `${nameOf(e.func)}(${exprToText(e.a, nameOf, 0, varName)})`;
     case 'bin': {
-      const p = PREC[e.op];
-      const s = `${exprToText(e.a, nameOf, p, varName)}${e.op === '^' ? '^' : ` ${e.op} `}${exprToText(e.b, nameOf, p + (e.op === '^' ? 0 : 1), varName)}`;
+      const p = EXPR_PRECEDENCE[e.op], power = e.op === '^';
+      const s = `${exprToText(e.a, nameOf, power ? p + 1 : p, varName)}${power ? '^' : ` ${e.op} `}${exprToText(e.b, nameOf, power ? p : p + 1, varName)}`;
       return p < parentPrec ? `(${s})` : s;
     }
   }
@@ -152,24 +159,37 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
   let i = 0;
   const peek = () => src[i] ?? '';
   const skip = () => { while (src[i] === ' ') i++; };
+  function argument(): Expr {
+    i++; const a = sum(); skip();
+    if (peek() !== ')') throw new ParseError('缺少右括号');
+    i++; return a;
+  }
   function primary(): Expr {
     skip();
     const c = peek();
-    if (c === '(') { i++; const e = sum(); skip(); if (peek() !== ')') throw new ParseError('缺少右括号'); i++; return e; }
+    if (c === '(') return argument();
     if (/[0-9.]/.test(c)) {
       const m = /^(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(src.slice(i));
       if (!m) throw new ParseError('数字格式不对');
+      const value = Number(m[0]);
+      if (!Number.isFinite(value)) throw new ParseError('数字超出可表示的范围');
       i += m[0].length;
       let u: Unit | undefined;
       if (src[i] === '°') { i++; u = 'angle'; }
       else if (/^\s?cm\b/.test(src.slice(i))) { i += src.slice(i).indexOf('m') + 1; u = 'distance'; }
-      return { t: 'num', v: Number(m[0]), u };
+      return { t: 'num', v: value, u };
     }
     for (const n of names) if (n && src.startsWith(n, i) && !/[A-Za-z0-9_]/.test(src[i + n.length] ?? '') ) {
+      const end = i + n.length, call = src.slice(end).trimStart().startsWith('(');
+      if (call && FUNC_SET.has(n.toLowerCase())) continue;
+      if (call) {
+        const func = o.funcs?.(n);
+        if (func !== undefined) { i = end; skip(); return { t: 'call', func, a: argument() }; }
+      }
+      if (n === (o.variable ?? 'x') && !call) continue;
       const id = o.resolve(n);
       if (id !== undefined) {
-        i += n.length; skip();
-        if (peek() === '(' && o.funcs?.(n) !== undefined) { i++; const a = sum(); skip(); if (peek() !== ')') throw new ParseError('缺少右括号'); i++; return { t: 'call', func: id, a }; }
+        i = end;
         return { t: 'ref', id };
       }
     }
@@ -179,14 +199,15 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
       i += w.length; skip();
       if (FUNC_SET.has(w.toLowerCase())) {
         if (peek() !== '(') throw new ParseError(`${w} 后需要括号`);
-        i++; const a = sum(); skip(); if (peek() !== ')') throw new ParseError('缺少右括号'); i++;
-        return { t: 'fn', name: w.toLowerCase(), a };
+        return { t: 'fn', name: w.toLowerCase(), a: argument() };
       }
       if (w === 'pi' || w === 'π') return { t: 'num', v: Math.PI, c: 'pi' };
       if (w === 'e' && peek() !== '(') return { t: 'num', v: Math.E, c: 'e' };
       if (w === (o.variable ?? 'x') && peek() !== '(') return { t: 'x' };
-      const fid = o.funcs?.(w);
-      if (fid !== undefined && peek() === '(') { i++; const a = sum(); skip(); if (peek() !== ')') throw new ParseError('缺少右括号'); i++; return { t: 'call', func: fid, a }; }
+      if (peek() === '(') {
+        const fid = o.funcs?.(w);
+        if (fid !== undefined) return { t: 'call', func: fid, a: argument() };
+      }
       const id = o.resolve(w);
       if (id !== undefined) return { t: 'ref', id };
       throw new ParseError(`不认识 ${w}`);
@@ -196,13 +217,13 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
   }
   function unary(): Expr {
     skip();
-    if (peek() === '-') { i++; return { t: 'neg', a: powr() }; }
-    if (peek() === '+') { i++; return powr(); }
+    if (peek() === '-') { i++; return { t: 'neg', a: unary() }; }
+    if (peek() === '+') { i++; return unary(); }
     return powr();
   }
   function powr(): Expr {
     const base = primary(); skip();
-    if (peek() === '^') { i++; skip(); const ex = peek() === '-' ? (i++, { t: 'neg', a: powr() } as Expr) : powr(); return { t: 'bin', op: '^', a: base, b: ex }; }
+    if (peek() === '^') { i++; return { t: 'bin', op: '^', a: base, b: unary() }; }
     return base;
   }
   function prod(): Expr {
@@ -211,7 +232,7 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
       skip();
       const c = peek();
       if (c === '*' || c === '/' || c === '×' || c === '÷') { i++; a = { t: 'bin', op: c === '×' ? '*' : c === '÷' ? '/' : c, a, b: unary() }; }
-      else if (c && (c === '(' || /[\p{L}0-9.π]/u.test(c))) a = { t: 'bin', op: '*', a, b: powr() }; // 隐含乘法，如 2x
+      else if (c && (c === '(' || c === '〔' || /[\p{L}0-9.π]/u.test(c))) a = { t: 'bin', op: '*', a, b: powr() }; // 隐含乘法，如 2x
       else return a;
     }
   }
@@ -237,26 +258,39 @@ export function usesX(e: Expr): boolean {
 
 /** 显示单位与精度（参数选项 → 单位）。内部始终按度、厘米存放，这里只影响显示。 */
 export const display = { angleUnit: 'deg' as 'deg' | 'rad' | 'dir', anglePrec: 2, distUnit: 'cm' as 'cm' | 'in' | 'px', distPrec: 2, otherPrec: 2 };
+/** 保留输入的小数位数，包括末尾的零和科学记数法移位后的小数位。 */
+export function decimalPlaces(text: string): number {
+  const match = /^[+-]?(?:\d+|(?=[.,，]\d))(?:[.,，](\d*))?(?:e([+-]?\d+))?$/i.exec(text.trim());
+  return match ? Math.max(0, Math.min(100, (match[1]?.length ?? 0) - Number(match[2] ?? 0))) : 0;
+}
 const fixed = (v: number, digits: number) => { const t = v.toFixed(digits); return /^-0(\.0+)?$/.test(t) ? t.slice(1) : t; };
 /** 无单位数值按当前精度显示。 */
 export const formatPlain = (v: number) => fixed(v, display.otherPrec);
 /** 数值显示：默认精度到百分位（与原版默认相同）。 */
 /** 显示用的数值字符串：长度单位紧跟数字不留空格（原版 0454 的 0.60厘米、1346 的 20.00厘米）。 */
-export function formatQ(v: Q, digits?: number): string {
+export function formatQ(v: Q, digits?: number, prefs = display): string {
   if (!Number.isFinite(v.v)) return v.v > 0 ? '∞' : '−∞';
   if (v.u === 'angle') {
-    const d = digits ?? display.anglePrec;
-    if (display.angleUnit === 'rad') return `${fixed((v.v * Math.PI) / 180, d)} 弧度`;
-    if (display.angleUnit === 'dir') { const a = ((v.v % 360) + 540) % 360 - 180; return `${fixed(a === -180 ? 180 : a, d)}°`; }
+    const d = digits ?? prefs.anglePrec;
+    if (prefs.angleUnit === 'rad') return `${fixed((v.v * Math.PI) / 180, d)} 弧度`;
+    if (prefs.angleUnit === 'dir') { const a = ((v.v % 360) + 540) % 360 - 180; return `${fixed(a === -180 ? 180 : a, d)}°`; }
     return `${fixed(v.v, d)}°`;
   }
   if (v.u === 'distance') {
-    const d = digits ?? display.distPrec;
-    if (display.distUnit === 'in') return `${fixed(v.v / 2.54, d)}英寸`;
-    if (display.distUnit === 'px') return `${fixed(v.v * CM, d)}像素`;
+    const d = digits ?? prefs.distPrec;
+    if (prefs.distUnit === 'in') return `${fixed(v.v / 2.54, d)}英寸`;
+    if (prefs.distUnit === 'px') return `${fixed(v.v * CM, d)}像素`;
     return `${fixed(v.v, d)}厘米`;
   }
-  return fixed(v.v, digits ?? display.otherPrec);
+  return fixed(v.v, digits ?? prefs.otherPrec);
+}
+
+/** 面积度量沿用数值模型中的平方厘米，显示时按页面的距离单位换算。 */
+export function formatArea(value: number, digits?: number, prefs = display): string {
+  const precision = digits ?? prefs.distPrec;
+  if (prefs.distUnit === 'in') return `${fixed(value / (2.54 ** 2), precision)}英寸²`;
+  if (prefs.distUnit === 'px') return `${fixed(value * CM ** 2, precision)}像素²`;
+  return `${fixed(value, precision)}厘米²`;
 }
 
 /** 对自变量求导（定义导函数）。调用其它函数时返回 undefined。三角函数按“度”计算，所以多一个 π/180。 */

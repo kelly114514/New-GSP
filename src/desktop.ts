@@ -2,12 +2,22 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { isExternalActionUrl } from './core/link';
 
-export interface OpenedFile { name: string; path?: string; bytes: Uint8Array }
-export interface SavedFile { name: string; path?: string }
+export interface FileVersion { identity: string; path: string; revision: string }
+export interface OpenedFile { name: string; path?: string; version?: FileVersion; bytes: Uint8Array }
+export interface SavedFile { name: string; path?: string; version?: FileVersion }
 export interface ToolFile { name: string; bytes: Uint8Array }
 
 const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
 let closeHandler: (() => Promise<boolean>) | undefined;
+const recoveryChanges = new Map<string, Promise<void>>();
+
+async function changeRecovery(name: string, change: () => Promise<void>) {
+  const previous = recoveryChanges.get(name);
+  const pending = previous ? previous.catch(() => undefined).then(change) : change();
+  recoveryChanges.set(name, pending);
+  try { await pending; }
+  finally { if (recoveryChanges.get(name) === pending) recoveryChanges.delete(name); }
+}
 
 function pickBrowserFile(): Promise<File | undefined> {
   return new Promise(resolve => {
@@ -22,6 +32,13 @@ function pickBrowserFile(): Promise<File | undefined> {
 export const desktop = {
   get native() { return isTauri(); },
 
+  documentIdentity(path: string) { return invoke<string>('document_identity', { path }); },
+
+  async saveAgentFile(bytes: Uint8Array, path: string, identity: string, expectedRevision: string | undefined, createOnly: boolean): Promise<SavedFile> {
+    const revision = await invoke<string>('agent_save_file', { path, bytes: Array.from(bytes), identity, expectedRevision, createOnly });
+    return { name: base(path), path, version: { identity, path, revision } };
+  },
+
   async openFile(path?: string): Promise<OpenedFile | undefined> {
     if (isTauri()) {
       let p = path;
@@ -31,15 +48,15 @@ export const desktop = {
         p = typeof r === 'string' ? r : undefined;
       }
       if (!p) return undefined;
-      const bytes = new Uint8Array(await invoke<number[]>('read_gsp', { path: p }));
-      return { name: base(p), path: p, bytes };
+      const [bytes, identity, revision] = await invoke<[number[], string, string]>('read_document', { path: p });
+      return { name: base(p), path: p, bytes: new Uint8Array(bytes), version: { identity, path: p, revision } };
     }
     const f = await pickBrowserFile();
     return f ? { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) } : undefined;
   },
 
   /** 另存到 path（无 path 则弹出保存对话框）。桌面版写同目录临时文件、校验后原子替换。 */
-  async saveFile(bytes: Uint8Array, path: string | undefined, suggested: string, ext: 'gsp' | 'ngsp' = 'gsp'): Promise<SavedFile | undefined> {
+  async saveFile(bytes: Uint8Array, path: string | undefined, suggested: string, ext: 'gsp' | 'ngsp' = 'gsp', authorize?: (identity: string) => string | undefined): Promise<SavedFile | undefined> {
     if (isTauri()) {
       let p = path;
       if (!p) {
@@ -48,9 +65,11 @@ export const desktop = {
         p = r ?? undefined;
       }
       if (!p) return undefined;
-      if (!new RegExp(`\.${ext}$`, 'i').test(p)) p += `.${ext}`;
-      await invoke('save_gsp', { path: p, bytes: Array.from(bytes) });
-      return { name: base(p), path: p };
+      if (!p.toLowerCase().endsWith(`.${ext}`)) p += `.${ext}`;
+      const identity = await invoke<string>('document_identity', { path: p });
+      const expectedRevision = authorize?.(identity);
+      const revision = await invoke<string>('save_gsp', { path: p, bytes: Array.from(bytes), expectedRevision });
+      return { name: base(p), path: p, version: { identity, path: p, revision } };
     }
     type Picker = (o: object) => Promise<{ name: string; createWritable(): Promise<{ write(b: BufferSource): Promise<void>; close(): Promise<void> }> }>;
     const w = window as unknown as { showSaveFilePicker?: Picker };
@@ -146,7 +165,7 @@ export const desktop = {
 
   // ---- 恢复快照：保存到应用数据目录，不伪装成兼容文件 ----
   async writeRecovery(name: string, json: string) {
-    if (isTauri()) await invoke('recovery_write', { name, text: json });
+    if (isTauri()) await changeRecovery(name, () => invoke('recovery_write', { name, text: json }));
     else try { localStorage.setItem(`newgsp.recovery.${name}`, json); } catch { /* 存储已满时忽略 */ }
   },
   async listRecovery(): Promise<string[]> {
@@ -158,7 +177,7 @@ export const desktop = {
     return localStorage.getItem(`newgsp.recovery.${name}`) ?? undefined;
   },
   async deleteRecovery(name: string) {
-    if (isTauri()) await invoke('recovery_delete', { name });
+    if (isTauri()) await changeRecovery(name, () => invoke('recovery_delete', { name }));
     else localStorage.removeItem(`newgsp.recovery.${name}`);
   },
   /** 交给系统关联的浏览器或邮件程序。 */
@@ -168,5 +187,7 @@ export const desktop = {
     else window.open(url, '_blank', 'noopener');
   },
   async launchFiles(): Promise<string[]> { return isTauri() ? invoke<string[]>('launch_args') : []; },
+  async agentBackground(): Promise<boolean> { return isTauri() ? invoke<boolean>('agent_background') : false; },
+  uiTestFixtureEnabled() { return isTauri() ? invoke<boolean>('ui_test_fixture_enabled') : Promise.resolve(false); },
   get closeHandler() { return closeHandler; },
 };

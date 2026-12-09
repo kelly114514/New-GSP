@@ -1,13 +1,14 @@
 /** 应用外壳：多文档、菜单、工具箱、状态栏、文件与剪贴板、动画。 */
 import { classOf, createSystem, findSys, setGridStyle } from './core/construct';
 import { buttonSize } from './core/button';
-import { formatQ, parseExpr, usesX, type Expr } from './core/expr';
-import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, deletionOrder, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type FontSpec, type Id, type Obj } from './core/model';
+import { copyObjects, pasteObjects, type CopiedObjects } from './core/copy-objects';
+import { formatQ, parseExpr, ParseError, usesX, type Expr } from './core/expr';
+import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, deletionOrder, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type Doc, type FontSpec, type Id, type Obj, type Page } from './core/model';
 import type { Pt } from './core/geom';
 import { Store } from './core/store';
-import { initialPlotDomain, projectOnPath, tableCellOf } from './core/engine';
+import { initialPlotDomain, projectOnPath, tableCellOf, type Shape } from './core/engine';
 import { legacyHelpTopic } from './core/link';
-import { analyse, executeCommand, fontTargets, mergeTextSource, queryCommand, type Ctx, type Sel } from './commands';
+import { analyse, CMD_ITER_DOWN, CMD_ITER_UP, CMD_RES_DOWN, CMD_RES_UP, coordinateUnits, detachedPoint, executeCommand, fontTargets, mergeTextSource, queryCommand, type Ctx, type Sel } from './commands';
 import { Dialogs } from './ui/dialogs';
 import { comboOf, SHORTCUTS } from './shortcuts';
 import { DocView, type ToolId } from './ui/docview';
@@ -15,7 +16,7 @@ import { buildMenus, ContextMenu } from './ui/menus';
 import { applyDisplay, measureName, typeName } from './ui/render';
 import { remapDef } from './core/remap';
 import { playFunctions } from './ui/sound';
-import { desktop } from './desktop';
+import { desktop, type FileVersion, type SavedFile } from './desktop';
 import { decodeFile, encodeFile, encodeNgsp, encodeToolBody, type Source } from './gsp/codec';
 import { Animator } from './anim';
 import { Mdi } from './ui/mdi';
@@ -57,8 +58,6 @@ const DEFAULT_SETTINGS: Settings = {
   polyOpacity: 50, marker: { color: '#ff0000', thick: true }, infoDescribe: 'parents', display: { ...DEFAULT_DISPLAY },
 };
 
-interface Clip { json: string; image?: string; mime?: string }
-
 export class App {
   root: HTMLElement;
   docs: DocView[] = [];
@@ -78,7 +77,13 @@ export class App {
   pagebar = document.createElement('div');
   textbarVisible = false;
   toolboxVisible = true;
-  private clip?: Clip;
+  private clipboardObjects?: CopiedObjects;
+  private clipboardWrite?: Promise<void>;
+  private sysImage = false;
+  private readonly saves = new WeakMap<DocView, Promise<boolean>>();
+  private readonly fileVersions = new WeakMap<DocView, FileVersion>();
+  private readonly savingPaths = new Map<string, DocView>();
+  private quitting = false;
   private counter = 0;
   private ctxMenu = new ContextMenu(this);
   private flash?: number;
@@ -104,8 +109,27 @@ export class App {
     window.setInterval(() => this.fadeTraces(), 200);
     window.addEventListener('beforeunload', e => { if (this.docs.some(d => d.store.dirty)) { e.preventDefault(); e.returnValue = ''; } });
     window.addEventListener('resize', () => this.docs.forEach(d => d.resize()));
-    window.addEventListener('focus', () => { void desktop.readClipboardImage().then(i => { this.sysImage = !!i; }); });
-    window.addEventListener('paste', e => { const f = [...(e.clipboardData?.files ?? [])].find(x => x.type.startsWith('image/')); if (!f || this.active.textEdit) return; e.preventDefault(); void f.arrayBuffer().then(buf => { const u = new Uint8Array(buf); let b = ''; for (let i = 0; i < u.length; i += 0x8000) b += String.fromCharCode(...u.subarray(i, i + 0x8000)); this.pasteImage(this.active, btoa(b), f.type); }); });
+    window.addEventListener('focus', () => {
+      const write = this.clipboardWrite;
+      void desktop.readClipboardImage().then(image => {
+        if (this.clipboardWrite !== write) return;
+        this.sysImage = !!image;
+        buildMenus(this, true);
+      });
+    });
+    window.addEventListener('paste', e => {
+      const file = [...(e.clipboardData?.files ?? [])].find(x => x.type.startsWith('image/'));
+      const view = this.active;
+      if (!file || view.textEdit || view.agentLocked) return;
+      const page = view.store.page, targets = analyse(view).images;
+      e.preventDefault();
+      void file.arrayBuffer().then(buf => {
+        if (view.store.page !== page) return;
+        const bytes = new Uint8Array(buf); let data = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) data += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        return this.pasteImage(view, btoa(data), file.type, targets);
+      }).catch(() => this.dlg.message('无法粘贴这张图片。'));
+    });
     desktop.onCloseRequested(async () => this.quit());
     void this.reloadToolFolder();
     this.newDocument();
@@ -187,55 +211,99 @@ export class App {
   get view(): DocView { return this.active; }
   ctx(shift = false): Ctx { return { app: this, view: this.active, shift }; }
 
-  addView(store: Store, path?: string): DocView {
-    const v = new DocView(this, store);
+  addView(store: Store, path?: string, recoveryId?: string, activate = true): DocView {
+    const v = new DocView(this, store, recoveryId);
     v.path = path;
     v.tool = this.toolbox.current;
     this.docs.push(v);
     this.mdi.add(v);
-    this.focusDoc(v);
+    if (activate || !this.active) this.focusDoc(v);
     v.resize();
     return v;
   }
-  newDocument() {
+  newDocument(activate = true) {
     const doc = newDoc(`未命名${++this.counter}`);
     doc.settings.autoLabelPoints = this.settings.autoLabel;
     doc.settings.display = structuredClone(this.settings.display);
-    this.addView(new Store(doc));
+    return this.addView(new Store(doc), undefined, undefined, activate);
   }
-  focusDoc(v: DocView) { this.active = v; this.mdi.activate(v); this.refresh(); }
+  focusDoc(v: DocView) {
+    if (this.active !== v) {
+      this.active?.commitText();
+      this.active?.finishParameterEdit();
+      this.active?.cancelCanvasPick();
+    }
+    this.active = v; this.mdi.activate(v); this.refresh();
+  }
 
-  async openFile(path?: string) {
-    const f = await desktop.openFile(path);
-    if (!f) return;
+  private viewForFile(identity: string): DocView | undefined {
+    return this.docs.find(view => this.fileVersions.get(view)?.identity === identity);
+  }
+
+  openFile(path?: string): Promise<void>;
+  openFile(path: string, agent: true): Promise<DocView | undefined>;
+  async openFile(path?: string, agent = false): Promise<DocView | void> {
     try {
+      let f = await desktop.openFile(path);
+      while (f?.version) {
+        const { identity } = f.version;
+        const existing = this.viewForFile(identity);
+        if (existing) { if (!agent) this.focusDoc(existing); return existing; }
+        const writing = this.savingPaths.get(identity);
+        if (!writing) break;
+        await this.saves.get(writing);
+        f = await desktop.openFile(f.path);
+      }
+      if (!f) return;
       const r = decodeFile(f.bytes, f.name);
+      r.doc.name = f.name.replace(/\.n?gsp$/i, '');
       const store = new Store(r.doc);
       store.source = r.source;
       store.protectedReason = (r.source as Source).protectedReason;
-      const v = this.addView(store, f.path);
+      const v = this.addView(store, f.path, undefined, !agent);
+      if (f.version) this.fileVersions.set(v, f.version);
       v.setSel(store.page.savedSelection ?? []);
-      v.store.doc.name = f.name.replace(/\.n?gsp$/i, '');
-      if (r.notes.length) this.dlg.message(r.notes.join('\n'));
+      if (r.notes.length && !agent) this.dlg.message(r.notes.join('\n'));
       this.addRecent(f.path ?? f.name);
       v.resize();
+      if (agent) return v;
       for (const id of store.page.savedSelection ?? []) {
         const button = store.get(id);
         if (button?.def.k !== 'button') continue;
         const action = button.def.action.type;
         if (action === 'animate' || action === 'hideshow' || action === 'series' || action === 'scroll' || (action === 'move' && !store.protectedReason)) {
           if (action === 'hideshow' || action === 'series' || action === 'scroll') v.clearSel();
-          this.pressButton(v, button);
+          this.pressButton(v, button, [], true);
         }
       }
-    } catch (e) { this.dlg.message(`无法打开文件：${e instanceof Error ? e.message : String(e)}`); }
+      return v;
+    } catch (e) {
+      if (agent) throw e;
+      this.dlg.message(`无法打开文件：${e instanceof Error ? e.message : String(e)}`);
+    }
   }
   addRecent(p: string) { this.settings.recent = [p, ...this.settings.recent.filter(x => x !== p)].slice(0, 8); this.saveSettings(); buildMenus(this); }
 
+  agentBusy(v: DocView) { return v.interactionBusy || v.store.inTransaction || v.backgroundDragging || v.dragCompleting || this.dlg.open || this.saves.has(v) || this.quitting; }
+
   async save(v: DocView, saveAs: boolean): Promise<boolean> {
+    if (v.agentLocked) return false;
+    const previous = this.saves.get(v);
+    const pending = previous ? previous.then(() => this.saveDocument(v, saveAs)) : this.saveDocument(v, saveAs);
+    this.saves.set(v, pending);
+    try { return await pending; }
+    finally { if (this.saves.get(v) === pending) this.saves.delete(v); }
+  }
+
+  private async saveDocument(v: DocView, saveAs: boolean): Promise<boolean> {
+    let savingPath: string | undefined;
     try {
+      v.finishParameterEdit();
+      v.commitText();
+      if (v.dragCompleting) await v.waitForDrag();
       const st = v.store;
-      const doc = v.documentForSave();
+      const doc = structuredClone(v.documentForSave());
+      const pages = st.doc.pages.slice();
       let bytes: Uint8Array, ext: 'gsp' | 'ngsp' = 'gsp', notes: string[] = [];
       let src = st.source as Source | undefined;
       if (src?.kind === 'ngsp' && v.path?.toLowerCase().endsWith('.ngsp') && !saveAs) { bytes = encodeNgsp(doc); ext = 'ngsp'; }
@@ -251,50 +319,116 @@ export class App {
         }
       }
       const keepPath = !saveAs && v.path && v.path.toLowerCase().endsWith(`.${ext}`) ? v.path : undefined;
-      const res = await desktop.saveFile(bytes, keepPath, `${st.doc.name}.${ext}`, ext);
+      const res = await desktop.saveFile(bytes, keepPath, `${doc.name}.${ext}`, ext, identity => {
+        const existing = this.viewForFile(identity), writing = this.savingPaths.get(identity);
+        if ((existing && existing !== v) || (writing && writing !== v)) throw new Error('目标课件已在另一个窗口打开或正在保存，请选择其他文件');
+        const version = this.fileVersions.get(v);
+        if (keepPath && version?.path === keepPath && version.identity !== identity) throw new Error('原路径已指向其他文件，请另存为其他文件');
+        savingPath = identity;
+        this.savingPaths.set(identity, v);
+        return version?.identity === identity ? version.revision : undefined;
+      });
       if (!res) return false;
-      v.path = res.path;
-      for (const [i, pg] of st.doc.pages.entries()) {
-        const ids = doc.pages[i]?.savedSelection;
-        if (ids?.length) pg.savedSelection = ids;
-        else delete pg.savedSelection;
-      }
-      st.doc.name = res.name.replace(/\.n?gsp$/i, '');
-      st.source = src;
-      st.markSaved();
-      if (res.path) this.addRecent(res.path);
-      this.setStatus(`已保存 ${res.name}`);
+      this.finishSave(v, doc, pages, src, res);
+      this.setStatus(`已保存 ${res.name}${st.dirty ? '，仍有未保存的修改' : ''}`);
       if (notes.length) void this.dlg.message(`已保存。注意：${notes.join('；')}。`);
-      void desktop.deleteRecovery(v.rid);
       return true;
     } catch (e) { this.dlg.message(`保存失败，原文件保持不变：${e instanceof Error ? e.message : String(e)}`); return false; }
+    finally { if (savingPath) this.savingPaths.delete(savingPath); }
+  }
+
+  private finishSave(v: DocView, doc: Doc, pages: Page[], source: Source | undefined, res: SavedFile) {
+    const st = v.store;
+    v.path = res.path;
+    if (res.version) this.fileVersions.set(v, res.version); else this.fileVersions.delete(v);
+    for (const [index, page] of pages.entries()) {
+      if (!st.doc.pages.includes(page)) continue;
+      const existing = new Set(page.objects.map(obj => obj.id));
+      const ids = doc.pages[index].savedSelection?.filter(id => existing.has(id));
+      if (ids?.length) page.savedSelection = ids;
+      else delete page.savedSelection;
+    }
+    st.doc.name = doc.name = res.name.replace(/\.n?gsp$/i, '');
+    st.source = source;
+    st.markSaved(doc);
+    if (res.path) this.addRecent(res.path);
+    if (!st.dirty) void desktop.deleteRecovery(v.rid).catch(() => undefined);
+  }
+
+  async saveAgentDocument(v: DocView, alternate: string | undefined, overwrite: boolean, expected: string | undefined) {
+    const reject = (code: string, message: string) => ({ ok: false as const, code, message });
+    const path = alternate ?? v.path;
+    if (!path) return reject('path_required', '新建课件需要另存路径');
+    if (!/\.n?gsp$/i.test(path)) return reject('invalid_params', '课件路径必须以 .gsp 或 .ngsp 结尾');
+    const version = this.fileVersions.get(v), st = v.store;
+    const doc = structuredClone(v.documentForSave()), pages = st.doc.pages.slice();
+    let bytes: Uint8Array, source: Source;
+    if (/\.ngsp$/i.test(path)) { bytes = encodeNgsp(doc); source = { kind: 'ngsp' }; }
+    else {
+      const encoded = encodeFile(doc, st.source);
+      if (!encoded.ok) return reject('format_requires_ngsp', encoded.reason);
+      bytes = encoded.bytes;
+      source = encoded.source;
+    }
+    const identity = await desktop.documentIdentity(path);
+    if (!alternate && version?.identity !== identity) return reject('file_conflict', '原路径已指向其他课件，请另存');
+    const existing = this.viewForFile(identity), writing = this.savingPaths.get(identity);
+    if ((existing && existing !== v) || writing) return reject('file_conflict', '目标课件已在另一个窗口打开或正在保存');
+    this.savingPaths.set(identity, v);
+    try {
+      const checkRevision = expected ?? (version?.identity === identity ? version.revision : undefined);
+      const res = await desktop.saveAgentFile(bytes, path, identity, checkRevision, !!alternate && !overwrite);
+      this.finishSave(v, doc, pages, source, res);
+      return { ok: true as const, path: res.path, revision: res.version?.revision, dirty: st.dirty };
+    } catch (e) {
+      if (e && typeof e === 'object' && 'code' in e && 'message' in e) return reject(String(e.code), String(e.message));
+      return reject('save_failed', String(e));
+    } finally { this.savingPaths.delete(identity); }
   }
   /** 关闭前询问是否保存；返回 false 表示用户取消。 */
   async confirmClose(v: DocView): Promise<boolean> {
+    await this.saves.get(v);
+    v.finishParameterEdit();
+    v.commitText();
     await v.waitForDrag();
     if (!v.store.dirty) return true;
     const r = await this.dlg.ask(`要保存对“${v.store.doc.name}”的修改吗？`, ['保存', '不保存', '取消']);
     if (r === '取消' || r === undefined) return false;
-    if (r === '保存') return this.save(v, false);
+    if (r === '保存') return await this.save(v, false) && !v.store.dirty;
     return true;
   }
   async closeDocument(v: DocView) {
+    if (v.agentLocked) return;
     if (!(await this.confirmClose(v))) return;
+    this.removeDocument(v);
+  }
+  removeDocument(v: DocView) {
+    const wasActive = this.active === v;
     this.anim.stopView(v);
     v.cancelDrag();
-    void desktop.deleteRecovery(v.rid);
+    void desktop.deleteRecovery(v.rid).catch(() => undefined);
     v.dispose();
     this.docs = this.docs.filter(d => d !== v);
     this.mdi.remove(v);
     if (!this.docs.length) this.newDocument();
-    else this.focusDoc(this.docs[this.docs.length - 1]);
+    else if (wasActive) this.focusDoc(this.docs[this.docs.length - 1]);
   }
   async quit(): Promise<boolean> {
+    if (this.docs.some(v => v.agentLocked)) { this.flashStatus('请先接管正在由 Agent 编辑的课件'); return false; }
     for (const v of [...this.docs]) { this.focusDoc(v); if (!(await this.confirmClose(v))) return false; }
     this.anim.stopAll();
-    for (const v of this.docs) await desktop.deleteRecovery(v.rid).catch(() => undefined);
-    await desktop.exit();
-    return true;
+    this.quitting = true;
+    try {
+      await Promise.all(this.docs.map(v => desktop.deleteRecovery(v.rid).catch(() => undefined)));
+      await desktop.exit();
+      return true;
+    } finally { this.quitting = false; }
+  }
+  checkpointRecovery() {
+    if (this.quitting) return;
+    for (const v of this.docs) if (v.store.dirty) {
+      void desktop.writeRecovery(v.rid, v.store.recoveryJson()).catch(() => undefined);
+    }
   }
   printPreview(v: DocView) { printDocument(v, true); }
   print(v: DocView) { printDocument(v, false); }
@@ -302,7 +436,11 @@ export class App {
   // ---------- 选择 / 编辑 ----------
   setTool(t: ToolId) {
     this.toolbox.setTool(t);
-    for (const d of this.docs) { d.tool = t; d.cancelDrag(); }
+    for (const d of this.docs) {
+      if (d.tool === 'info' && t !== 'info') d.clearBubbles();
+      d.tool = t;
+      d.cancelDrag();
+    }
     this.updateStatus();
   }
   toolHint(): string {
@@ -310,7 +448,7 @@ export class App {
       move: '', rotate: '拖动选中的对象绕标记中心旋转', scale: '拖动选中的对象围绕标记中心缩放', point: '单击放置点；在线或圆上单击放置依附点',
       circle: '单击或按下圆心，再单击或拖到圆周上的点', segment: '单击或按下起点，再单击或拖到终点', ray: '单击或按下起点，再单击或拖向射线方向', line: '单击或按下一点，再单击或拖向直线方向',
       'poly-fill': '依次单击顶点；双击末点或回到首点结束', 'poly-both': '依次单击顶点；双击末点或回到首点结束', 'poly-edges': '依次单击顶点；双击末点或回到首点结束',
-      text: '拖动建立文本框，或双击放置文本', marker: '按住拖动绘制笔迹', info: '单击对象查看它的说明', custom: '',
+      text: this.active?.pointerOnCanvas ? '拖动创建文字说明' : '', marker: '按住拖动绘制笔迹', info: '单击对象查看它的说明', custom: '',
     };
     if (this.toolbox.current === 'custom') {
       const t = this.customTool, v = this.active;
@@ -351,59 +489,60 @@ export class App {
 
   // ---------- 剪贴板（新版格式，保留内部依赖） ----------
   copy(v: DocView) {
-    const st = v.store, sel = new Set(v.sel);
-    // 拷贝选中的对象及其所有祖先（作为外部父对象一起复制，保证粘贴后可独立求值）
-    const need = new Set<Id>(sel);
-    const add = (id: Id) => { for (const p of st.parents(id)) if (!need.has(p)) { need.add(p); add(p); } };
-    sel.forEach(add);
-    const objs = st.page.objects.filter(o => need.has(o.id)).map(o => ({ ...structuredClone(o), external: !sel.has(o.id) }));
-    this.clip = { json: JSON.stringify({ app: 'newgsp', objs }) };
-    void desktop.writeClipboardText?.(this.clip.json).catch(() => undefined);
+    this.clipboardObjects = copyObjects(v.store, v.rid, v.sel);
+    this.sysImage = false;
+    this.clipboardWrite = desktop.writeClipboardText(JSON.stringify({ app: 'newgsp', objs: this.clipboardObjects.objs })).catch(() => undefined);
   }
-  clipboardIsImage() { return !!this.clip?.image; }
-  /** 系统剪贴板里是否有图片（窗口获得焦点时探测）。 */
-  sysImage = false;
+  clipboardIsImage() { return this.sysImage; }
   /** 桌面版读系统剪贴板要起一个 PowerShell，焦点事件之间剪贴板可能变化，所以桌面版的粘贴始终可用（没有图片时什么也不做）。 */
-  canPaste() { return !!this.clip || this.sysImage || desktop.native; }
-  paste(v: DocView) {
-    if (!this.clip) { void this.pasteFromSystem(v); return; }
-    const st = v.store;
-    if (this.clip.image) { this.pasteImage(v, this.clip.image, this.clip.mime ?? 'image/png'); return; }
-    const data = JSON.parse(this.clip.json) as { objs: (Obj & { external?: boolean })[] };
-    const map = new Map<Id, Id>(), made: Id[] = [];
-    st.run('粘贴', () => {
-      const off = 20;
-      for (const src of data.objs) {
-        const def = remapDef(structuredClone(src.def), map);
-        if (def.k === 'free') { def.x += off; def.y += off; }
-        if (def.k === 'text' || def.k === 'button' || (def.k === 'image' && !def.placement)) def.at = { x: def.at.x + off, y: def.at.y + off };
-        const o = st.add(def, { style: { ...src.style }, hidden: src.hidden, label: undefined, labelShown: false, at: src.at && { x: src.at.x + off, y: src.at.y + off } });
-        map.set(src.id, o.id);
-        if (!src.external) made.push(o.id);
-      }
-    });
-    v.setSel(made);
+  canPaste() { return !!this.clipboardObjects || this.sysImage || desktop.native; }
+  async paste(v: DocView) {
+    const st = v.store, page = st.page, targets = analyse(v).images, data = this.clipboardObjects;
+    await this.clipboardWrite;
+    const image = await desktop.readClipboardImage();
+    this.sysImage = !!image;
+    if (v.agentLocked || !this.docs.includes(v) || st.page !== page) return;
+    if (image) { await this.pasteImage(v, image.data, image.mime, targets); return; }
+    if (!data) return;
+    const made = st.run('粘贴', () => pasteObjects(st, v.rid, data));
+    v.setSel(made.map(obj => obj.id));
   }
   /** 粘贴图片：统一转成 PNG（原版文件里图片只有 PNG 一种存法），按原始像素大小放在画板左上角（原版默认位置约 (14, 9)）。 */
-  pasteImage(v: DocView, data: string, mime: string) {
-    void (async () => {
-      let png = { data, mime, w: 200, h: 150 };
-      try { png = await toPng(data, mime); } catch { /* 解码失败：沿用原数据与默认大小，保存时会提示 */ }
-      const st = v.store, k = Math.min(1, 800 / Math.max(png.w, png.h));
-      let made: Obj | undefined;
-      st.run('粘贴图片', () => { made = st.add({ k: 'image', data: png.data, mime: png.mime, at: { x: 14, y: 9 }, w: Math.round(png.w * k), h: Math.round(png.h * k) }, {}); });
-      if (made) v.setSel([made.id]);
-    })();
-  }
-  async pasteFromSystem(v: DocView) {
-    const img = await desktop.readClipboardImage?.();
-    if (img) { this.clip = { json: '', image: img.data, mime: img.mime }; this.pasteImage(v, img.data, img.mime); }
+  async pasteImage(v: DocView, data: string, mime: string, targets = analyse(v).images) {
+    if (v.agentLocked) return;
+    const st = v.store, page = st.page;
+    const png = await toPng(data, mime);
+    if (v.agentLocked || !this.docs.includes(v) || st.page !== page) return;
+    if (targets.length) {
+      const liveTargets = targets.filter(o => st.get(o.id) === o);
+      const roots = new Set(liveTargets.map(o => imageSource(st, o)?.id).filter((id): id is Id => id !== undefined));
+      if (!roots.size) return;
+      st.run('粘贴替换图片', () => {
+        for (const id of roots) {
+          const o = st.get(id)!;
+          if (o.def.k === 'image') st.update(id, { ...o.def, data: png.data, mime: png.mime }, false);
+        }
+        for (const o of page.objects) {
+          if (o.def.k !== 'image-clip' || !roots.has(imageSource(st, o)?.id ?? -1)) continue;
+          const [w, h, clipW, clipH] = o.def.size;
+          const scale = (n: number, before: number, after: number) => before > 0 ? Math.round(n * after / before) : n;
+          st.update(o.id, { ...o.def, size: [png.w, png.h, scale(clipW, w, png.w), scale(clipH, h, png.h)] }, false);
+        }
+        st.recompute(roots);
+      });
+      v.setSel(liveTargets.map(o => o.id));
+      return;
+    }
+    const k = Math.min(1, 800 / Math.max(png.w, png.h));
+    const made = st.run('粘贴图片', () => st.add({ k: 'image', data: png.data, mime: png.mime, at: { x: 14, y: 9 }, w: Math.max(1, Math.round(png.w * k)), h: Math.max(1, Math.round(png.h * k)) }));
+    v.setSel([made.id]);
   }
 
   /** 分离/合并：合并两点、合并点到路径、从路径分离点、从定义分离点、合并文本到点。 */
   splitMerge(v: DocView, s: Sel, shift: boolean) {
     const st = v.store, pos = (id: Id) => { const r = st.results.get(id)?.shape; return r?.k === 'pt' ? r.p : undefined; };
     const source = shift ? mergeTextSource(s) : undefined;
+    const detach = detachedPoint(s);
     if (source && source.def.k !== 'text') {
       const anchor = s.pts[0].id, p = pos(anchor);
       if (!p) return;
@@ -427,6 +566,9 @@ export class App {
         for (const c of children) c.def = remapDef(structuredClone(c.def), map);
         st.page.objects = st.page.objects.filter(o => o.id !== from.id);
         st.recompute();
+      } else if (detach) {
+        const p = pos(detach.id);
+        if (p) st.update(detach.id, { k: 'free', x: p.x, y: p.y });
       } else if (s.n === 2 && s.pts.length === 1 && s.paths.length === 1) {
         const p = s.pts[0], path = s.paths[0], at = pos(p.id), shape = st.results.get(path.id)?.shape;
         if (p.def.k !== 'free' || !at) throw new Error('只有自由点可以合并到路径上');
@@ -434,9 +576,6 @@ export class App {
         if (!pr) throw new Error('这个点不能合并到所选路径');
         if (st.page.objects.findIndex(o => o.id === path.id) > st.page.objects.findIndex(o => o.id === p.id)) throw new Error('路径比这个点创建得晚，不能合并');
         st.update(p.id, { k: 'onpath', path: path.id, t: pr.t, ...(pr.side ?? {}), ...(pr.abs ? { abs: true } : {}) });
-      } else if (s.n === 1 && s.onpath.length === 1) {
-        const p = pos(s.onpath[0].id);
-        if (p) st.update(s.onpath[0].id, { k: 'free', x: p.x, y: p.y });
       } else if (shift && s.n === 1 && s.pts.length === 1 && ['rotate', 'reflect', 'dilate', 'translate'].includes(s.pts[0].def.k)) {
         const p = pos(s.pts[0].id);
         if (p) st.update(s.pts[0].id, { k: 'free', x: p.x, y: p.y });
@@ -453,6 +592,18 @@ export class App {
     else if (d.k === 'calc') void this.dlg.editCalc(v, o);
     else if (d.k === 'func') void this.dlg.editFunc(v, o);
     else if (d.k === 'text') v.beginTextEdit(o.id);
+  }
+
+  addTableRows(v: DocView, o: Obj, count: number) {
+    const d = o.def, st = v.store;
+    if (d.k !== 'table') return;
+    if (count < 0) {
+      if (d.rows.length) st.run('删除表中数据', () => st.update(o.id, { ...d, rows: d.rows.slice(0, count) }));
+      return;
+    }
+    const precision = pageDisplay(st.doc, st.page).otherPrec;
+    const row = d.cols.map(id => tableCellOf(st.results.get(id)?.shape, precision));
+    st.run('添加表中数据', () => st.update(o.id, { ...d, rows: [...d.rows, ...Array.from({ length: count }, () => [...row])] }));
   }
 
   // ---------- 创建杂项对象 ----------
@@ -518,11 +669,13 @@ export class App {
    *  前两种结束后选中新建的可见对象（不含隐藏的纵轴单位点与坐标系），后一种不选任何对象。 */
   defineSystem(v: DocView, s: Sel) {
     const st = v.store;
-    if (findSys(st)) { this.dlg.message('页面上已经有坐标系了。'); return; }
-    const onePoint = s.pts.length === 1 && s.n === 1 ? s.pts[0] : undefined;
-    const unit = s.n === 1 && (s.segs.length === 1 || s.objs[0].def.k === 'measure') ? s.objs[0] : undefined;
+    const [unit, unitY] = coordinateUnits(v, s);
+    if (findSys(st) && !unit) { this.dlg.message('页面上已经有坐标系了。'); return; }
+    const onePoint = s.pts.length === 1 && (s.n === 1 || !!unit) ? s.pts[0] : undefined;
     const before = new Set(st.page.objects.map(o => o.id));
-    st.run(unit ? '定义单位长度' : onePoint ? '定义原点' : '定义坐标系', () => { createSystem(st, undefined, { originId: onePoint?.id, unit: unit?.id }); });
+    const system = st.run(unit ? '定义单位长度' : onePoint ? '定义原点' : '定义坐标系',
+      () => createSystem(st, undefined, { originId: onePoint?.id, unit: unit?.id, unitY: unitY?.id }));
+    st.markCoordinateSystem(system.id);
     const made = st.page.objects.filter(o => !before.has(o.id) && !o.hidden && o.def.k !== 'sys').map(o => o.id);
     v.setSel(onePoint || unit ? made : []);
   }
@@ -584,27 +737,56 @@ export class App {
     let m: Obj | undefined;
     st.run('绘制点', () => {
       const sy = sys ?? createSystem(st);
-      const x = st.add({ k: 'param', name: 'x', value: r.x, unit: 'none', showEdit: false }, { hidden: true });
-      const y = st.add({ k: 'param', name: 'y', value: r.y, unit: 'none', showEdit: false }, { hidden: true });
-      m = st.add({ k: 'plotxy', x: x.id, y: y.id, sys: sy.id });
+      const coord = (c: typeof r.x, name: string, unit: 'none' | 'angle') => 'ref' in c
+        ? c.ref : st.add({ k: 'param', name, value: c.fixed, unit, showEdit: false }, { hidden: true }).id;
+      const x = coord(r.x, 'x', 'none'), y = coord(r.y, 'y', r.polar ? 'angle' : 'none');
+      m = st.add({ k: 'plotxy', x, y, sys: sy.id, ...(r.polar ? { polar: true } : {}) });
     });
     if (m) v.setSel([m.id]);
   }
-  plotTable(v: DocView, t: Obj) {
-    const st = v.store;
-    if (t.def.k !== 'table' || t.def.cols.length < 2) { this.dlg.message('表格至少要有两列数据才能绘图。'); return; }
-    const made: Id[] = [], d = t.def;
-    if (d.rows.some(([x, y]) => Array.isArray(x) || Array.isArray(y))) { this.dlg.message('绘制表中数据需要数值列作为横坐标和纵坐标。'); return; }
+  async plotTable(v: DocView, t: Obj) {
+    if (t.def.k !== 'table') return;
+    const st = v.store, page = st.page, d = t.def;
+    const r = await this.dlg.plotTable(v, d);
+    if (!r || st.page !== page || st.get(t.id)?.def !== d) return;
+    const rows = d.rows.flatMap(row => {
+      const x = row[r.x], y = row[r.y];
+      return typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y) ? [{ x, y }] : [];
+    });
+    if (!rows.length) return;
+    const made: Id[] = [], coord = st.results.get(d.cols[r.y])?.shape;
     st.run('绘制表中数据', () => {
-      const sy = findSys(st) ?? createSystem(st);
-      for (const [r, [xValue, yValue]] of d.rows.entries()) {
-        if (typeof xValue !== 'number' || typeof yValue !== 'number') continue;
-        const x = st.add({ k: 'param', name: `x${r + 1}`, value: xValue, unit: 'none', showEdit: false }, { hidden: true });
-        const y = st.add({ k: 'param', name: `y${r + 1}`, value: yValue, unit: 'none', showEdit: false }, { hidden: true });
-        made.push(st.add({ k: 'plotxy', x: x.id, y: y.id, sys: sy.id }).id);
+      let sy = findSys(st);
+      if (!sy) {
+        sy = createSystem(st);
+        if (r.polar) setGridStyle(st, sy, 'polar');
+      }
+      for (const [i, row] of rows.entries()) {
+        const x = st.add({ k: 'param', name: `x${i + 1}`, value: row.x, unit: 'none', showEdit: false }, { hidden: true });
+        const y = st.add({ k: 'param', name: `y${i + 1}`, value: row.y, unit: r.polar && coord?.k === 'num' && coord.q.u === 'angle' ? 'angle' : 'none', showEdit: false }, { hidden: true });
+        made.push(st.add({ k: 'plotxy', x: x.id, y: y.id, sys: sy.id, ...(r.polar ? { polar: true } : {}) }).id);
       }
     });
     v.setSel(made);
+  }
+
+  async colorByParameter(v: DocView, s: Sel) {
+    const targets = s.objs.filter(o => !s.numeric.includes(o) && !s.images.includes(o));
+    if (!targets.length) { await this.dlg.message('请选择要着色的对象。'); return; }
+    const st = v.store, page = st.page;
+    const isScalar = (shape?: Shape) => shape?.k === 'num' && Number.isFinite(shape.q.v);
+    const param = s.numeric.find(o => isScalar(st.results.get(o.id)?.shape)) ??
+      await v.pickOnCanvas('单击画板上的参数或数值来着色。按 Esc 取消。', {
+        classes: ['measure'],
+        links: true,
+        accepts: (_o, shape) => isScalar(shape),
+      });
+    if (!param || st.page !== page) return;
+    const r = await this.dlg.colorParam(param.id);
+    if (!r || st.page !== page || st.get(param.id) !== param) return;
+    st.run('颜色', () => {
+      for (const o of targets) if (st.get(o.id) === o) o.colorBy = { ...r };
+    });
   }
 
   // ---------- 文本格式 ----------
@@ -639,6 +821,8 @@ export class App {
       v.styleTextSelection(apply); this.refreshTextbar(); return;
     }
     this.formatObjects(v, apply);
+    const selected = fontTargets(analyse(v))[0];
+    if (selected?.def.k === 'text') this.settings.font = { ...this.settings.font, size: selected.def.font.size };
     this.refreshTextbar();
   }
   setFont(v: DocView, patch: Partial<FontSpec>) {
@@ -662,7 +846,7 @@ export class App {
     this.textbarEls = { font, size, color };
   }
   private textbarEls!: { font: HTMLSelectElement; size: HTMLSelectElement; color: HTMLInputElement };
-  refreshTextbar() {
+  refreshTextbar(showOnEdit = false) {
     const v = this.active; if (!v) return;
     const editing = !!v.textEdit, selText = fontTargets(analyse(v))[0];
     const o = editing ? v.store.get(v.textEdit!.id) : selText;
@@ -672,23 +856,31 @@ export class App {
     const on = editing || !!selText;
     for (const el of this.textbar.querySelectorAll<HTMLElement>('select,input,button')) (el as HTMLButtonElement).disabled = !on;
     this.textbar.querySelectorAll<HTMLElement>('button[data-k]').forEach(el => el.classList.toggle('on', !!(f as unknown as Record<string, boolean>)[el.dataset.k!]));
-    if (editing && this.settings.textbarOnEdit && !this.textbarVisible) { this.textbarVisible = true; this.textbar.hidden = false; }
+    if (showOnEdit && editing && this.settings.textbarOnEdit && !this.textbarVisible) { this.textbarVisible = true; this.textbar.hidden = false; }
   }
   toggleTextbar() { this.textbarVisible = !this.textbarVisible; this.textbar.hidden = !this.textbarVisible; this.refreshTextbar(); this.docs.forEach(d => d.resize()); }
   toggleToolbox() { this.toolboxVisible = !this.toolboxVisible; this.toolbox.el.hidden = !this.toolboxVisible; this.docs.forEach(d => d.resize()); }
 
   // ---------- 按钮、信息 ----------
-  pressButton(v: DocView, o: Obj, path: readonly Id[] = []) {
-    if (o.def.k !== 'button' || path.includes(o.id)) return;
-    const a = o.def.action, st = v.store;
+  pressButton(v: DocView, o: Obj, path: readonly Id[] = [], startup = false, authorized?: () => boolean) {
+    const st = v.store;
+    const epoch = v.agentControlEpoch;
+    const allowed = authorized ?? (() => !v.agentLocked && epoch === v.agentControlEpoch);
+    if (!allowed() || o.def.k !== 'button' || path.includes(o.id) || !this.docs.includes(v) || st.get(o.id) !== o) return;
+    const a = o.def.action;
     switch (a.type) {
       case 'hideshow': {
         const targets = a.targets.map(id => st.get(id)).filter((x): x is Obj => !!x);
         const hide = a.mode === 'toggle' ? (a.first ? a.first === 'hide' : !targets.every(t => t.hidden)) : a.mode === 'hide';
-        for (const t of targets) t.hidden = hide;
-        if (a.mode === 'toggle' && a.first) a.first = hide ? 'show' : 'hide';   // 切换按钮：按下后下一次执行相反的动作（原版文件里同样记在按钮里）
-        st.recompute();
+        const change = () => {
+          for (const t of targets) t.hidden = hide;
+          if (a.mode === 'toggle' && a.first) a.first = hide ? 'show' : 'hide';
+          st.recompute();
+        };
+        if (startup || st.protectedReason) change();
+        else st.run(hide ? '隐藏按钮目标' : '显示按钮目标', change);
         if (!hide && a.select !== false) v.setSel(targets.map(t => t.id));
+        else this.refresh();
         v.invalidate(); break;
       }
       case 'animate': this.anim.toggle(v, a.targets.map(id => st.get(id)).filter((x): x is Obj => !!x), a.speed, a.direction, a); break;
@@ -700,7 +892,8 @@ export class App {
         const topic = a.url && legacyHelpTopic(a.url);
         if (topic) void this.dlg.message(topic);
         else if (a.url) void desktop.openUrl(a.url).catch(() => this.dlg.message('系统未能打开这个链接。'));
-        else if (a.page >= 1 && a.page <= st.doc.pages.length) v.switchPage(a.page - 1);
+        else if (a.page >= 1 && a.page <= st.doc.pages.length) v.switchPage(a.page - 1, v.agentLocked);
+        else if (v === this.active) this.flashStatus('链接的目标页不存在');
         break;
       }
       case 'scroll': { const s = st.results.get(a.point)?.shape; if (s?.k === 'pt') { v.scroll = a.where === 'center' ? { x: s.p.x - (v.canvas.width / v.dpr) / 2, y: s.p.y - (v.canvas.height / v.dpr) / 2 } : { x: s.p.x, y: s.p.y }; v.updateView(); v.eraseTraces(); v.invalidate(); } break; }
@@ -713,10 +906,10 @@ export class App {
         const steps = a.buttons.map(id => st.get(id)).filter((x): x is Obj => !!x && x.def.k === 'button');
         // 只拦截当前执行路径上的循环，允许一个系列正常重复执行同一按钮。
         const nextPath = [...path, o.id];
-        const press = (b: Obj) => this.pressButton(v, b, nextPath);
+        const press = (b: Obj) => this.pressButton(v, b, nextPath, startup, allowed);
         if (a.mode === 'seq') { let t = 0; for (const b of steps) { window.setTimeout(() => press(b), t); t += (a.seconds ?? 0) * 1000 + (b.def.k === 'button' && (b.def.action.type === 'move' || b.def.action.type === 'animate') ? 1000 : 0); } }
         else steps.forEach(press);
-        if (a.after === 'duration' && a.seconds) window.setTimeout(() => this.anim.stopView(v), a.seconds * 1000);
+        if (a.after === 'duration' && a.seconds) window.setTimeout(() => { if (allowed()) this.anim.stopView(v); }, a.seconds * 1000);
         break;
       }
     }
@@ -747,21 +940,35 @@ export class App {
   }
   /** 对象的序号（属性对话框标题用）。 */
   ordinalOf(v: DocView, o: Obj): number { return this.ordinal(v, o); }
-  private ordinal(v: DocView, o: Obj): number { return v.store.page.objects.filter(x => typeName(x) === typeName(o)).indexOf(o) + 1; }
+  private ordinal(v: DocView, o: Obj): number {
+    const point = classOf(o) === 'point';
+    return v.store.page.objects.filter(x => point ? classOf(x) === 'point' : typeName(x) === typeName(o)).indexOf(o) + 1;
+  }
 
   // ---------- 状态与刷新 ----------
   setStatus(t: string) { this.status.textContent = t; }
-  /** 状态栏：有选择时显示选择的数量和类型（如“2 点”“3 对象”），否则显示当前工具的提示；箭头工具没有提示。 */
-  updateStatus() {
+  /** 箭头指向对象时显示可执行的动作，其余情况下显示选择或工具提示。 */
+  updateStatus(pointerHit?: Id | null) {
+    const v = this.active;
+    if (v?.canvasPickHint) { this.setStatus(v.canvasPickHint); return; }
     if (this.flash) return;
-    const v = this.active, s = v ? analyse(v) : undefined;
-    this.setStatus(this.toolbox.current === 'custom' ? this.toolHint() : s && s.n ? `${s.n} ${s.sameType ?? '对象'}` : this.toolHint());
+    const tool = this.toolbox.current;
+    const hint = v?.pointerAction(pointerHit);
+    if (hint !== undefined || tool === 'custom' || tool === 'text') { this.setStatus(hint ?? this.toolHint()); return; }
+    const s = v ? analyse(v) : undefined;
+    this.setStatus(s?.n ? `${s.n} ${s.sameType ?? '对象'}` : this.toolHint());
+  }
+  clearStatus() {
+    window.clearTimeout(this.flash);
+    this.flash = undefined;
+    this.setStatus('');
   }
   flashStatus(t: string) { this.setStatus(t); window.clearTimeout(this.flash); this.flash = window.setTimeout(() => { this.flash = undefined; this.updateStatus(); }, 2500); }
-  setCoordHint(_p: Pt) { /* 状态栏保持工具提示，不随鼠标闪烁 */ }
+  traceAvailabilityChanged(v: DocView) { if (v === this.active) buildMenus(this, true); }
   refresh() {
     this.docs.forEach(d => d.store.syncAngleUnit(d.fallbackDisplay.angleUnit));
     if (this.active) applyDisplay(pageDisplay(this.active.store.doc, this.active.store.page, this.active.fallbackDisplay));
+    this.textbar.inert = !!this.active?.agentLocked;
     buildMenus(this, true);
     this.refreshTextbar();
     this.refreshPageBar();
@@ -780,6 +987,7 @@ export class App {
     this.pagebar.replaceChildren(...doc.pages.map((p, i) => { const b = document.createElement('button'); b.textContent = p.name; b.className = i === doc.current ? 'on' : ''; b.onclick = () => v.switchPage(i); return b; }));
   }
   showContextMenu(v: DocView, e: MouseEvent, p: Pt) {
+    if (v.agentLocked) return;
     // 右键不会经过 DocView.onDown 的前台切换；先激活目标文档，避免从另一个文档取命令状态或执行目标。
     if (this.active !== v) this.focusDoc(v);
     // 右键先选中被点的对象
@@ -796,12 +1004,21 @@ export class App {
     const target = e.target as HTMLElement | null;
     const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
     if (this.dlg.open || v.dragCompleting || (v.backgroundDragging && e.key !== 'Escape')) return;
+    if (v.canvasPickHint) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        v.cancelCanvasPick();
+        v.clearSel();
+      }
+      return;
+    }
     if (typing && target !== v.textEdit?.ta) return;
     const combo = comboOf(e);
     // 菜单快捷键
     const id = SHORTCUTS.get(combo);
     if (id !== undefined) {
       if (v.textEdit && ['Ctrl+Z', 'Ctrl+C', 'Ctrl+X', 'Ctrl+V', 'Ctrl+A'].includes(combo)) return; // 文本编辑里交给浏览器
+      if (id === 36880 && !this.canPaste()) return; // 浏览器仍可通过系统粘贴事件收到图片
       e.preventDefault();
       void executeCommand(id, this.ctx(e.shiftKey));
       return;
@@ -810,16 +1027,42 @@ export class App {
     if (e.key === 'Delete' || e.key === 'Backspace') { if (v.sel.length) { e.preventDefault(); void executeCommand(36881, this.ctx()); } return; }
     if (e.key === 'ArrowUp' && e.altKey) { e.preventDefault(); void executeCommand(36890, this.ctx()); return; }
     if (e.key === 'ArrowDown' && e.altKey) { e.preventDefault(); void executeCommand(36891, this.ctx()); return; }
-    if (v.onKey(e)) e.preventDefault();
+    if (e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        this.toolbox.cycle(e.key === 'ArrowLeft' ? -1 : 1)) { e.preventDefault(); return; }
+    if (!v.agentLocked && v.onKey(e)) e.preventDefault();
+  }
+
+  adjustSelectedSampling(direction: number): boolean {
+    const ctx = this.ctx();
+    const commands = direction < 0 ? [CMD_ITER_DOWN, CMD_RES_DOWN] : [CMD_ITER_UP, CMD_RES_UP];
+    const command = commands.find(id => queryCommand(id, ctx).enabled);
+    if (command === undefined) return false;
+    void executeCommand(command, ctx);
+    return true;
   }
 
   queryMenu(id: number, shift = false) { return queryCommand(id, this.ctx(shift)); }
-  exec(id: number, shift = false) { return executeCommand(id, this.ctx(shift)); }
-  parseText(v: DocView, text: string, variable?: string): Expr {
+  exec(id: number, shift = false) {
+    if (id !== 36908) this.active.cancelCanvasPick();
+    return executeCommand(id, this.ctx(shift));
+  }
+  parseText(v: DocView, text: string, variable?: string, aliases?: ReadonlyMap<Id, string>): Expr {
     const st = v.store, named = st.page.objects.filter(o => ['param', 'calc', 'measure', 'func', 'picfunc'].includes(o.def.k));
     const nameOf = (o: Obj) => (o.def.k === 'param' ? o.def.name : o.def.k === 'func' ? o.def.name : o.label ?? measureName(st.page, st.results, o));
-    const names = named.map(nameOf);
-    return parseExpr(text, { names, variable, resolve: n => named.find(o => nameOf(o) === n && classOf(o) !== 'func')?.id, funcs: n => named.find(o => classOf(o) === 'func' && nameOf(o) === n)?.id });
+    const values = new Map<string, Id[]>(), functions = new Map<string, Id[]>();
+    for (const o of named) {
+      const group = classOf(o) === 'func' ? functions : values;
+      const name = nameOf(o).trim().replace(/\s+/g, ' ');
+      group.set(name, [...(group.get(name) ?? []), o.id]);
+      const alias = aliases?.get(o.id);
+      if (alias) group.set(alias, [o.id]);
+    }
+    const find = (group: Map<string, Id[]>, name: string) => {
+      const ids = group.get(name);
+      if (ids && ids.length > 1) throw new ParseError(`“${name}”有重名对象，请从列表选择具体对象`);
+      return ids?.[0];
+    };
+    return parseExpr(text, { names: [...values.keys(), ...functions.keys()], variable, resolve: n => find(values, n), funcs: n => find(functions, n) });
   }
 }
 
@@ -844,6 +1087,17 @@ function buttonText(v: DocView, a: ButtonAction): string {
 }
 
 export { formatQ, usesX };
+
+function imageSource(st: Store, obj: Obj): Obj | undefined {
+  let o: Obj | undefined = obj;
+  const visited = new Set<Id>();
+  while (o && !visited.has(o.id)) {
+    if (o.def.k === 'image') return o;
+    if (!['image-clip', 'custom-image', 'translate', 'rotate', 'dilate', 'reflect', 'colorize'].includes(o.def.k) || !('src' in o.def)) return;
+    visited.add(o.id);
+    o = st.get(o.def.src);
+  }
+}
 
 /** 把任意浏览器能解码的图片转成 PNG，并返回原始像素大小。 */
 async function toPng(data: string, mime: string): Promise<{ data: string; mime: string; w: number; h: number }> {

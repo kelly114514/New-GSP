@@ -117,7 +117,7 @@ export type ButtonAction =
   | { type: 'hideshow'; targets: Id[]; mode: 'toggle' | 'show' | 'hide'; first?: 'hide' | 'show'; fade?: boolean; select?: boolean }   // toggle 时 first 是当前将执行的动作；fade/select 缺省为 true（原版默认）
   | { type: 'animate'; targets: Id[]; speed: 'slow' | 'medium' | 'fast' | number; direction: 'forward' | 'backward' | 'bounce' | 'random'; once?: boolean; stopMode?: 'toggle'; gspOptions?: string }
   | { type: 'move'; from: Id; to: Id; pairs?: [Id, Id][]; speed: 'slow' | 'medium' | 'fast' | 'high'; toInitial?: boolean; legacyFinal?: true }
-  | { type: 'link'; page: number; url?: string }      // url 存在时是超链接按钮（page 无意义）
+  | { type: 'link'; page: number; url?: string }      // 无网址时页号从 1 开始，0 表示目标已删除
   | { type: 'scroll'; point: Id; where: 'topleft' | 'center' }
   | { type: 'sound'; funcs: Id[] }      // 声音按钮：函数当波形播放（原版采集 probe_misc2：A=8）
   | { type: 'series'; buttons: Id[]; mode: 'together' | 'seq'; deselect?: boolean; stopAnim?: boolean; clearTraces?: boolean; after?: 'last' | 'first' | 'duration'; seconds?: number }   // 系列按钮：执行其它按钮的动作；seconds 在“依序”时是动作之间的暂停，在“持续时间”时是总时长
@@ -146,7 +146,7 @@ export interface Obj {
   trace?: boolean;
   /** 按参数着色：显示颜色随参数值变化（颜色 → 参数…）。 */
   colorBy?: ColorBy;
-  /** 显示精度（小数位数）；来自文件的参数、计算。缺省用文档选项。 */
+  /** 显示精度（小数位数）；可来自文件，也可由新建参数的输入确定。缺省用文档选项。 */
   decimals?: number;
   /** 原版度量和计算的数值显示方式。 */
   valueDisplay?: ValueDisplay;
@@ -381,10 +381,24 @@ export function deletionOrder(p: Page, ids: Iterable<Id>): Id[] {
 
 /** 传递闭包：依赖于 ids 中任何一个对象的所有对象 ID（不含 ids 自身）。 */
 export function descendants(p: Page, ids: Iterable<Id>): Set<Id> {
-  const set = new Set<Id>(ids), out = new Set<Id>();
+  const seen = new Set(ids), out = new Set<Id>();
+  if (!seen.size) return out;
+  const children = new Map<Id, Id[]>();
   for (const o of p.objects) {
-    if (set.has(o.id)) continue;
-    if (parentsOf(o.def).some(x => set.has(x))) { set.add(o.id); out.add(o.id); }
+    for (const parent of parentsOf(o.def)) {
+      const list = children.get(parent);
+      if (list) list.push(o.id);
+      else children.set(parent, [o.id]);
+    }
+  }
+  const queue = [...seen];
+  for (let i = 0; i < queue.length; i++) {
+    for (const child of children.get(queue[i]) ?? []) {
+      if (seen.has(child)) continue;
+      seen.add(child);
+      out.add(child);
+      queue.push(child);
+    }
   }
   return out;
 }

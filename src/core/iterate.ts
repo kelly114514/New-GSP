@@ -41,8 +41,8 @@ export function iterationTargets(st: Store, pre: Id[], nonPointOnly: boolean): O
 export function iterationBody(st: Store, pre: Id[], images: Id[], targets: Id[]): Id[] {
   const page = st.page;
   const desc = descendants(page, pre);
-  const need = new Set<Id>();
-  for (const id of [...targets, ...images]) { need.add(id); for (const a of ancestors(page, [id])) need.add(a); }
+  const need = new Set([...targets, ...images]);
+  for (const id of ancestors(page, need)) need.add(id);
   return page.objects.filter(o => need.has(o.id) && desc.has(o.id) && o.def.k !== 'iterate' && o.def.k !== 'iterimg').map(o => o.id);
 }
 
@@ -52,13 +52,14 @@ export function constructIteration(st: Store, setup: IterSetup): { iter: Obj; im
   const targets = iterationTargets(st, setup.pre, !!setup.nonPointOnly);
   const body = iterationBody(st, setup.pre, images, targets.map(t => t.id));
   const def: Def = { k: 'iterate', pre: [...setup.pre], maps: setup.maps.map(m => [...m]), body, depth: setup.depth, ...(setup.finalOnly ? { finalOnly: true } : {}), ...(setup.random ? { random: true } : {}) };
-  const iter = st.add(def);
-  const made = targets.map(t => st.add({ k: 'iterimg', src: t.id, iter: iter.id }, { style: { ...t.style } }));
+  const iter = st.add(def, {}, false);
+  const made = targets.map(t => st.add({ k: 'iterimg', src: t.id, iter: iter.id }, { style: t.style }, false));
   const tableCols = tableColumns(st, setup);
   if (setup.table && tableCols.length) {
     const texts = st.page.objects.filter(o => o.at && ['measure', 'param', 'calc', 'table', 'func', 'picfunc', 'itertable'].includes(o.def.k)).length;
-    made.push(st.add({ k: 'itertable', iter: iter.id, cols: tableCols }, { at: { x: 10, y: 16 + 24 * texts } }));   // 原版：表放在已有文字下面，样本里在 (10, 64)
+    made.push(st.add({ k: 'itertable', iter: iter.id, cols: tableCols }, { at: { x: 10, y: 16 + 24 * texts } }, false));   // 原版：表放在已有文字下面，样本里在 (10, 64)
   }
+  st.recompute([iter.id, ...made.map(o => o.id)]);
   return { iter, images: made };
 }
 
@@ -68,16 +69,23 @@ export function tableColumns(st: Store, setup: Pick<IterSetup, 'pre' | 'maps'>):
   return setup.maps[0].filter(id => { const o = byId(st.page, id); return !!o && isNumericObj(o); });
 }
 
-/** 增加或减少迭代次数：固定次数改定义；取自参数时改参数的值。 */
-export function changeDepth(st: Store, iterId: Id, delta: number) {
-  const it = byId(st.page, iterId);
-  if (!it || it.def.k !== 'iterate') return;
-  if ('param' in it.def.depth) {
-    const p = st.get(it.def.depth.param);
-    if (p?.def.k === 'param') st.update(p.id, { ...p.def, value: Math.max(0, Math.round(p.def.value) + delta) });
-    return;
+/** 增减选中的迭代；同一个次数参数在一条命令里只改一次。 */
+export function changeDepths(st: Store, iterIds: Iterable<Id>, delta: number) {
+  const changed = new Set<Id>();
+  for (const id of new Set(iterIds)) {
+    const d = st.get(id)?.def;
+    if (d?.k !== 'iterate') continue;
+    if ('fixed' in d.depth) {
+      st.update(id, { ...d, depth: { fixed: Math.max(0, d.depth.fixed + delta) } }, false);
+      changed.add(id);
+    } else {
+      const p = st.get(d.depth.param);
+      if (p?.def.k !== 'param' || changed.has(p.id)) continue;
+      st.update(p.id, { ...p.def, value: Math.max(0, Math.round(p.def.value) + delta) }, false);
+      changed.add(p.id);
+    }
   }
-  st.update(it.id, { ...it.def, depth: { fixed: Math.max(0, it.def.depth.fixed + delta) } });
+  if (changed.size) st.recompute(changed);
 }
 
 /** 迭代当前的次数（取自参数时取参数当前的值）。 */

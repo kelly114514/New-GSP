@@ -1,16 +1,15 @@
 /** 对话框：分组、选项顺序与默认值按界面规格；文字用自己的话。全部是 DOM 模态框，返回 Promise。 */
 import type { App } from '../app';
-import { exprToText, fmtNum, FUNCS, formatQ, parseExpr, ParseError, type Expr } from '../core/expr';
-import { evaluateExpression, tableCellOf, type Shape } from '../core/engine';
+import { decimalPlaces, exprRefs, exprToText, fmtNum, FUNCS, formatQ, parseExpr, ParseError, type Expr } from '../core/expr';
+import { evaluateExpression } from '../core/engine';
 import { classOf, createSystem, findSys, marksUsable } from '../core/construct';
-import { hitAll } from '../core/hit';
 import { isExternalActionUrl } from '../core/link';
-import type { AngleBy, DisplayPrefs, FuncForm, Id, Obj, RatioBy, TextCat, TextStyle, TranslateBy, UnitKind } from '../core/model';
-import { childrenOf, formatTableCell, pageDisplay, parentsOf, TEXT_CATS, TEXT_DEFAULTS } from '../core/model';
+import type { AngleBy, ColorBy, Def, DisplayPrefs, FuncForm, Id, Obj, RatioBy, TextCat, TextStyle, TranslateBy, UnitKind } from '../core/model';
+import { childrenOf, descendants, formatTableCell, pageDisplay, parentsOf, TEXT_CATS, TEXT_DEFAULTS } from '../core/model';
 import { labelFor } from '../core/store';
 import type { Sel } from '../commands';
 import { defaultParameterAnimation, makeParameterAnimation } from '../gsp/animation';
-import type { DocView } from './docview';
+import type { CanvasPick, DocView } from './docview';
 import { funcHead, measureName, typeName } from './render';
 import { PAPERS } from './print';
 
@@ -28,23 +27,36 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<s
 }
 
 type Gather<T> = () => { ok: T } | { error: string };
+type PlotCoordinate = { fixed: number } | { ref: Id };
 
-interface ModalExtra { cancelLabel?: string; width?: number; noCancel?: boolean; noHelp?: boolean; help?: string; onClose?: () => void; onBackDown?: (e: PointerEvent) => void; okRef?: (ok: HTMLButtonElement) => void }
+interface ModalExtra {
+  cancelLabel?: string;
+  width?: number;
+  noCancel?: boolean;
+  noHelp?: boolean;
+  help?: string;
+  className?: string;
+  onClose?: () => void;
+  onKey?: (e: KeyboardEvent) => boolean;
+  canvasPick?: CanvasPick;
+  okRef?: (ok: HTMLButtonElement) => void;
+}
 
 /** 帮助按钮的说明（自己的话，简短）。 */
 const HELP: Record<string, string> = {
   新建参数: '参数是一个可以随时修改的数值。填写名称、数值和单位后按确定，它会显示在画板上。',
   编辑参数: '修改参数的名称、数值或单位，依赖它的对象随之更新。',
-  新建计算: '用下面的按键或键盘输入表达式；单击画板上的数值可以把它加进表达式。',
-  编辑计算: '修改表达式；单击画板上的数值可以把它加进表达式。',
-  新建函数: '输入含自变量的表达式。“方程”菜单可以选择函数形式和写法。',
-  编辑函数: '修改函数的表达式。“方程”菜单可以选择函数形式和写法。',
+  新建计算: '用按键或键盘输入表达式，也可以单击画板上的数值或函数。',
+  编辑计算: '修改表达式时，可以直接引用画板上的数值或函数。',
+  新建函数: '输入含自变量的表达式，也可以单击画板上的数值或函数。“方程”菜单可以选择函数形式。',
+  编辑函数: '修改函数的表达式，也可以单击画板上的数值或函数。“方程”菜单可以选择函数形式。',
   参数选项: '单位页设置度量值的单位和精度，颜色页设置新对象的颜色，文本页设置标签和文字，工具页设置各工具的行为。',
   文档选项: '管理文档的页：增加、删除、改名，以及是否显示页切换。按取消可以撤回这里的所有改动。',
   平移: '选择平移方式并填写距离和角度；画板上的浅色图形是预览。',
   旋转: '填写旋转角度，或用标记的角度；逆时针为正。画板上的浅色图形是预览。',
   缩放: '填写缩放比，或用标记的比。画板上的浅色图形是预览。',
-  绘制点: '按坐标绘制一个点；切换坐标系时数值自动换算。',
+  绘制点: '输入坐标或单击画板上的数值为当前坐标添加引用。切换坐标系时会换算手动输入的坐标。',
+  绘制表中数据: '为两个坐标各选一列数值，每行有效数据绘制一个点。只有一列数值时，可以同时用于两个坐标。',
   文本样式: '分别设置标签、标题、数值和函数、按钮、表格、坐标轴数字的字体。只保存和出厂样式不同的项。大小按相对出厂大小的比例缩放。',
   自定义变换: '先做出一个点和它经过若干步构造得到的象，再同时选中它们创建自定义变换。之后选中别的点，在“变换”菜单的底部执行这个变换，会重复同样的构造。',
   绘制曲线: '选两个函数：单击画板上的函数式，或事先选中它们。直角坐标系画 (f(t), g(t))；极坐标系画 (r, α)，α 没有单位时按弧度。',
@@ -62,24 +74,25 @@ export class Dialogs {
       const cancel = h('button', { class: 'dlg-cancel' }, extra.cancelLabel ?? '取消');
       const help = h('button', { class: 'dlg-help', type: 'button' }, '帮助(H)');
       help.onclick = () => void this.help(extra.help ?? title.replace(/ .*/, ''));
-      const box = h('div', { class: 'dlg', role: 'dialog', style: extra.width ? `width:${extra.width}px` : '' }, h('div', { class: 'dlg-title' }, title), h('div', { class: 'dlg-body' }, body), err, h('div', { class: 'dlg-btns' }, !extra.noHelp && help, !extra.noCancel && cancel, ok));
+      const box = h('div', { class: extra.className ?? 'dlg', role: 'dialog', tabIndex: -1, style: extra.width ? `width:${extra.width}px` : '' }, h('div', { class: 'dlg-title' }, title), h('div', { class: 'dlg-body' }, body), err, h('div', { class: 'dlg-btns' }, !extra.noHelp && help, !extra.noCancel && cancel, ok));
       const back = h('div', { class: 'dlg-back' }, box);
-      const finish = (v: T | undefined) => { document.removeEventListener('keydown', onKey, true); back.remove(); this.open = !!document.querySelector('.dlg-back'); extra.onClose?.(); resolve(v); };
+      const stopPick = extra.canvasPick?.view.bindDialogPick(back, extra.canvasPick);
+      const finish = (v: T | undefined) => { document.removeEventListener('keydown', onKey, true); back.remove(); stopPick?.(); this.open = !!document.querySelector('.dlg-back'); extra.onClose?.(); resolve(v); };
       const commit = () => { if (ok.disabled) return; const r = gather(); if ('error' in r) { err.textContent = r.error; return; } finish(r.ok); };
       const topmost = () => [...document.querySelectorAll('.dlg-back')].pop() === back;
       const onKey = (e: KeyboardEvent) => {
         if (!topmost()) return;
+        if (extra.onKey?.(e)) { e.preventDefault(); e.stopPropagation(); return; }
         if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(undefined); }
         else if (e.key === 'Enter' && !(e.target as HTMLElement).matches('textarea,button')) { e.preventDefault(); e.stopPropagation(); commit(); }
       };
       ok.onclick = commit; cancel.onclick = () => finish(undefined);
-      if (extra.onBackDown) back.addEventListener('pointerdown', e => { if (e.target === back) extra.onBackDown!(e); });
       document.addEventListener('keydown', onKey, true);
       this.open = true;
       document.body.append(back);
       extra.okRef?.(ok);
       const visible = (sel: string) => [...box.querySelectorAll<HTMLElement>(sel)].find(x => x.offsetParent !== null);
-      visible('input:not([type=radio]):not([type=checkbox]):not([type=color]),textarea')?.focus();
+      (visible('input:not([type=radio]):not([type=checkbox]):not([type=color]),textarea') ?? box).focus();
       (visible('input:not([type=radio]):not([type=checkbox]):not([type=color])') as HTMLInputElement | undefined)?.select();
     });
   }
@@ -174,18 +187,6 @@ export class Dialogs {
       : this.nameOf(v, angle.m);
   }
 
-  private transformHit(v: DocView, e: PointerEvent, accepts: (o: Obj, shape: Shape) => boolean) {
-    if (e.button !== 0) return undefined;
-    const bounds = v.canvas.getBoundingClientRect();
-    if (e.clientX < bounds.left || e.clientX >= bounds.right || e.clientY < bounds.top || e.clientY >= bounds.bottom) return undefined;
-    const st = v.store;
-    for (const id of hitAll(st.page, st.results, v.toPage(e), this.app.settings.power)) {
-      const o = st.get(id), shape = st.results.get(id)?.shape;
-      if (o && shape && accepts(o, shape)) return { id, shape, def: o.def };
-    }
-    return undefined;
-  }
-
   /** 固定值 / 标记值的一组：单选 + 输入框 + 单位。 */
   private fixedOrMarked(name: string, labels: [string, string], value: string, unit: string, marked?: string, title = '以：') {
     const input = this.num(value, 64);
@@ -255,36 +256,37 @@ export class Dialogs {
     let firstPoint: Id | undefined;
     return this.modal('平移', body, () => this.guard(read), '平移(T)', {
       onClose: () => { v.ghost = undefined; v.invalidate(); },
-      onBackDown: e => {
-        const hit = this.transformHit(v, e, (o, s) => s.k === 'pt' ||
-          (s.k === 'num' && (s.q.u === 'angle' || s.q.u === 'distance')) || o.def.k === 'angle-mark');
-        if (!hit) return;
-        if (hit.shape.k === 'pt') {
-          if (firstPoint === undefined) { firstPoint = hit.id; return; }
-          if (firstPoint === hit.id) return;
-          m.vector = [firstPoint, hit.id];
+      canvasPick: {
+        view: v, classes: ['point', 'measure', 'stroke', 'unknown'], links: true,
+        accepts: (o, s) => s.k === 'pt' && o.id !== firstPoint ||
+          s.k === 'num' && Number.isFinite(s.q.v) && (s.q.u === 'angle' || s.q.u === 'distance') || o.def.k === 'angle-mark',
+        select: (hit, shape) => {
+          if (shape.k === 'pt') {
+            if (firstPoint === undefined) { firstPoint = hit.id; return; }
+            m.vector = [firstPoint, hit.id];
+            firstPoint = undefined;
+            showVector();
+            mode.setEnabled('vec', true);
+            mode.set('vec');
+            return;
+          }
           firstPoint = undefined;
-          showVector();
-          mode.setEnabled('vec', true);
-          mode.set('vec');
-          return;
-        }
-        firstPoint = undefined;
-        if (hit.shape.k === 'num' && hit.shape.q.u === 'distance') {
-          const previous = mode.value === 'rect' ? rectIds()[1] : undefined;
-          m.distance = hit.id;
-          const x = previous !== undefined && v.store.get(previous) ? previous : hit.id;
-          m.rectDistances = [x, hit.id];
-          dist.mark(distanceName(hit.id));
-          dx.mark(distanceName(x));
-          dy.mark(distanceName(hit.id));
-          if (mode.value !== 'rect') mode.set('polar');
-        } else {
-          m.angle = { m: hit.id };
-          ang.mark(this.markedAngleName(v));
-          mode.set('polar');
-        }
-        refresh();
+          if (shape.k === 'num' && shape.q.u === 'distance') {
+            const previous = mode.value === 'rect' ? rectIds()[1] : undefined;
+            m.distance = hit.id;
+            const x = previous !== undefined && v.store.get(previous) ? previous : hit.id;
+            m.rectDistances = [x, hit.id];
+            dist.mark(distanceName(hit.id));
+            dx.mark(distanceName(x));
+            dy.mark(distanceName(hit.id));
+            if (mode.value !== 'rect') mode.set('polar');
+          } else {
+            m.angle = { m: hit.id };
+            ang.mark(this.markedAngleName(v));
+            mode.set('polar');
+          }
+          refresh();
+        },
       },
     });
   }
@@ -316,12 +318,14 @@ export class Dialogs {
     refresh();
     return this.modal('旋转', body, () => this.guard(() => ({ center, by: read() })), '旋转(R)', {
       onClose: () => { v.ghost = undefined; v.invalidate(); },
-      onBackDown: e => {
-        const hit = this.transformHit(v, e, (o, s) => s.k === 'pt' || (s.k === 'num' && s.q.u === 'angle') || o.def.k === 'angle-mark');
-        if (!hit) return;
-        if (hit.shape.k === 'pt') { center = m.center = hit.id; target.show(center); }
-        else { m.angle = { m: hit.id }; field.mark(this.markedAngleName(v)); }
-        refresh();
+      canvasPick: {
+        view: v, classes: ['point', 'measure', 'stroke', 'unknown'], links: true,
+        accepts: (o, s) => s.k === 'pt' || s.k === 'num' && s.q.u === 'angle' && Number.isFinite(s.q.v) || o.def.k === 'angle-mark',
+        select: (hit, shape) => {
+          if (shape.k === 'pt') { center = m.center = hit.id; target.show(center); }
+          else { m.angle = { m: hit.id }; field.mark(this.markedAngleName(v)); }
+          refresh();
+        },
       },
     });
   }
@@ -367,28 +371,31 @@ export class Dialogs {
     let firstSegment: Id | undefined;
     return this.modal('缩放', body, () => this.guard(() => ({ center, by: read() })), '缩放(D)', {
       onClose: () => { v.ghost = undefined; v.invalidate(); },
-      onBackDown: e => {
-        const hit = this.transformHit(v, e, (_o, s) => s.k === 'pt' ||
-          (s.k === 'num' && s.q.u === 'none') || (s.k === 'line' && s.s.ext === 'segment'));
-        if (!hit) return;
-        if (hit.shape.k === 'pt') { center = m.center = hit.id; target.show(center); refresh(); return; }
-        if (hit.shape.k === 'line') {
-          if (firstSegment === undefined) { firstSegment = hit.id; return; }
-          if (firstSegment === hit.id) return;
-          m.ratio = { segs: [firstSegment, hit.id] };
-        } else m.ratio = { m: hit.id };
-        firstSegment = undefined;
-        marked.replaceChildren(ratioDisplay());
-        mode.setEnabled('marked', true);
-        mode.set('marked');
+      canvasPick: {
+        view: v, classes: ['point', 'measure', 'straight', 'unknown'], links: true,
+        accepts: (o, s) => s.k === 'pt' || s.k === 'num' && s.q.u === 'none' && Number.isFinite(s.q.v) ||
+          s.k === 'line' && s.s.ext === 'segment' && o.id !== firstSegment,
+        select: (hit, shape) => {
+          if (shape.k === 'pt') { center = m.center = hit.id; target.show(center); refresh(); return; }
+          if (shape.k === 'line') {
+            if (firstSegment === undefined) { firstSegment = hit.id; return; }
+            m.ratio = { segs: [firstSegment, hit.id] };
+          } else m.ratio = { m: hit.id };
+          firstSegment = undefined;
+          marked.replaceChildren(ratioDisplay());
+          mode.setEnabled('marked', true);
+          mode.set('marked');
+        },
       },
     });
   }
 
   // ------------- 数据 -------------
-  newParam(_v: DocView, initial?: { name: string; value: number; unit: UnitKind }): Promise<{ name: string; value: number; unit: UnitKind } | undefined> {
-    const name = h('input', { type: 'text', value: initial?.name ?? this.nextParamName(_v), style: 'width:70px' });
-    const val = this.num(initial ? fmtNum(initial.value) : '1.00', 70);
+  newParam(v: DocView, initial?: { name: string; value: number; unit: UnitKind; decimals?: number }): Promise<{ name: string; value: number; unit: UnitKind; decimals?: number } | undefined> {
+    const name = h('input', { type: 'text', value: initial?.name ?? this.nextParamName(v), style: 'width:70px' });
+    const digits = initial?.decimals;
+    const original = initial ? initial.value.toFixed(Math.min(100, Math.max(decimalPlaces(String(initial.value)), digits ?? 0))) : '1.00';
+    const val = this.num(original, 70);
     const suffix = h('span', {});
     const unit = this.radios<UnitKind>('punit', [['none', '无'], ['angle', '角度'], ['distance', '距离']], x => { suffix.textContent = x === 'angle' ? '°' : x === 'distance' ? ' 厘米' : ''; });
     unit.set(initial?.unit ?? 'none');
@@ -398,7 +405,8 @@ export class Dialogs {
     return this.modal(initial ? '编辑参数' : '新建参数', body, () => this.guard(() => {
       const nm = name.value.trim(); if (!nm) throw new Error('名称不能为空');
       if (/[\s()+\-*/^]/.test(nm)) throw new Error('名称里不能有空格和运算符号');
-      return { name: nm, value: this.parseNum(val.value, '数值'), unit: unit.value };
+      if (initial && val.value === original) return { name: nm, value: initial.value, unit: unit.value, decimals: digits };
+      return { name: nm, value: this.parseNum(val.value, '数值'), unit: unit.value, decimals: decimalPlaces(val.value) };
     }), '确定', { width: 300 });
   }
   private nextParamName(v: DocView): string {
@@ -408,17 +416,36 @@ export class Dialogs {
   }
   async editParam(v: DocView, o: Obj) {
     if (o.def.k !== 'param') return;
-    const d = o.def, r = await this.newParam(v, { name: d.name, value: d.value, unit: d.unit });
-    if (r) v.store.run('编辑参数', () => { v.store.update(o.id, { ...d, name: r.name, value: r.value, unit: r.unit }); o.label = r.name; });
+    const d = o.def, r = await this.newParam(v, { ...d, decimals: o.decimals });
+    if (r) v.store.run('编辑参数', () => { v.store.update(o.id, { ...d, name: r.name, value: r.value, unit: r.unit }); o.label = r.name; o.decimals = r.decimals; });
   }
 
   /** 表达式编辑器：上面是预览，中间是编辑框，下面是按键和菜单。单击画板上的数值可以把它插入表达式。 */
-  private exprEditor(v: DocView, title: string, opts: { func: boolean; initial?: Expr; name?: string; form?: FuncForm; symbol?: boolean }): Promise<{ expr: Expr; variable: string; form: FuncForm; symbol: boolean } | undefined> {
+  private exprEditor(v: DocView, title: string, opts: { func: boolean; editing?: Id; initial?: Expr; name?: string; form?: FuncForm; symbol?: boolean }): Promise<{ expr: Expr; variable: string; form: FuncForm; symbol: boolean } | undefined> {
     const st = v.store;
     const VAR: Record<FuncForm, string> = { 'y=f(x)': 'x', 'x=f(y)': 'y', 'r=f(t)': 'θ', 't=f(r)': 'r' };
     let form: FuncForm = opts.form ?? 'y=f(x)', symbol = !!opts.symbol, variable = VAR[form];
-    const nameFn = (id: Id) => this.nameOf(v, id);
-    const ta = h('input', { type: 'text', class: 'expr', value: opts.initial ? exprToText(opts.initial, nameFn, 0, variable) : '', spellcheck: false });
+    const valuesOnPage = st.page.objects.filter(o => ['param', 'calc', 'measure'].includes(o.def.k));
+    const functionsOnPage = st.page.objects.filter(o => classOf(o) === 'func');
+    const names = new Map<Id, string>(), counts = new Map<string, number>();
+    for (const o of [...valuesOnPage, ...functionsOnPage]) {
+      const name = this.nameOf(v, o.id).trim().replace(/\s+/g, ' ');
+      names.set(o.id, name);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    const aliases = new Map<Id, string>(), used = new Set(counts.keys());
+    for (const [id, name] of names) {
+      const reserved = [...FUNCS, 'π', 'pi', 'e', ...(opts.func ? Object.values(VAR) : [])].includes(name.toLowerCase());
+      if (!reserved && name && !/^[0-9.()+-]/.test(name) && counts.get(name) === 1) continue;
+      let alias = `〔${name || '对象'}·${id}〕`;
+      while (used.has(alias)) alias = `〔${alias}〕`;
+      aliases.set(id, alias); used.add(alias);
+    }
+    const nameFn = (id: Id) => aliases.get(id) ?? names.get(id) ?? this.nameOf(v, id);
+    const forbidden = opts.editing === undefined ? new Set<Id>() : new Set([opts.editing, ...descendants(st.page, [opts.editing])]);
+    const prefs = pageDisplay(st.doc, st.page, v.fallbackDisplay);
+    let baseExpr = opts.initial, baseText = baseExpr ? exprToText(baseExpr, nameFn, 0, variable) : '';
+    const ta = h('input', { type: 'text', class: 'expr', value: baseText, spellcheck: false });
     const preview = h('div', { class: 'expr-preview hint' });
     let okBtn: HTMLButtonElement | undefined;
     let update: () => void = () => undefined;
@@ -434,28 +461,32 @@ export class Dialogs {
       sel.onchange = () => { const x = sel.value; sel.value = ''; if (x) onPick(x); };
       return sel;
     };
-    const values: [string, string][] = st.page.objects.filter(o => ['param', 'calc', 'measure'].includes(o.def.k)).map(o => { const n = this.nameOf(v, o.id), q0 = st.results.get(o.id)?.shape; return [`${n} = ${q0?.k === 'num' ? formatQ(q0.q) : '无定义'}`, n]; });
-    const userFunctions = st.page.objects.filter(o => classOf(o) === 'func').map(o => nameFn(o.id));
+    const values: [string, string][] = valuesOnPage.map(o => { const n = nameFn(o.id), q0 = st.results.get(o.id)?.shape; return [`${n} = ${q0?.k === 'num' ? formatQ(q0.q, undefined, prefs) : '无定义'}`, n]; });
+    const userFunctions = functionsOnPage.map(o => nameFn(o.id));
     const fns: [string, string][] = [...[...FUNCS, ...userFunctions].map(f => [`${f}(x)`, `${f}(`] as [string, string]), ['π', 'pi']];
     const unitSel = menu('单位(U)', [['度 (°)', '°'], ['厘米 (cm)', ' cm']]);
-    const parse = () => this.app.parseText(v, ta.value, opts.func ? variable : '\u0000');
+    const parse = () => {
+      const expr = baseExpr && ta.value.trim() === baseText ? baseExpr : this.app.parseText(v, ta.value, opts.func ? variable : '\u0000', aliases);
+      if (exprRefs(expr).some(id => forbidden.has(id))) throw new ParseError('此表达式会形成循环依赖，请选择其他对象');
+      return expr;
+    };
     const headText = () => funcHead({ name: opts.name ?? 'f', param: variable, form, symbol });
     const refresh = () => {
       const text = ta.value.trim();
       let parsed: Expr | undefined, bad = '';
       if (text) { try { parsed = parse(); } catch (e) { bad = e instanceof ParseError ? e.message : String(e); } }
       preview.className = `expr-preview${!text ? ' hint' : parsed ? '' : ' bad'}`;
-      if (!text) preview.textContent = opts.func ? '用按键或键盘输入含自变量的表达式；单击画板上的数值可以把它加进来。' : '用按键或键盘输入表达式；单击画板上的数值可以把它加进计算。';
+      if (!text) preview.textContent = opts.func ? '输入含自变量的表达式，或单击画板上的数值和函数。' : '输入表达式，或单击画板上的数值和函数。';
       else if (!parsed) preview.textContent = `${opts.func ? `${headText()} = ` : ''}${text}\n（${bad}）`;
       else if (opts.func) preview.textContent = `${headText()} = ${exprToText(parsed, nameFn, 0, variable)}`;
       else {
-        const val = evaluateExpression(st.page, st.results, parsed, st.ctx.angleUnit);
-        preview.textContent = `${exprToText(parsed, nameFn)} = ${val ? formatQ(val) : '无定义'}`;
+        const val = evaluateExpression(st.page, st.results, parsed, prefs.angleUnit);
+        preview.textContent = `${exprToText(parsed, nameFn)} = ${val ? formatQ(val, undefined, prefs) : '无定义'}`;
       }
       if (okBtn) okBtn.disabled = !parsed;
       unitSel.disabled = !parsed;
       // 运算键随输入状态启用或禁用：运算符只能接在数或右括号后面
-      const s = ta.value.slice(0, ta.selectionStart ?? ta.value.length).trimEnd(), end = /[\p{L}\p{N}_)°.π'∠]$/u.test(s);
+      const s = ta.value.slice(0, ta.selectionStart ?? ta.value.length).trimEnd(), end = /[\p{L}\p{N}_)\]〕°.π'∠]$/u.test(s);
       for (const k of ['+', '*', '/', '^']) if (opBtns[k]) opBtns[k].disabled = !end;
       if (opBtns['-']) opBtns['-'].disabled = /-$/.test(s);
       const depth = [...s].reduce((n, c) => n + (c === '(' ? 1 : c === ')' ? -1 : 0), 0);
@@ -477,7 +508,10 @@ export class Dialogs {
           // 换形式时自变量跟着换：表达式能解析就改写，否则原样留着
           let old: Expr | undefined; try { if (ta.value.trim()) old = parse(); } catch { old = undefined; }
           form = x as FuncForm; variable = VAR[form];
-          if (old) ta.value = exprToText(old, nameFn, 0, variable);
+          if (old) {
+            baseExpr = old;
+            ta.value = baseText = exprToText(old, nameFn, 0, variable);
+          }
           opBtns.var.textContent = variable;
         }
         fill(); refresh();
@@ -494,20 +528,38 @@ export class Dialogs {
     }, '确定', {
       width: 400,
       okRef: b => { okBtn = b; refresh(); },
-      onBackDown: e => { const hit = hitAll(st.page, st.results, v.toPage(e), this.app.settings.power, { classes: ['measure'] })[0]; if (hit !== undefined) ins(this.nameOf(v, hit)); },
+      canvasPick: {
+        view: v, classes: ['measure', 'func'], links: true,
+        accepts: (o, s) => (s.k === 'num' || s.k === 'func') && !forbidden.has(o.id),
+        select: (o, s) => ins(s.k === 'func' ? `${nameFn(o.id)}(` : nameFn(o.id)),
+      },
     });
   }
-  calc(v: DocView, initial?: Expr): Promise<{ expr: Expr } | undefined> {
-    return this.exprEditor(v, initial ? '编辑计算' : '新建计算', { func: false, initial }).then(r => (r ? { expr: r.expr } : undefined));
+  calc(v: DocView, initial?: Expr, editing?: Id): Promise<{ expr: Expr } | undefined> {
+    return this.exprEditor(v, initial ? '编辑计算' : '新建计算', { func: false, initial, editing }).then(r => (r ? { expr: r.expr } : undefined));
   }
-  func(v: DocView, initial?: { name: string; expr: Expr; form?: FuncForm; symbol?: boolean }): Promise<{ name: string; expr: Expr; variable: string; form: FuncForm; symbol: boolean } | undefined> {
+  func(v: DocView, initial?: { id: Id; name: string; expr: Expr; form?: FuncForm; symbol?: boolean }): Promise<{ name: string; expr: Expr; variable: string; form: FuncForm; symbol: boolean } | undefined> {
     const next = (() => { const used = new Set(v.store.page.objects.filter(o => classOf(o) === 'func').map(o => this.nameOf(v, o.id))); for (const c of 'fghijklmn') if (!used.has(c)) return c; return 'f'; })();
     const name = initial?.name ?? next;
-    return this.exprEditor(v, initial ? '编辑函数' : '新建函数', { func: true, initial: initial?.expr, name, form: initial?.form, symbol: initial?.symbol ?? (initial ? false : this.app.settings.funcSymbol) }).then(r => (r ? { ...r, name } : undefined));
+    return this.exprEditor(v, initial ? '编辑函数' : '新建函数', { func: true, editing: initial?.id, initial: initial?.expr, name, form: initial?.form, symbol: initial?.symbol ?? (initial ? false : this.app.settings.funcSymbol) }).then(r => (r ? { ...r, name } : undefined));
   }
   private nameOf(v: DocView, id: Id): string { const o = v.store.get(id); return !o ? '?' : o.def.k === 'param' ? o.def.name : o.def.k === 'func' ? o.def.name : o.label ?? measureName(v.store.page, v.store.results, o); }
-  async editCalc(v: DocView, o: Obj) { if (o.def.k !== 'calc') return; const d = o.def, r = await this.calc(v, d.expr); if (r) v.store.run('编辑计算', () => v.store.update(o.id, { ...d, expr: r.expr, unit: evaluateExpression(v.store.page, v.store.results, r.expr, v.store.ctx.angleUnit)?.u ?? d.unit })); }
-  async editFunc(v: DocView, o: Obj) { if (o.def.k !== 'func') return; const d = o.def, r = await this.func(v, { name: d.name, expr: d.expr, form: d.form, symbol: d.symbol }); if (r) v.store.run('编辑函数', () => { const { form: _f, symbol: _s, ...rest } = d; v.store.update(o.id, { ...rest, name: r.name, expr: r.expr, param: r.variable, ...(r.form !== 'y=f(x)' ? { form: r.form } : {}), ...(r.symbol ? { symbol: true } : {}) }); o.label = r.name; }); }
+  async editCalc(v: DocView, o: Obj) {
+    if (o.def.k !== 'calc') return;
+    const d = o.def, st = v.store, r = await this.calc(v, d.expr, o.id);
+    if (!r || r.expr === d.expr || st.get(o.id) !== o) return;
+    st.run('编辑计算', () => st.update(o.id, { ...d, expr: r.expr, unit: evaluateExpression(st.page, st.results, r.expr, st.ctx.angleUnit)?.u ?? d.unit }));
+  }
+  async editFunc(v: DocView, o: Obj) {
+    if (o.def.k !== 'func') return;
+    const d = o.def, st = v.store, r = await this.func(v, { id: o.id, name: d.name, expr: d.expr, form: d.form, symbol: d.symbol });
+    if (!r || st.get(o.id) !== o || (r.expr === d.expr && r.form === (d.form ?? 'y=f(x)') && r.symbol === !!d.symbol)) return;
+    st.run('编辑函数', () => {
+      const { form: _f, symbol: _s, ...rest } = d;
+      st.update(o.id, { ...rest, name: r.name, expr: r.expr, param: r.variable, ...(r.form !== 'y=f(x)' ? { form: r.form } : {}), ...(r.symbol ? { symbol: true } : {}) });
+      o.label = r.name;
+    });
+  }
 
   /** 绘制参数曲线：选两个函数（单击画板上的函数式，或事先选中），坐标系模式，t 的取值范围。 */
   paramCurve(v: DocView, pre: Obj[]): Promise<{ fx: Id; fy: Id; polar: boolean; lo: number; hi: number } | undefined> {
@@ -534,33 +586,61 @@ export class Dialogs {
       return { fx: picks[0]!, fy: picks[1]!, polar: mode.value === 'polar', lo: a, hi: b };
     }), '绘制(T)', {
       width: 420, help: '绘制曲线', okRef: b => { okBtn = b; paint(); },
-      onBackDown: e => {
-        const hit = hitAll(st.page, st.results, v.toPage(e), this.app.settings.power, { classes: ['func'] })[0];
-        if (hit === undefined) return;
-        picks[active] = hit; active = picks[0] === undefined ? 0 : picks[1] === undefined ? 1 : active === 0 ? 1 : 0; paint();
+      canvasPick: {
+        view: v, classes: ['func'],
+        select: o => {
+          picks[active] = o.id;
+          active = picks[0] === undefined ? 0 : picks[1] === undefined ? 1 : active === 0 ? 1 : 0;
+          paint();
+        },
       },
     });
   }
 
-  plotXY(v: DocView): Promise<{ x: number; y: number } | undefined> {
+  plotXY(v: DocView): Promise<{ x: PlotCoordinate; y: PlotCoordinate; polar: boolean } | undefined> {
     const x = this.num('1.0', 60), y = this.num('1.0', 60), deg = h('span', {});
+    const refs = new Map<HTMLInputElement, Id>();
+    let active = x;
+    for (const input of [x, y]) {
+      input.onfocus = () => { active = input; };
+      input.oninput = () => { refs.delete(input); };
+    }
     let was = 'rect';
     const show = (n: number) => String(Number(n.toFixed(3)));
     const sys = this.radios('psys', [['rect', '直角坐标系(R)'], ['polar', '极坐标系(P)']], m => {
       deg.textContent = m === 'polar' ? '°' : '';
       if (m === was) return;
       was = m;
+      if (refs.size) return;
       const a = Number(x.value), b = Number(y.value);
       if (!Number.isFinite(a) || !Number.isFinite(b)) return;
       if (m === 'polar') { x.value = show(Math.hypot(a, b)); y.value = show((Math.atan2(b, a) * 180) / Math.PI); }
       else { x.value = show(a * Math.cos((b * Math.PI) / 180)); y.value = show(a * Math.sin((b * Math.PI) / 180)); }
     });
     sys.set('rect');
+    const read = (input: HTMLInputElement, name: string): PlotCoordinate => {
+      const ref = refs.get(input);
+      return ref === undefined ? { fixed: this.parseNum(input.value, name) } : { ref };
+    };
     return this.modal('绘制点', h('div', {}, h('div', { class: 'group' }, '坐标系：', sys.el), h('div', { class: 'row' }, '(', x, ' ，', y, deg, ' )')), () => this.guard(() => {
-      const a = this.parseNum(x.value, '横坐标'), b = this.parseNum(y.value, '纵坐标');
-      return sys.value === 'polar' ? { x: a * Math.cos((b * Math.PI) / 180), y: a * Math.sin((b * Math.PI) / 180) } : { x: a, y: b };
-    }), '绘制(T)');
-    void v;
+      const a = read(x, '横坐标'), b = read(y, '纵坐标');
+      if (sys.value === 'polar' && 'fixed' in a && 'fixed' in b) {
+        const angle = b.fixed * Math.PI / 180;
+        return { x: { fixed: a.fixed * Math.cos(angle) }, y: { fixed: a.fixed * Math.sin(angle) }, polar: false };
+      }
+      return { x: a, y: b, polar: sys.value === 'polar' };
+    }), '绘制(T)', {
+      canvasPick: {
+        view: v, classes: ['measure'], links: true,
+        accepts: (_o, s) => s.k === 'num' && Number.isFinite(s.q.v),
+        select: o => {
+          refs.set(active, o.id);
+          active.value = this.nameOf(v, o.id);
+          active.focus();
+          active.select();
+        },
+      },
+    });
   }
   /** 路径的称呼：线段、圆等用定义它的点（AB），没有标签时用类型名。 */
   private pathName(v: DocView, o: Obj): string {
@@ -593,14 +673,9 @@ export class Dialogs {
   }
   async addTableData(v: DocView, t: Obj) {
     if (t.def.k !== 'table') return;
-    const st = v.store, d = t.def, n = this.num(1, 50);
+    const n = this.num(1, 50);
     const r = await this.modal('添加表中数据', h('div', {}, h('div', { class: 'row' }, '把各列当前的值作为新的一行添加到表格，重复 ', n, ' 次。')), () => this.guard(() => Math.max(1, Math.min(500, Math.round(this.parseNum(n.value, '行数'))))), '添加');
-    if (!r) return;
-    st.run('添加表中数据', () => {
-      const precision = pageDisplay(st.doc, st.page).otherPrec;
-      const row = d.cols.map(id => tableCellOf(st.results.get(id)?.shape, precision));
-      st.update(t.id, { ...d, rows: [...d.rows, ...Array.from({ length: r }, () => [...row])] });
-    });
+    if (r) this.app.addTableRows(v, t, r);
   }
   async deleteTableData(v: DocView, t: Obj) {
     if (t.def.k !== 'table') return;
@@ -608,6 +683,38 @@ export class Dialogs {
     const boxes = d.rows.map((row, i) => h('label', { class: 'check' }, h('input', { type: 'checkbox' }), `第 ${i + 1} 行：${row.map(x => formatTableCell(x, v => Number(v).toFixed(2))).join('，')}`));
     const r = await this.modal('删除表中数据', h('div', { class: 'list' }, ...boxes), () => ({ ok: boxes.map(b => (b.firstChild as HTMLInputElement).checked) }), '删除');
     if (r) st.run('删除表中数据', () => st.update(t.id, { ...d, rows: d.rows.filter((_, i) => !r[i]) }));
+  }
+
+  async plotTable(v: DocView, d: Extract<Def, { k: 'table' }>) {
+    const { store: st } = v;
+    const columns = d.cols.flatMap((id, i) => {
+      const source = st.get(id), shape = st.results.get(id)?.shape, def = source?.def;
+      const numeric = shape?.k === 'num' || d.rows.some(row => typeof row[i] === 'number') ||
+        def?.k === 'param' || def?.k === 'calc' || def?.k === 'measure' && def.m !== 'coords' && def.m !== 'equation';
+      return numeric ? [{ i, name: d.textHeaders?.[i]?.text || (source && measureName(st.page, st.results, source)) || `第 ${i + 1} 列` }] : [];
+    });
+    if (!columns.length) {
+      await this.message('表格中没有可用于绘图的数值列。');
+      return undefined;
+    }
+    const select = (index: number) => {
+      const input = h('select', {}, ...columns.map(c => h('option', { value: String(c.i) }, c.name)));
+      input.value = String(columns[index]?.i ?? columns[0].i);
+      return input;
+    };
+    const x = select(0), y = select(1), xName = h('span'), yName = h('span');
+    const mode = this.radios('table-coordinates', [['cartesian', '直角坐标系'], ['polar', '极坐标系']], value => {
+      xName.textContent = value === 'polar' ? '半径 r' : '横坐标 x';
+      yName.textContent = value === 'polar' ? '极角 θ' : '纵坐标 y';
+    });
+    mode.set('cartesian');
+    const body = h('div', {},
+      h('fieldset', { class: 'group' }, h('legend', {}, '坐标系'), mode.el),
+      h('fieldset', { class: 'group' }, h('legend', {}, '选择列'),
+        h('label', { class: 'row' }, xName, x), h('label', { class: 'row' }, yName, y)));
+    return this.modal('绘制表中数据', body, () => ({
+      ok: { x: Number(x.value), y: Number(y.value), polar: mode.value === 'polar' },
+    }), '绘制');
   }
 
   // ------------- 自定义变换 -------------
@@ -639,10 +746,10 @@ export class Dialogs {
   }
 
   // ------------- 标签 -------------
-  async label(v: DocView, s: Sel) {
+  async label(v: DocView, objects: Obj[]) {
     const st = v.store;
-    if (s.n === 0) { st.run('重设下一标签', () => { st.page.labelCounter = 0; }); return; }
-    const o = s.objs[0];
+    if (!objects.length) { st.run('重设下一标签', () => { st.page.labelCounter = 0; }); return; }
+    const o = objects[0];
     const text = h('input', { type: 'text', value: o.label ?? '', style: 'width:180px' });
     const show = h('input', { type: 'checkbox', checked: o.labelShown || o.label === undefined });
     const r = await this.modal('标签', h('div', {}, h('div', { class: 'row' }, h('span', { class: 'lbl' }, '标签'), text), h('label', { class: 'check' }, show, '在画板上显示标签')), () => this.guard(() => {
@@ -650,7 +757,7 @@ export class Dialogs {
     }));
     if (!r) return;
     st.run(`${typeName(o)}的标签`, () => {
-      for (const x of s.objs) {
+      for (const x of objects) {
         if (r.t !== x.label && (x.def.k === 'measure' || x.def.k === 'calc')) x.valueDisplay = r.t ? 'label' : 'expression';
         x.label = r.t; x.labelShown = r.show;
         if (x.def.k === 'param') x.def = { ...x.def, name: r.t };
@@ -672,9 +779,7 @@ export class Dialogs {
     });
   }
 
-  async colorParam(v: DocView, hasParam: boolean): Promise<import('../core/model').ColorBy | undefined> {
-    void v;
-    if (!hasParam) { await this.message('请同时选中要着色的对象和一个参数，再执行“颜色 → 参数…”。'); return undefined; }
+  colorParam(param: Id): Promise<ColorBy | undefined> {
     const mode = this.radios<'color' | 'gray'>('cmode', [['color', '颜色'], ['gray', '灰度']]); mode.set('color');
     const from = this.num(0, 60), to = this.num(1, 60);
     const cycle = this.radios<'none' | 'one' | 'two'>('ccycle', [['none', '不要循环'], ['one', '单向循环'], ['two', '双向循环']]); cycle.set('two');
@@ -682,7 +787,7 @@ export class Dialogs {
     return this.modal('颜色参数', body, () => this.guard(() => {
       const a = this.parseNum(from.value, '起点'), b = this.parseNum(to.value, '终点');
       if (a === b) throw new Error('起点和终点不能相同');
-      return { param: 0, from: a, to: b, mode: mode.value, cycle: cycle.value };
+      return { param, from: a, to: b, mode: mode.value, cycle: cycle.value };
     }));
   }
 

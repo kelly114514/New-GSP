@@ -6,6 +6,7 @@ import type { Pt } from './geom';
 import { formatTableCell, type Id, type Obj, type Page } from './model';
 import { classOf } from './construct';
 import type { Results } from './engine';
+import { iterationDisplay, visitShapes } from './iteration-display';
 
 export type Power = 'low' | 'mid' | 'high';
 const R = {
@@ -22,10 +23,13 @@ export const normRect = (a: Pt, b: Pt): Rect => ({ x0: Math.min(a.x, b.x), y0: M
 
 // 画过的表格使用实际排版尺寸，避免分数表头增高后命中范围仍按纯文本估算。
 export const tableSizes = new WeakMap<Shape, { w: number; h: number }>();
+export const valueBounds = new WeakMap<Shape, Rect>();
 
 /** 文本、按钮、图片等盒形对象的外框。 */
 export function boxOf(o: Obj, r: Shape | undefined): Rect | undefined {
   if (!r) return undefined;
+  const actualValue = valueBounds.get(r);
+  if (actualValue) return actualValue;
   if (r.k === 'box') return { x0: r.at.x, y0: r.at.y, x1: r.at.x + r.w, y1: r.at.y + r.h };
   if (o.at && (r.k === 'num' || r.k === 'coords' || r.k === 'text' || r.k === 'table' || r.k === 'func')) {
     const actual = r.k === 'table' ? tableSizes.get(r) : undefined;
@@ -81,22 +85,22 @@ function insideRegion(shape: Shape, p: Pt): boolean {
 /** 返回点击处所有命中的对象，按优先级排序：点 > 线/圆/弧/轨迹 > 区域 > 文字盒。 */
 export function hitAll(page: Page, results: Results, p: Pt, power: Power, opts: { skip?: Set<Id>; classes?: string[] } = {}): Id[] {
   const rad = hitRadii(power);
+  const images = !opts.classes || opts.classes.includes('unknown') ? iterationDisplay(page, results, true, opts.skip) : undefined;
   const pts: { id: Id; d: number }[] = [], paths: { id: Id; d: number }[] = [], regions: Id[] = [], boxes: Id[] = [];
   for (const o of page.objects) {
     if (o.hidden || o.unselectable || opts.skip?.has(o.id)) continue;
     if (opts.classes && !opts.classes.includes(classOf(o))) continue;
     const r = results.get(o.id);
     if (!r?.shape || r.status !== 'ok') continue;
-    const s = r.shape;
+    const s = images?.get(o.id)?.shape ?? r.shape;
     let pointDist = Infinity, pathDist = Infinity, inRegion = false, inBox = false;
-    const flat = (x: Shape): Shape[] => (x.k === 'multi' ? x.items.flatMap(flat) : [x]);
-    for (const it of flat(s)) {
+    visitShapes(s, it => {
       // 每个迭代象是一个可选对象。比较最近的子图形，避免把同一 ID 反复送去求交。
       if (it.k === 'pt') pointDist = Math.min(pointDist, distTo(it, p, rad) ?? Infinity);
       else if (it.k === 'line' || it.k === 'circle' || it.k === 'arc' || it.k === 'paths') pathDist = Math.min(pathDist, distTo(it, p, rad) ?? Infinity);
       else if (it.k === 'poly' || it.k === 'disk' || it.k === 'sector') inRegion ||= insideRegion(it, p);
       else if (s.k === 'multi' && it.k === 'box') inBox ||= p.x >= it.at.x && p.x <= it.at.x + it.w && p.y >= it.at.y && p.y <= it.at.y + it.h;
-    }
+    });
     if (pointDist < Infinity) { pts.push({ id: o.id, d: pointDist }); continue; }
     if (pathDist < Infinity) { paths.push({ id: o.id, d: pathDist }); continue; }
     if (inBox) { boxes.push(o.id); continue; }
@@ -119,16 +123,17 @@ export function hitAll(page: Page, results: Results, p: Pt, power: Power, opts: 
 /** 框选：任何部分与矩形相交即选中。 */
 export function hitRect(page: Page, results: Results, rect: Rect): Id[] {
   const out: Id[] = [];
+  const images = iterationDisplay(page, results);
   for (const o of page.objects) {
     if (o.hidden || o.unselectable) continue;
     const r = results.get(o.id);
     if (!r?.shape || r.status !== 'ok') continue;
-    if (shapeHitsRect(o, r.shape, rect)) out.push(o.id);
+    if (shapeHitsRect(o, images.get(o.id)?.shape ?? r.shape, rect)) out.push(o.id);
   }
   return out;
 }
 
-function shapeHitsRect(o: Obj, s: Shape, rect: Rect): boolean {
+export function shapeHitsRect(o: Obj, s: Shape, rect: Rect): boolean {
   if (s.k === 'multi') return s.items.some(it => shapeHitsRect(o, it, rect));
   {
     let hit = false;

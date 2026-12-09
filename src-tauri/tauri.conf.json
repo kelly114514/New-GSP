@@ -16,6 +16,6 @@
       { "ext": ["gsp"], "name": "原版课件", "description": "原版课件", "role": "Editor" },
       { "ext": ["ngsp"], "name": "新版课件", "description": "新版课件", "role": "Editor" }
     ],
-    "windows": { "nsis": { "languages": ["SimpChinese"], "installMode": "currentUser", "displayLanguageSelector": false } }
+    "windows": { "nsis": { "languages": ["SimpChinese"], "installMode": "currentUser", "displayLanguageSelector": false, "installerHooks": "installer-hooks.nsh" } }
   }
 }

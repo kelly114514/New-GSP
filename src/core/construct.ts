@@ -11,6 +11,13 @@ import type { Store } from './store';
 
 export type ObjClass = 'point' | 'straight' | 'circle' | 'arc' | 'interior' | 'locus' | 'plot' | 'measure' | 'table' | 'sys' | 'text' | 'button' | 'image' | 'stroke' | 'func' | 'unknown';
 
+export function isCircleRadius(st: Store, object: Obj): boolean {
+  if (object.def.k === 'seg') return true;
+  // 计算结果可能从操作数继承长度单位，以求值结果为准。
+  const value = st.results.get(object.id)?.shape;
+  return value?.k === 'num' && value.q.u === 'distance' && Number.isFinite(value.q.v) && value.q.v >= 0;
+}
+
 export function classOf(o: Obj): ObjClass {
   const d = o.def;
   if (isPointDef(d)) return 'point';
@@ -39,6 +46,21 @@ export interface Marks {
 
 const shape = (st: Store, id: Id): Shape | undefined => st.results.get(id)?.shape;
 export const ptOf = (st: Store, id: Id): Pt | undefined => { const s = shape(st, id); return isPt(s) ? s.p : undefined; };
+
+export function movableRoots(st: Store, ids: readonly Id[]) {
+  const free = new Set<Id>(), path = new Set<Id>(), seen = new Set<Id>();
+  const pending = [...ids].reverse();
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const object = st.get(id);
+    if (object?.def.k === 'free') free.add(id);
+    else if (object?.def.k === 'onpath') path.add(id);
+    else pending.push(...st.parents(id).reverse());
+  }
+  return { free, path };
+}
 
 type ReusableConstruction = Extract<Def, { k: 'seg' | 'ray' | 'line' | 'mid' | 'parallel' | 'perp' | 'circle' | 'circle-seg' | 'arc-circle' | 'arc3' }>;
 
@@ -174,6 +196,37 @@ export function constructPointOnPath(st: Store, pathId: Id, at?: Pt): Obj | unde
 /** 圆上的弧：两个点必须在圆周上（或依附于圆）。 */
 export function constructArcOnCircle(st: Store, circle: Id, a: Id, b: Id): Obj { return constructOnce(st, { k: 'arc-circle', circle, a, b }); }
 
+/** 剪裁尺寸以源图片像素计。 */
+export function clipImageToPolygon(st: Store, image: Obj, polygon: Obj) {
+  const source = shape(st, image.id), mask = shape(st, polygon.id);
+  let def = image.def;
+  for (let i = 0; i < 32 && def.k !== 'image'; i++) {
+    const next: Def | undefined = 'src' in def ? st.get(def.src)?.def : undefined;
+    if (!next) break;
+    def = next;
+  }
+  const px = def.k === 'image' ? imagePixelSize(def.data, def.mime) ?? { w: def.w, h: def.h } : { w: 0, h: 0 };
+  let w = px.w, h = px.h;
+  if (source?.k === 'box' && source.image && mask?.k === 'poly' && mask.pts.length) {
+    const [p0, p1, , p3] = source.image.corners;
+    const ex = G.sub(p1, p0), ey = G.sub(p3, p0), determinant = G.cross(ex, ey);
+    if (Math.abs(determinant) > 1e-9) {
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const p of mask.pts) {
+        const q = G.sub(p, p0), x = G.cross(q, ey) / determinant, y = G.cross(ex, q) / determinant;
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+      }
+      const clamp = (n: number) => Math.max(0, Math.min(1, n));
+      w = Math.max(1, Math.round((clamp(maxX) - clamp(minX)) * px.w));
+      h = Math.max(1, Math.round((clamp(maxY) - clamp(minY)) * px.h));
+    }
+  }
+  const made = st.add({ k: 'image-clip', src: image.id, clip: polygon.id, size: [px.w, px.h, w, h] }, { style: { ...image.style }, hidden: false });
+  image.hidden = true;
+  return made;
+}
+
 export function constructInterior(st: Store, sel: Obj[]): Obj[] {
   const points = sel.filter(o => classOf(o) === 'point');
   if (points.length >= 3 && points.length === sel.length) return [st.add({ k: 'poly', pts: points.map(p => p.id) })];
@@ -296,10 +349,10 @@ export function reflectBy(st: Store, ids: Id[], mirror: Id) { return transformOb
 
 // ---------------- 坐标系与度量 ----------------
 /** 页面上第一个坐标系；没有则返回 undefined。 */
-export function findSys(st: Store): Obj | undefined { return st.page.objects.find(o => o.def.k === 'sys'); }
+export function findSys(st: Store): Obj | undefined { return st.coordinateSystem; }
 
 /** 建立默认坐标系（原点 + 两个单位点 + 两条轴），位置取页面中心附近。 */
-export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; unit?: Id } = {}): Obj {
+export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; unit?: Id; unitY?: Id } = {}): Obj {
   const v = st.ctx.view ?? { x0: 0, y0: 0, x1: 800, y1: 600 };
   const o = origin ?? { x: Math.round((v.x0 + v.x1) / 2 / 8) * 8, y: Math.round((v.y0 + v.y1) / 2 / 8) * 8 };
   const org = (options.originId !== undefined ? st.get(options.originId) : undefined) ?? st.add({ k: 'free', x: o.x, y: o.y }, { style: { color: '#ff0000', pointSize: 2, width: 2, dash: 'solid' } });
@@ -308,6 +361,10 @@ export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; u
   // 对象顺序与原版一致（第四十轮实测）：原点、横轴单位点、横轴、隐藏的纵轴单位点、纵轴、坐标系
   if (options.unit !== undefined) {   // 选中线段或数值时：单位长度取它的值
     const ax = st.add({ k: 'axis-line', axis: 'x', origin: org.id, unit: options.unit, mode: 'distance' }, { style: axisStyle });
+    if (options.unitY !== undefined) {
+      const ay = st.add({ k: 'axis-line', axis: 'y', origin: org.id, unit: options.unitY, mode: 'distance' }, { style: axisStyle });
+      return st.add({ k: 'sys', origin: org.id, unitX: options.unit, unitY: options.unitY, axisX: ax.id, axisY: ay.id, grid: 'rect', showGrid: true, snap: false }, { style: sysStyle });
+    }
     const uy = st.add({ k: 'axis-unit', axis: ax.id, direction: 'y' }, { hidden: true });
     const ay = st.add({ k: 'line', a: org.id, b: uy.id }, { style: axisStyle });
     return st.add({ k: 'sys', origin: org.id, unitX: options.unit, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false }, { style: sysStyle });

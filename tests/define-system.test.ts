@@ -34,4 +34,21 @@ describe('定义坐标系', () => {
     const back = decodeFile(saved.bytes, '单位.gsp').doc.pages[0].objects;
     expect(back.map(o => o.def.k)).toEqual(st.page.objects.map(o => o.def.k));
   });
+
+  it('两个长度度量定义独立的横纵比例，保存读回后仍随定义长度变化', () => {
+    const st = new Store();
+    const a = st.add({ k: 'free', x: 100, y: 100 }).id;
+    const b = st.add({ k: 'free', x: 300, y: 100 }).id;
+    const c = st.add({ k: 'free', x: 100, y: 180 }).id;
+    const x = st.add({ k: 'measure', m: 'distance', refs: [a, b] }, { at: { x: 30, y: 30 } }).id;
+    const y = st.add({ k: 'measure', m: 'distance', refs: [a, c] }, { at: { x: 30, y: 60 } }).id;
+    const sys = createSystem(st, { x: 340, y: 240 }, { unit: x, unitY: y });
+    const saved = encodeFile(st.doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const back = new Store(decodeFile(saved.bytes, '横纵单位.gsp').doc);
+    const units = () => back.results.get(sys.id)?.shape;
+    expect(units()).toMatchObject({ k: 'sys', ux: { x: 200, y: 0 }, uy: { x: 0, y: -80 } });
+    back.moveFree(c, 100, 250);
+    expect(units()).toMatchObject({ k: 'sys', ux: { x: 200, y: 0 }, uy: { x: 0, y: -150 } });
+  });
 });

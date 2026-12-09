@@ -18,7 +18,7 @@ const log = (...a: unknown[]) => console.log('[桌面]', ...a);
 const results: [string, boolean, string?][] = [];
 const check = (name: string, ok: boolean, note?: string) => { results.push([name, ok, note]); log(ok ? '通过' : '失败', name, note ?? ''); };
 
-const child = spawn(exe, [file], { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`, WEBVIEW2_USER_DATA_FOLDER: join(dir, 'webview-profile') }, stdio: 'ignore' });
+const child = spawn(exe, [file], { env: { ...process.env, NEW_GSP_TEST_UI: '1', WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`, WEBVIEW2_USER_DATA_FOLDER: join(dir, 'webview-profile') }, stdio: 'ignore' });
 let exited = false; child.on('exit', () => { exited = true; });
 try {
   let browser;

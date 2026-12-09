@@ -3,11 +3,13 @@ import { classOf } from '../core/construct';
 import { drawMathLine, fontStack, layoutExpr, layoutRich, type MathBox } from './mathlayout';
 import { BUTTON_BAR } from '../core/button';
 import { drawWarp, strokeWarpOutline } from './warp-draw';
-import { boxOf, tableSizes, type Rect } from '../core/hit';
-import { display as numDisplay, formatPlain, formatQ, exprToText, type Expr } from '../core/expr';
+import { boxOf, tableSizes, valueBounds, type Rect } from '../core/hit';
+import { display as numDisplay, formatArea, formatPlain, formatQ, exprToText, type Expr } from '../core/expr';
 import { functionExpression, type Results, type Shape } from '../core/engine';
+import { objectColor } from '../core/color';
+import { iterationDisplay, visitShapes } from '../core/iteration-display';
 import { TEXT_DEFAULTS, type DisplayPrefs, type Id, type Obj, type Page, type TableCell, type TextCat, type TextRun } from '../core/model';
-import { byId, defaultValueDisplay, formatTableCell, parentsOf, TEXT_REF } from '../core/model';
+import { byId, DEFAULT_DISPLAY, defaultValueDisplay, formatTableCell, parentsOf, TEXT_REF } from '../core/model';
 import { fontAt, normalizeRuns } from '../core/text-runs';
 import { TAU } from '../core/geom';
 import type { Pt } from '../core/geom';
@@ -31,15 +33,19 @@ const VALUE_DX = 4, VALUE_DY = 5;
 let SEL_POINT = '#d000d0', SEL_LINE = 'rgba(224,112,224,0.55)';
 const FONT_SANS = "16px Tahoma,'Microsoft YaHei','Segoe UI',sans-serif";   // 原版度量值文字约 16 逻辑像素的 Tahoma（150% 缩放下与原版逐像素对照得出）
 let FONT_LABEL = "italic bold 16px 'Times New Roman',serif";
+let currentDisplay = DEFAULT_DISPLAY;
 
 /** 把一个文档的显示设置用到绘制和数值格式上（每次绘制前调用）。 */
 export function applyDisplay(d: DisplayPrefs) {
+  const previous = currentDisplay;
+  currentDisplay = d;
   Object.assign(numDisplay, { angleUnit: d.angleUnit, anglePrec: d.anglePrec, distUnit: d.distUnit, distPrec: d.distPrec, otherPrec: d.otherPrec });
   SEL_POINT = d.selected;
   const n = parseInt(d.selected.slice(1), 16);
   SEL_LINE = `rgba(${Math.min(255, (n >> 16) + 60)},${Math.min(255, ((n >> 8) & 255) + 60)},${Math.min(255, (n & 255) + 60)},0.55)`;
   FONT_LABEL = `${d.mathItalic ? 'italic ' : ''}bold 16px 'Times New Roman',serif`;
   TS = d.textStyles ?? {}; MATH_ITALIC = d.mathItalic;
+  return previous;
 }
 
 let TS: NonNullable<DisplayPrefs['textStyles']> = {};
@@ -67,11 +73,14 @@ function underlineIf(ctx: CanvasRenderingContext2D, cat: TextCat, text: string, 
 }
 
 export interface DrawOpts {
+  labelHit?: Map<Obj, Rect>;
   selection: Set<Id>;
   highlight?: Id[];                 // 悬停/作图时高亮的对象
   hideHidden: boolean;
   /** 文本编辑中的对象不画。 */
   skip?: Set<Id>;
+  parameterEdit?: { id: Id; text: string };
+  pickLinks?: boolean;
   showGrid?: boolean;
   view: Rect;
 }
@@ -157,6 +166,20 @@ function measureNameInner(page: Page, _results: Results, o: Obj, state: { remain
   }
   if (d.k !== 'measure') return '';
   const r = d.refs;
+  const source = byId(page, r[0]);
+  const geometry = source?.def;
+  const subject = () => {
+    if (source?.label) return source.label;
+    if (geometry?.k === 'circle') {
+      const c = byId(page, geometry.c)?.label, p = byId(page, geometry.p)?.label;
+      if (c && p) return `⊙${c}${p}`;
+    }
+    if (geometry?.k === 'poly' && geometry.pts.length === 3) {
+      const names = geometry.pts.map(id => byId(page, id)?.label);
+      if (names.every(Boolean)) return `△${names.join('')}`;
+    }
+    return nm(r[0]);
+  };
   switch (d.m) {
     case 'length': { const s = byId(page, r[0]); const dd = s?.def; return dd && 'a' in dd && 'b' in dd ? `${nm(dd.a as Id)}${nm(dd.b as Id)}` : `m${nm(r[0])}`; }
     case 'distance': {
@@ -169,12 +192,11 @@ function measureNameInner(page: Page, _results: Results, o: Obj, state: { remain
       const mark = byId(page, r[0])?.def;
       return mark?.k === 'angle-mark' ? `∠${nm(mark.a)}${nm(mark.v)}${nm(mark.b)}` : '角度';
     }
-    case 'perimeter': return `${nm(r[0])}的周长`;
-    case 'circumference': return `${nm(r[0])}的周长`;
-    case 'area': return `${nm(r[0])}的面积`;
+    case 'perimeter': case 'circumference': return `${subject()}的周长`;
+    case 'area': return `${subject()}的面积`;
     case 'arcangle': return `m${nm(r[0])}`;
     case 'arclength': return `${nm(r[0])}的弧长`;
-    case 'radius': return `${nm(r[0])}的半径`;
+    case 'radius': return `${subject()}的半径`;
     case 'ratio': return r.length === 3 ? `${nm(r[0])}${nm(r[2])}/${nm(r[0])}${nm(r[1])}` : `${nm(r[0])}/${nm(r[1])}`;
     case 'pointvalue': return r.length === 2 ? `${nm(r[0])}在${nm(r[1])}上` : `${nm(r[0])}的值`;
     case 'abscissa': return `x[${nm(r[0])}]`;   // 原版把点名写成下标：x_D、y_C
@@ -224,7 +246,10 @@ export function valueText(page: Page, results: Results, o: Obj): string | undefi
     return `${o.def.k === 'measure' && o.def.m === 'length' && !displayLabel(page, o) ? overlined(name) : name} = ${value}`;
   };
   if (!s) return results.get(o.id)?.status === 'undefined' && !dependsOnMissingGeometry(page, results, o.id) ? valueLine('未定义') : undefined;
-  if (s.k === 'num') return valueLine(dashNegative(formatQ(s.q, o.decimals)));
+  if (s.k === 'num') {
+    const area = o.def.k === 'measure' && o.def.m === 'area';
+    return valueLine(dashNegative(area ? formatArea(s.q.v, o.decimals) : formatQ(s.q, o.decimals)));
+  }
   const name = measureName(page, results, o);
   if (s.k === 'coords') return `${name}: (${formatPlain(s.x)}, ${formatPlain(s.y)})`;
   if (s.k === 'text') return `${name}: ${s.text}`;
@@ -236,44 +261,28 @@ let currentView: Rect = { x0: 0, y0: 0, x1: 1280, y1: 800 };
 const inView = (p: Pt) => p.x >= currentView.x0 - 30 && p.x <= currentView.x1 + 30 && p.y >= currentView.y0 - 30 && p.y <= currentView.y1 + 30;
 /** 对象显示用的颜色：按参数着色时随参数值变化。 */
 export function colorOf(o: Obj): string {
-  const computed = currentResults.get(o.id)?.color;
-  if (computed) return computed;
-  const cb = o.colorBy;
-  if (!cb) return o.style.color;
-  const v = (currentResults.get(cb.param)?.shape as { q?: { v: number } } | undefined)?.q?.v;
-  if (v === undefined || cb.to === cb.from) return o.style.color;
-  let u = (v - cb.from) / (cb.to - cb.from);
-  if (cb.cycle === 'none') u = Math.min(1, Math.max(0, u));
-  else if (cb.cycle === 'one') u = u - Math.floor(u);
-  else { const w = ((u % 2) + 2) % 2; u = w <= 1 ? w : 2 - w; }
-  if (cb.mode === 'gray') { const g = Math.round(u * 255); return `rgb(${g},${g},${g})`; }
-  return `hsl(${Math.round(u * 300)},85%,45%)`;
-}
-
-/** 迭代象是一批图形，其它对象就是它自己。 */
-export function flatShapes(s: Shape | undefined): Shape[] { return flatColored(s).map(x => x.s); }
-/** 展开嵌套的 multi（如迭代象的原象是轨迹），保留每个子图形的颜色：内层颜色优先（保形映射1.gsp 的灰度渐变球）。 */
-export function flatColored(s: Shape | undefined, color?: string, out: { s: Shape; color?: string }[] = []): { s: Shape; color?: string }[] {
-  if (!s) return out;
-  if (s.k !== 'multi') { out.push({ s, color }); return out; }
-  s.items.forEach((it, i) => flatColored(it, s.colors?.[i] ?? color, out));
-  return out;
+  return objectColor(o, currentResults);
 }
 
 export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: DrawOpts) {
   currentResults = results;
   currentView = o.view;
   const objs = page.objects.filter(x => !(x.hidden && o.hideHidden) && !o.skip?.has(x.id));
+  const images = iterationDisplay(page, results, o.hideHidden, o.skip);
+  const shapeOf = (x: Obj) => images.get(x.id)?.shape ?? results.get(x.id)?.shape;
   const sel = o.selection;
   const hl = new Set(o.highlight ?? []);
   // 坐标系的网格最先画
   const shown = new Set(objs.map(x => x.id));
   for (const x of objs) if (x.def.k === 'sys') drawSystem(ctx, x, results, o, shown, page);
-  for (const x of objs) for (const shape of flatShapes(results.get(x.id)?.shape)) if (shape.k === 'box' && shape.image) drawImage(ctx, x, shape, sel);
+  for (const x of objs) {
+    const shape = shapeOf(x);
+    if (shape) visitShapes(shape, s => { if (s.k === 'box' && s.image) drawImage(ctx, x, s, sel); });
+  }
   // 区域填充
   for (const x of objs) {
-    const shape = results.get(x.id)?.shape;
-    flatColored(shape).forEach(({ s, color }) => {
+    const shape = shapeOf(x);
+    if (shape) visitShapes(shape, (s, color) => {
       if (s.k === 'poly' || s.k === 'disk' || s.k === 'sector') drawRegion(ctx, x, s, sel.has(x.id) || hl.has(x.id), color);
     });
   }
@@ -283,8 +292,8 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
   const strokeObjs = [...objs.filter(o => o.def.k === 'locus'), ...objs.filter(o => o.def.k !== 'locus')];
   for (const x of strokeObjs) {
     if (x.def.k === 'sys') continue;
-    const shape = results.get(x.id)?.shape;
-    flatColored(shape).forEach(({ s, color }) => {
+    const shape = shapeOf(x);
+    if (shape) visitShapes(shape, (s, color) => {
       if (s.k === 'line' || s.k === 'circle' || s.k === 'arc' || s.k === 'paths') strokeShape(ctx, x, s, sel.has(x.id), hl.has(x.id), color);
     });
   }
@@ -292,22 +301,39 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
   // 同一页的点型迭代象按迭代层交错绘制（第 k 层的各迭代象依次画完再画第 k+1 层），不是整个迭代象依次覆盖：
   // 原版 1131（六色圆极限集）里先出现的白点盖在后出现的彩色点上、绿点只留在自己的簇里。受控对照（按对象顺序 / 反序 / 交错）的彩色得分：
   // 1135 0.902/0.940/0.952，1131 0.736/0.715/0.760，1006 0.884/0.902/0.904，其余课件不变。
-  const interleaved = objs.filter(o => o.def.k === 'iterimg' && !sel.has(o.id) && !hl.has(o.id) && ITER_SPRITES[o.style.pointSize] && (() => { const m = results.get(o.id)?.shape; return m?.k === 'multi' && m.items.every(i => i.k === 'pt'); })());
-  if (interleaved.length > 1) {
-    const lists = interleaved.map(o => ({ o, items: (results.get(o.id)!.shape as { items: Shape[]; colors?: (string | undefined)[] }).items, colors: (results.get(o.id)!.shape as { colors?: (string | undefined)[] }).colors, sprite: ITER_SPRITES[o.style.pointSize], base: colorOf(o) }));
-    const most = Math.max(...lists.map(l => l.items.length));
+  const lists = objs.flatMap(x => {
+    if (x.def.k !== 'iterimg' || sel.has(x.id) || hl.has(x.id) || !ITER_SPRITES[x.style.pointSize]) return [];
+    const raw = results.get(x.id)?.shape;
+    if (raw?.k !== 'multi' || !raw.items.every(i => i.k === 'pt')) return [];
+    const group = images.get(x.id), shape = group?.shape ?? raw;
+    return [{ id: x.id, items: shape.items, colors: shape.colors, indices: group?.indices, sprite: ITER_SPRITES[x.style.pointSize], base: colorOf(x), cursor: 0 }];
+  });
+  const interleaved = new Set<Id>();
+  if (lists.length > 1) {
+    lists.forEach(l => interleaved.add(l.id));
     ctx.save();
-    for (let k = 0; k < most; k++) for (const l of lists) {
-      const it = l.items[k]; if (!it || it.k !== 'pt' || !inView(it.p)) continue;
-      ctx.fillStyle = l.colors?.[k] ?? l.base;
-      const left = Math.round(it.p.x - l.sprite.n / 2), top = Math.round(it.p.y - l.sprite.n / 2);
-      for (const [dy, a, b] of l.sprite.rows) ctx.fillRect(left + a, top + dy, b - a, 1);
+    let layer = 0;
+    while (layer < Infinity) {
+      let next = Infinity;
+      for (const l of lists) {
+        const i = l.cursor;
+        if (i >= l.items.length) continue;
+        const index = l.indices?.[i] ?? i;
+        if (index !== layer) { next = Math.min(next, index); continue; }
+        const it = l.items[l.cursor++];
+        if (l.cursor < l.items.length) next = Math.min(next, l.indices?.[l.cursor] ?? l.cursor);
+        if (it.k !== 'pt' || !inView(it.p)) continue;
+        ctx.fillStyle = l.colors?.[i] ?? l.base;
+        const left = Math.round(it.p.x - l.sprite.n / 2), top = Math.round(it.p.y - l.sprite.n / 2);
+        for (const [dy, a, b] of l.sprite.rows) ctx.fillRect(left + a, top + dy, b - a, 1);
+      }
+      layer = next;
     }
     ctx.restore();
   }
   for (const x of objs) {
-    if (interleaved.length > 1 && interleaved.includes(x)) continue;
-    const shape = results.get(x.id)?.shape;
+    if (interleaved.has(x.id)) continue;
+    const shape = shapeOf(x);
     const selected = sel.has(x.id), highlighted = hl.has(x.id);
     if (shape?.k === 'pt' && inView(shape.p)) drawPoint(ctx, x, shape.p, selected, highlighted);
     if (shape?.k !== 'multi') continue;
@@ -324,35 +350,40 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
       // 原版迭代点是不抗锯齿的像素块（实测 2×2、3×3、去角的 5×5 与 7×7）；同色的点合成一条路径一次填充。
       let current: string | undefined;
       ctx.beginPath();
-      for (const { s, color } of flatColored(shape)) if (s.k === 'pt' && inView(s.p)) {
+      visitShapes(shape, (s, color) => {
+        if (s.k !== 'pt' || !inView(s.p)) return;
         const c = color ?? base;
         if (c !== current) { if (current !== undefined) ctx.fill(); ctx.beginPath(); ctx.fillStyle = c; current = c; }
         const left = Math.round(s.p.x - sprite.n / 2), top = Math.round(s.p.y - sprite.n / 2);
         for (const [dy, a, b] of sprite.rows) ctx.rect(left + a, top + dy, b - a, 1);
-      }
+      });
       if (current !== undefined) ctx.fill();
       ctx.restore();
       continue;
     }
-    for (const { s, color } of flatColored(shape)) if (s.k === 'pt' && inView(s.p)) {
+    visitShapes(shape, (s, color) => {
+      if (s.k !== 'pt' || !inView(s.p)) return;
       if (selected || highlighted) pointRings(ctx, s.p, r, selected, highlighted);
       ctx.fillStyle = color ?? base;
       pointPath(ctx, s.p, r); ctx.fill(); if (outline || selected || highlighted) ctx.stroke();
-    }
+    });
     ctx.restore();
   }
   // 标签
   for (const x of objs) {
     if (!x.labelShown || !x.label) continue;
     const pos = labelAnchor(x, results.get(x.id)?.shape);
-    if (pos && inView(pos)) drawLabel(ctx, x, pos);
+    if (pos && inView(pos)) drawLabel(ctx, x, pos, o.labelHit);
   }
   // 文字型对象
   // 文字对象靠前的画在上面（原版 0813 的两个同位置标题，先建的红字压在后建的绿字上，只露出绿边；其余 290 份含文字的课件得分不变）。
   // 只调整文字对象之间的次序，度量、按钮、表格等仍按对象顺序。
   const textAt = objs.flatMap((x, i) => (x.def.k === 'text' ? [i] : []));
   const textObjs = textAt.length > 1 ? objs.map((x, i) => { const j = textAt.indexOf(i); return j < 0 ? x : objs[textAt[textAt.length - 1 - j]]; }) : objs;
-  for (const x of textObjs) drawTextual(ctx, page, results, x, sel.has(x.id));
+  for (const x of textObjs) {
+    const draft = o.parameterEdit?.id === x.id ? o.parameterEdit.text : undefined;
+    drawTextual(ctx, page, results, x, sel.has(x.id) && draft === undefined, draft, o.pickLinks);
+  }
 }
 
 function drawSystem(ctx: CanvasRenderingContext2D, o: Obj, results: Results, opt: DrawOpts, shown: Set<Id>, page: Page) {
@@ -672,11 +703,56 @@ export function drawPoint(ctx: CanvasRenderingContext2D, o: Obj, p: Pt, selected
   ctx.restore();
 }
 
+/** 对话框在画板上拾取对象时的红色轮廓，以及接收对象后的短脉冲。 */
+export function drawPickFeedback(ctx: CanvasRenderingContext2D, o: Obj, shape: Shape, view: Rect, progress?: number, bounds = boxOf(o, shape)) {
+  const pulse = progress === undefined ? 0 : 5 + 9 * progress;
+  ctx.save();
+  ctx.strokeStyle = progress === undefined ? '#ff0000' : '#e00080';
+  ctx.globalAlpha = progress === undefined ? 1 : 1 - progress;
+  ctx.lineWidth = progress === undefined ? 2.5 : 3;
+  ctx.lineCap = ctx.lineJoin = 'round';
+  if (bounds) {
+    const pad = 3 + pulse;
+    ctx.strokeRect(bounds.x0 - pad, bounds.y0 - pad, bounds.x1 - bounds.x0 + 2 * pad, bounds.y1 - bounds.y0 + 2 * pad);
+  } else visitShapes(shape, s => {
+    ctx.beginPath();
+    if (s.k === 'pt') {
+      pointPath(ctx, s.p, (POINT_RADIUS[o.style.pointSize] ?? 4) + 5 + pulse);
+    } else if (s.k === 'line') {
+      const ends = clipStraight(s.s, view);
+      if (!ends) return;
+      const [a, b] = ends;
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+      if (progress !== undefined) {
+        for (const t of [1 / 3, 2 / 3]) {
+          const x = a.x + (b.x - a.x) * t, y = a.y + (b.y - a.y) * t;
+          ctx.rect(x - pulse, y - pulse, 2 * pulse, 2 * pulse);
+        }
+      }
+    } else if (s.k === 'arc') {
+      ctx.arc(s.c.x, s.c.y, s.r, -s.a0, -(s.a0 + s.sweep), s.sweep >= 0);
+    } else if (s.k === 'paths') {
+      for (const path of s.paths) path.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    }
+    ctx.stroke();
+  });
+  ctx.restore();
+}
+
 export function labelAnchor(o: Obj, s: Shape | undefined): Pt | undefined {
   if (!s) return undefined;
   const dx = o.labelDx ?? 6, dy = o.labelDy ?? 6;
   if (s.k === 'pt') return { x: s.p.x + dx, y: s.p.y + dy };
-  if (s.k === 'line') { const m = { x: (s.s.a.x + s.s.b.x) / 2, y: (s.s.a.y + s.s.b.y) / 2 }; return { x: m.x + (o.labelDx ?? 4), y: m.y + (o.labelDy ?? -14) }; }
+  if (s.k === 'line') {
+    const m = { x: (s.s.a.x + s.s.b.x) / 2, y: (s.s.a.y + s.s.b.y) / 2 };
+    if (s.s.ext === 'segment') {
+      const slope = Math.atan2(s.s.b.y - s.s.a.y, s.s.b.x - s.s.a.x);
+      const normal = { x: -Math.sin(slope), y: Math.cos(slope) };
+      const down = normal.y < 0 ? -1 : 1;
+      return { x: m.x + (o.labelDx ?? normal.x * down * 10 + 4), y: m.y + (o.labelDy ?? normal.y * down * 10) };
+    }
+    return { x: m.x + (o.labelDx ?? 4), y: m.y + (o.labelDy ?? -14) };
+  }
   if (s.k === 'circle') return { x: s.c.c.x + s.c.r * 0.707 + (o.labelDx ?? 4), y: s.c.c.y - s.c.r * 0.707 + (o.labelDy ?? -14) };
   if (s.k === 'arc') return { x: s.c.x + s.r * Math.cos(s.a0 + s.sweep / 2) + (o.labelDx ?? 4), y: s.c.y - s.r * Math.sin(s.a0 + s.sweep / 2) + (o.labelDy ?? -14) };
   if (s.k === 'poly') { const c = s.pts.reduce((a, p) => ({ x: a.x + p.x / s.pts.length, y: a.y + p.y / s.pts.length }), { x: 0, y: 0 }); return { x: c.x + (o.labelDx ?? 0), y: c.y + (o.labelDy ?? 0) }; }
@@ -685,11 +761,11 @@ export function labelAnchor(o: Obj, s: Shape | undefined): Pt | undefined {
     const angle = s.a0 + 0.25;
     return { x: s.c.x + s.r * Math.cos(angle) + (o.labelDx ?? -33), y: s.c.y - s.r * Math.sin(angle) + (o.labelDy ?? -8) };
   }
-  if (s.k === 'paths' && s.paths[0]?.length) { const p = s.paths[0][Math.floor(s.paths[0].length / 2)]; return { x: p.x + 4, y: p.y - 12 }; }
+  if (s.k === 'paths' && s.paths[0]?.length) { const p = s.paths[0][Math.floor(s.paths[0].length / 2)]; return { x: p.x + (o.labelDx ?? 4), y: p.y + (o.labelDy ?? -12) }; }
   return undefined;
 }
 
-function drawLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt) {
+function drawLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt, hit?: Map<Obj, Rect>) {
   ctx.save();
   ctx.font = o.font ? objectFont(o, 'label') : catFont('label', FONT_LABEL, true, MATH_ITALIC); ctx.fillStyle = fontColor(o, 'label', '#000'); ctx.textBaseline = 'top';
   // 标签里的 [..] 是下标（原版 example-09.gsp 的 L[2] 显示为 L₂）
@@ -699,12 +775,22 @@ function drawLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt) {
     ctx.font = ctx.font.replace(/'楷体_GB2312'/, "'Arial'");
     at = { x: at.x + 2, y: at.y + 3 };
   }
-  if (/\[[^\]]*\]/.test(label)) drawValueLine(ctx, label, at, false); else ctx.fillText(label, at.x, at.y);
+  if (/\[[^\]]*\]/.test(label)) {
+    const line = layoutValueLine(ctx, label, at, false);
+    paintValueLine(ctx, line);
+    if (line.box) hit?.set(o, line.box);
+  } else {
+    ctx.fillText(label, at.x, at.y);
+    if (hit) {
+      const m = ctx.measureText(label);
+      hit.set(o, { x0: at.x - 2, y0: at.y - 2, x1: at.x + m.width + 2, y1: at.y + m.fontBoundingBoxDescent + 2 });
+    }
+  }
   underlineIf(ctx, 'label', label, at.x, at.y);
   ctx.restore();
 }
 
-function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, selected: boolean) {
+function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, selected: boolean, draft?: string, pickLinks = false) {
   const r = results.get(o.id);
   const s = r?.shape;
   if (o.hidden) return;
@@ -722,18 +808,24 @@ function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results
   if (o.def.k === 'text') {
     const b = boxOf(o, s); if (!b) return;
     const math = o.def.math;
+    const links: EmbeddedBox[] | undefined = pickLinks && o.def.refs?.length ? [] : undefined;
     if (math && o.def.text === o.def.mathText) {
       // 含分数、上下标、根号的原版文字：按结构排版（文字未被编辑时）
       const def = o.def, refText = (index: number, mode?: 'A' | 'D') => embeddedText(page, results, { ...o, def: { ...def, text: `${index}${mode ? ':' + mode : ''}` } }).text;
       ctx.save();
-      const box = layoutRich(ctx, math, refText, def.font);
+      const box = layoutRich(ctx, math, refText, def.font, 1, true, links && ((index, rect) => {
+        const id = def.refs?.[index];
+        if (id !== undefined) links.push({ id, rect });
+      }));
       if (selected) { ctx.fillStyle = 'rgba(224,112,224,0.35)'; ctx.fillRect(b.x0, b.y0, Math.max(b.x1 - b.x0, box.w + 6), Math.max(b.y1 - b.y0, box.asc + box.desc + 6)); }
       ctx.fillStyle = def.font.color; box.draw(ctx, b.x0 + 3, b.y0 + 3 + box.asc);
       ctx.restore();
+      if (s && links) embeddedLinkBounds.set(s, links);
       return;
     }
     const layout = embeddedText(page, results, o);
     drawRichText(ctx, o, layout.text, b, selected, layout.runs, layout.names);
+    if (s && links) embeddedLinkBounds.set(s, embeddedBoxes(ctx, o, b, layout, layout.links));
     return;
   }
   if (o.def.k === 'button') {
@@ -758,9 +850,7 @@ function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results
     return;
   }
   if ((o.def.k === 'table' || o.def.k === 'itertable') && s?.k === 'table' && at) {
-    const sources = o.def.cols.map(id => byId(page, id));
-    if (o.def.k === 'itertable') sources.unshift(undefined);
-    drawTable(ctx, page, results, o, s, sources, at, selected); return;
+    drawTable(ctx, page, results, o, s, at, selected); return;
   }
   const k = o.def.k;
   if ((k === 'measure' || k === 'param' || k === 'calc' || k === 'func' || k === 'picfunc') && at) text = valueText(page, results, o);
@@ -775,15 +865,32 @@ function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results
     const size = Number(/([\d.]+)px/.exec(ctx.font)?.[1]) || 16;
     ctx.fillStyle = o.font?.color && o.font.color !== '#000000' ? o.font.color : o.style.color === '#000000' ? catColor('value', '#000') : o.style.color;
     const box = drawMathLine(ctx, math, ctx.font, size, vx, vy);
-    if (selected) { ctx.fillStyle = 'rgba(224,112,224,0.4)'; ctx.fillRect(vx - 3, vy - 2, box.w + 6, box.h + 4); ctx.strokeStyle = SEL_POINT; ctx.strokeRect(vx - 3, vy - 2, box.w + 6, box.h + 4); }
+    const bounds = { x0: vx - 3, y0: vy - 2, x1: vx + box.w + 3, y1: vy + box.h + 2 };
+    if (s) valueBounds.set(s, bounds);
+    if (selected) { ctx.fillStyle = 'rgba(224,112,224,0.4)'; fillBox(ctx, bounds); ctx.strokeStyle = SEL_POINT; strokeBox(ctx, bounds); }
     ctx.restore();
     return;
   }
-  const w = ctx.measureText(text).width;
-  if (selected) { const h = Math.max(24, (o.font?.size ?? 18) + 6); ctx.fillStyle = 'rgba(224,112,224,0.4)'; ctx.fillRect(vx - 3, vy - 2, w + 6, h); ctx.strokeStyle = SEL_POINT; ctx.strokeRect(vx - 3, vy - 2, w + 6, h); }
   ctx.fillStyle = o.font?.color && o.font.color !== '#000000' ? o.font.color : o.style.color === '#000000' ? catColor('value', '#000') : o.style.color;
-  drawValueLine(ctx, text, { x: vx, y: vy }, o.def.k === 'param' && o.def.showEdit, MATH_ITALIC, o.def.k === 'param' || !!displayLabel(page, o));
-  if (o.font?.underline) ctx.fillRect(vx, vy + o.font.size, w, 1); else if (!o.font) underlineIf(ctx, 'value', text, vx, vy);
+  const param = o.def.k === 'param';
+  const line = layoutValueLine(ctx, text, { x: vx, y: vy }, o.def.k === 'param' && o.def.showEdit, MATH_ITALIC, param || !!displayLabel(page, o), draft);
+  const w = line.end - vx;
+  const bounds = { x0: vx - 3, y0: vy - 2, x1: vx + w + 3, y1: vy - 2 + Math.max(24, (o.font?.size ?? 18) + 6) };
+  if (param) {
+    if (line.box) bounds.y1 = Math.max(bounds.y1, line.box.y1);
+    if (line.editor) parameterEditors.set(o, line.editor);
+    else parameterEditors.delete(o);
+  }
+  if (s) valueBounds.set(s, bounds);
+  if (selected) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(224,112,224,0.4)'; fillBox(ctx, bounds);
+    ctx.strokeStyle = SEL_POINT; ctx.lineWidth = 1; strokeBox(ctx, bounds);
+    ctx.restore();
+  }
+  paintValueLine(ctx, line);
+  if (o.font?.underline) ctx.fillRect(vx, vy + o.font.size, w, 1);
+  else if (TS.value?.underline) ctx.fillRect(vx, vy + 16, w, 1);
   ctx.restore();
 }
 
@@ -837,17 +944,24 @@ function mathParts(page: Page, results: Results, o: Obj, ctx: CanvasRenderingCon
 /** 名字里的 [..] 画成下标；参数的数值画在小方框里（原版的可编辑数值）。 */
 const LATIN_NAME = /([A-Za-zΑ-Ωα-ω′'″̅]+)/;
 const NAMED_VALUE = /([\p{L}′'″̅]+)/u;
-function drawValueLine(ctx: CanvasRenderingContext2D, text: string, at: Pt, boxed: boolean, italicName = false, customName = false) {
+export type ParameterEditor = { bounds: Rect; x: number; width: number; text: string; font: string; color: string; paddingY: number };
+export const parameterEditors = new WeakMap<Obj, ParameterEditor>();
+export const parameterValueParts = (value: string) => /^([–−+\-]?\d+(?:\.\d*)?(?:e[+\-]?\d+)?)(.*)$/i.exec(value);
+const fillBox = (ctx: CanvasRenderingContext2D, b: Rect) => ctx.fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+const strokeBox = (ctx: CanvasRenderingContext2D, b: Rect) => ctx.strokeRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+
+function layoutValueLine(ctx: CanvasRenderingContext2D, text: string, at: Pt, boxed: boolean, italicName = false, customName = false, draft?: string) {
   const last = text.lastIndexOf(' = ');
-  const split = boxed ? last : -1;
-  const head = split >= 0 ? text.slice(0, split + 3) : text, tail = split >= 0 ? text.slice(split + 3) : '';
+  const split = boxed ? (last < 0 ? 0 : last + 3) : text.length;
+  const head = text.slice(0, split), tail = text.slice(split);
   const size = Number(/([\d.]+)px/.exec(ctx.font)?.[1]) || 16, font = ctx.font;
   // 名字部分（最后一个“ = ”之前）按数学标签选项画斜体：只有拉丁、希腊字母和撇号斜体，数字、汉字和符号保持正体（原版 0669、0454、0416 对照）。
   const nameEnd = italicName && last >= 0 && !/\bitalic\b/.test(font) ? last : -1;
   const italicFont = `italic ${font}`;
   const letters = customName ? NAMED_VALUE : LATIN_NAME;
+  const parts: { text: string; x: number; y: number; font: string }[] = [];
   let x = at.x, pos = 0;
-  const draw = (s: string, f: string, y: number) => { ctx.font = f; ctx.fillText(s, x, y); x += ctx.measureText(s).width; };
+  const draw = (s: string, f: string, y: number) => { ctx.font = f; parts.push({ text: s, x, y, font: f }); x += ctx.measureText(s).width; };
   for (const part of head.split(/(\[[^\]]*\])/)) {
     if (!part) continue;
     const start = pos; pos += part.length;
@@ -862,11 +976,35 @@ function drawValueLine(ctx: CanvasRenderingContext2D, text: string, at: Pt, boxe
     } else draw(part, font, at.y);
   }
   ctx.font = font;
-  if (tail) {
-    const w = ctx.measureText(tail).width;
-    ctx.fillText(tail, x + 3, at.y);
-    ctx.save(); ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1; ctx.strokeRect(x, at.y - 2, w + 6, size + 6); ctx.restore();
+  if (!tail) return { parts, end: x };
+  const number = parameterValueParts(tail);
+  const left = x;
+  x += 3;
+  let editor: ParameterEditor | undefined;
+  if (number) {
+    const [, value, suffix] = number, valueX = x, text = value.replace(/^[–−]/, '-');
+    const metrics = ctx.measureText(value);
+    if (draft === undefined) draw(tail, font, at.y);
+    else {
+      x += Math.max(metrics.width, ctx.measureText(draft).width);
+      if (suffix) draw(suffix, font, at.y);
+    }
+    const width = Math.max(metrics.width, ctx.measureText(draft ?? text).width) + 1;
+    // 输入框把文字垂直居中。按字体度量补偿画布的 top 基线，进入编辑时文字留在原处。
+    const paddingY = metrics.fontBoundingBoxDescent - metrics.fontBoundingBoxAscent - size - 1;
+    editor = { bounds: { x0: left, y0: at.y - 2, x1: x + 3, y1: at.y + size + 4 }, x: valueX, width, text, font, color: String(ctx.fillStyle), paddingY };
+  } else {
+    draw(tail, font, at.y);
   }
+  const box = editor?.bounds ?? { x0: left, y0: at.y - 2, x1: x + 3, y1: at.y + size + 4 };
+  return { parts, end: x, box, editor };
+}
+
+function paintValueLine(ctx: CanvasRenderingContext2D, line: ReturnType<typeof layoutValueLine>) {
+  ctx.save();
+  for (const p of line.parts) { ctx.font = p.font; ctx.fillText(p.text, p.x, p.y); }
+  if (line.box) { ctx.strokeStyle = ctx.fillStyle; ctx.lineWidth = 1; strokeBox(ctx, line.box); }
+  ctx.restore();
 }
 
 /** 文字里引用另一段文字时用它展开后的内容（0870 的“矩形DEFG的面积”引用的文字里还嵌着四个对象名）；嵌套深度有限，防止互相引用。 */
@@ -878,9 +1016,13 @@ function nestedText(page: Page, results: Results, ro: Obj): string {
   try { return embeddedText(page, results, ro).text; } finally { nestedDepth--; }
 }
 
+interface EmbeddedSpan { id: Id; start: number; end: number }
+interface EmbeddedBox { id: Id; rect: Rect }
+const embeddedLinkBounds = new WeakMap<Shape, EmbeddedBox[]>();
+
 /** 组合文本中的按钮仍是可操作对象；数值、标签在同一处展开，绘制和命中共用布局。 */
-export function embeddedText(page: Page, results: Results, o: Obj, values?: Extract<Shape, { k: 'box' }>['textValues']): { text: string; buttons: { id: Id; start: number; end: number }[]; runs?: TextRun[]; names?: { start: number; end: number }[] } {
-  if (o.def.k !== 'text') return { text: '', buttons: [] };
+export function embeddedText(page: Page, results: Results, o: Obj, values?: Extract<Shape, { k: 'box' }>['textValues']): { text: string; buttons: EmbeddedSpan[]; links: EmbeddedSpan[]; runs?: TextRun[]; names?: { start: number; end: number }[] } {
+  if (o.def.k !== 'text') return { text: '', buttons: [], links: [] };
   const def = o.def, inputRuns = def.runs?.map(r => r.text).join('') === def.text ? def.runs : undefined, outputRuns: TextRun[] = [];
   const appendRange = (start: number, finish: number) => {
     if (!inputRuns) return;
@@ -892,7 +1034,7 @@ export function embeddedText(page: Page, results: Results, o: Obj, values?: Extr
       if (offset >= finish) break;
     }
   };
-  let text = '', end = 0; const buttons: { id: Id; start: number; end: number }[] = [], names: { start: number; end: number }[] = [];
+  let text = '', end = 0; const buttons: EmbeddedSpan[] = [], links: EmbeddedSpan[] = [], names: { start: number; end: number }[] = [];
   for (const match of o.def.text.matchAll(TEXT_REF)) {
     appendRange(end, match.index);
     text += o.def.text.slice(end, match.index);
@@ -919,7 +1061,11 @@ export function embeddedText(page: Page, results: Results, o: Obj, values?: Extr
         return [...subscripted].map(ch => ch + '\u0305').join('');
       }).join('');
     }
-    if (ro?.def.k === 'button') buttons.push({ id: ro.id, start: text.length, end: text.length + value.length });
+    if (ro && value) {
+      const span = { id: ro.id, start: text.length, end: text.length + value.length };
+      if (ro.def.k === 'button') buttons.push(span);
+      else links.push(span);
+    }
     // 嵌入的对象名（点、线、多边形的标签，线段的两端点名）按“数学标签用斜体”画斜体（原版 0981 的“A、B两点”、0870 的“矩形DEFG”）
     const isName = !!value && ro?.def.k !== 'button' && ro?.def.k !== 'text' && (match[2] === 'A' || (!match[2] && ((ro?.label !== undefined && value === ro.label) || (ro?.def.k === 'seg' && ro.label === undefined))));
     if (isName) names.push({ start: text.length, end: text.length + value.length });
@@ -927,17 +1073,18 @@ export function embeddedText(page: Page, results: Results, o: Obj, values?: Extr
     text += value; end = match.index + match[0].length;
   }
   appendRange(end, o.def.text.length);
-  return { text: text + o.def.text.slice(end), buttons, ...(names.length ? { names } : {}), ...(inputRuns ? { runs: normalizeRuns(outputRuns) } : {}) };
+  return { text: text + o.def.text.slice(end), buttons, links, ...(names.length ? { names } : {}), ...(inputRuns ? { runs: normalizeRuns(outputRuns) } : {}) };
 }
-function embeddedButtonBoxes(ctx: CanvasRenderingContext2D, o: Obj, b: Rect, layout: ReturnType<typeof embeddedText>): { id: Id; rect: Rect }[] {
-  if (o.def.k !== 'text' || !layout.buttons.length) return [];
-  const f = o.def.font, boxes: { id: Id; rect: Rect }[] = [];
+function embeddedBoxes(ctx: CanvasRenderingContext2D, o: Obj, b: Rect, layout: ReturnType<typeof embeddedText>, spans: EmbeddedSpan[]): EmbeddedBox[] {
+  if (o.def.k !== 'text' || !spans.length) return [];
+  const f = o.def.font, boxes: EmbeddedBox[] = [];
   const rows: { width: number; size: number; name: string; index: number }[][] = [[]]; let index = 0;
   ctx.save();
   for (const run of layout.runs ?? [{ text: layout.text, font: f }]) for (const ch of run.text) {
     if (ch === '\n') { rows.push([]); index += ch.length; continue; }
     const rf = run.font;
-    ctx.font = richFont(rf, ch);
+    const inName = MATH_ITALIC && layout.names?.some(n => index >= n.start && index < n.end);
+    ctx.font = richFont(inName ? { ...rf, italic: true } : rf, ch);
     rows[rows.length - 1].push({ width: ctx.measureText(ch).width, size: rf.size, name: rf.name, index });
     index += ch.length;
   }
@@ -945,9 +1092,9 @@ function embeddedButtonBoxes(ctx: CanvasRenderingContext2D, o: Obj, b: Rect, lay
   for (const row of rows) {
     let x = b.x0 + 3;
     for (const cell of row) {
-      const ref = layout.buttons.find(r => cell.index >= r.start && cell.index < r.end), last = boxes.at(-1);
+      const ref = spans.find(r => cell.index >= r.start && cell.index < r.end), last = boxes.at(-1);
       if (ref) {
-        if (last?.id === ref.id && last.rect.y0 === y) { last.rect.x1 = x + cell.width; last.rect.y1 = Math.max(last.rect.y1, y + cell.size * 1.2); }
+        if (last?.id === ref.id && last.rect.y0 === y && last.rect.x1 === x) { last.rect.x1 = x + cell.width; last.rect.y1 = Math.max(last.rect.y1, y + cell.size * 1.2); }
         else boxes.push({ id: ref.id, rect: { x0: x, y0: y, x1: x + cell.width, y1: y + cell.size * 1.2 } });
       }
       x += cell.width;
@@ -958,8 +1105,13 @@ function embeddedButtonBoxes(ctx: CanvasRenderingContext2D, o: Obj, b: Rect, lay
 }
 export function embeddedButtonAt(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, p: Pt): Obj | undefined {
   const b = boxOf(o, results.get(o.id)?.shape); if (!b) return undefined;
-  const hit = embeddedButtonBoxes(ctx, o, b, embeddedText(page, results, o)).find(x => p.x >= x.rect.x0 && p.x <= x.rect.x1 && p.y >= x.rect.y0 && p.y <= x.rect.y1);
+  const layout = embeddedText(page, results, o);
+  const hit = embeddedBoxes(ctx, o, b, layout, layout.buttons).find(x => p.x >= x.rect.x0 && p.x <= x.rect.x1 && p.y >= x.rect.y0 && p.y <= x.rect.y1);
   return hit ? byId(page, hit.id) : undefined;
+}
+
+export function embeddedLinkAt(s: Shape | undefined, p: Pt) {
+  return s && embeddedLinkBounds.get(s)?.find(x => p.x >= x.rect.x0 && p.x <= x.rect.x1 && p.y >= x.rect.y0 && p.y <= x.rect.y1);
 }
 
 /** 文字对象的画布字体。字体链经过 fontStack，中文回退到宋体（原版 GDI 的字体链接）；此前直接回退到雅黑，1430、0746 画成了黑体。
@@ -1041,12 +1193,14 @@ export function wrap(ctx: CanvasRenderingContext2D, text: string, width: number)
 }
 
 const tableWidthCache = new WeakMap<object, { key: string; widths: number[] }>();
-function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, s: Extract<Shape, { k: 'table' }>, sources: (Obj | undefined)[], at: Pt, selected: boolean) {
+function tableLayout(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, s: Extract<Shape, { k: 'table' }>) {
+  const sources = o.def.k === 'table' || o.def.k === 'itertable' ? o.def.cols.map(id => byId(page, id)) : [];
+  if (o.def.k === 'itertable') sources.unshift(undefined);
   // 原版 0325 截图实测：黑色 1 像素外框，表头高 22、数据行高 20，行间和列间是 50% 灰的 1 像素线；
   // 列宽 = 该列最宽文字 + 约 10 像素；文字居中；无法读成数的单元（原版画的无穷大符号）显示 ∞。
   const size = o.font?.size ?? 14, scale = Math.max(1, size / 14), rowH = o.def.k === 'itertable' ? Math.max(20, size + 8) : 20 * scale;
   ctx.save();
-  ctx.font = objectFont(o, 'table'); ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
+  ctx.font = objectFont(o, 'table');
   const cols = Math.max(1, s.cols.length);
   const nameOf = (id: Id) => { const source = byId(page, id); return source ? measureName(page, results, source) : '?'; };
   const options = { font: ctx.font, size: Number(/([\d.]+)px/.exec(ctx.font)?.[1]) || 14, nameOf, varName: 'x', italicVars: MATH_ITALIC };
@@ -1071,7 +1225,7 @@ function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, 
   const cell = (v: TableCell, i: number) => formatTableCell(v, value => Number.isNaN(Number(value)) ? '∞'
     : (i === 0 && s.intFirst ? String(value) : formatPlain(Number(value))).replace('-', '−'));
   // 列宽只与内容、字体和表头有关：同一份结果（s.rows 是同一个数组）重绘时不再逐格量字。
-  const key = `${ctx.font}|${JSON.stringify(labels)}|${headers.map(h => h?.w ?? 0).join(',')}|${scale}`;
+  const key = `${ctx.font}|${JSON.stringify(labels)}|${headers.map(h => h?.w ?? 0).join(',')}|${scale}|${numDisplay.otherPrec}`;
   let cache = tableWidthCache.get(s.rows);
   if (!cache || cache.key !== key) {
     cache = { key, widths: Array.from({ length: cols }, (_, i) => {
@@ -1083,6 +1237,19 @@ function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, 
   }
   const widths = cache.widths;
   const totalW = widths.reduce((a, b) => a + b, 0), totalH = headH + rowH * s.rows.length;
+  ctx.restore();
+  return { cols, labels, headers, headH, rowH, cell, widths, totalW, totalH };
+}
+
+export function measureTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, s: Extract<Shape, { k: 'table' }>): { w: number; h: number } {
+  const { totalW, totalH } = tableLayout(ctx, page, results, o, s);
+  return { w: totalW, h: totalH };
+}
+
+function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, s: Extract<Shape, { k: 'table' }>, at: Pt, selected: boolean) {
+  const { cols, labels, headers, headH, rowH, cell, widths, totalW, totalH } = tableLayout(ctx, page, results, o, s);
+  ctx.save();
+  ctx.font = objectFont(o, 'table'); ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
   tableSizes.set(s, { w: totalW, h: totalH });
   // 只画落在当前视口内的行（超长表格不必每帧画出全部行）。
   const view = currentView;

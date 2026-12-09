@@ -42,7 +42,7 @@ const log = (m: string) => { if (process.env.PERF_DEBUG) console.error(`[${(perf
 async function run(file: string) {
   let browser: Awaited<ReturnType<typeof chromium.connectOverCDP>> | undefined;
   const port = 9500 + Math.floor(Math.random() * 400);
-  const child = spawn(exe, [file], { stdio: 'ignore', env: { ...process.env, NEW_GSP_TEST_RECOVERY_DIR: join(dir, 'recovery'), WEBVIEW2_USER_DATA_FOLDER: join(dir, 'profile'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` } });
+  const child = spawn(exe, [file], { stdio: 'ignore', env: { ...process.env, NEW_GSP_TEST_UI: '1', NEW_GSP_TEST_RECOVERY_DIR: join(dir, 'recovery'), WEBVIEW2_USER_DATA_FOLDER: join(dir, 'profile'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` } });
   try {
     for (let i = 0; i < 80 && !browser; i++) { try { browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`); } catch { await new Promise(r => setTimeout(r, 500)); } }
     if (!browser) throw Error('连接失败');

@@ -149,6 +149,7 @@ export function drawMathLine(ctx: CanvasRenderingContext2D, parts: (string | Mat
 // ---------- 富文本结构树（文本对象里的分数、上下标、根号） ----------
 import type { RichNode } from '../gsp/richtext';
 import type { FontSpec } from '../core/model';
+import type { Rect } from '../core/hit';
 /** 原版课件常用的 GB2312 字体名在新系统里没有同名字体：回退到同款的 Windows 字体（楷体→KaiTi、仿宋→FangSong、黑体→SimHei）。 */
 const FONT_ALIAS: Record<string, string[]> = { '楷体_GB2312': ['KaiTi', '楷体'], '楷体': ['KaiTi'], '仿宋_GB2312': ['FangSong', '仿宋'], '仿宋': ['FangSong'], '黑体': ['SimHei'], '宋体': ['SimSun'], '隶书': ['LiSu'], '幼圆': ['YouYuan'] };
 export const fontStack = (name: string) => [name, ...(FONT_ALIAS[name] ?? []), 'SimSun', 'Microsoft YaHei'].map(n => `'${n}'`).join(',') + ',sans-serif';
@@ -156,17 +157,43 @@ const css = (f: FontSpec, size: number) => `${f.italic ? 'italic ' : ''}${f.bold
 function colored(b: MathBox, color: string): MathBox { return { ...b, draw(c, x, base) { c.save(); c.fillStyle = color; c.strokeStyle = color; b.draw(c, x, base); c.restore(); } }; }
 const firstFont = (n: RichNode): FontSpec | undefined => n.t === 'run' || n.t === 'ref' || n.t === 'paren' ? n.font : n.t === 'row' || n.t === 'col' ? n.items.map(firstFont).find(Boolean) : n.t === 'frac' ? firstFont(n.num) : n.t === 'root' ? firstFont(n.body) : firstFont(n.base);
 
-/** 排出结构树；scale 是相对字号（上下标缩小）。refText 给出插入对象的显示文字。 */
-export function layoutRich(ctx: CanvasRenderingContext2D, n: RichNode, refText: (index: number, mode?: 'A' | 'D') => string, fallback: FontSpec, scale = 1): MathBox {
+function richRun(ctx: CanvasRenderingContext2D, content: string, font: FontSpec, scale: number): MathBox {
+  const size = font.size * scale, box = name(ctx, content, css(font, size), size);
+  const run = font.underline ? {
+    ...box,
+    draw(c: CanvasRenderingContext2D, x: number, base: number) {
+      box.draw(c, x, base);
+      c.fillRect(x, Math.round(base + size * 0.2), box.w, Math.max(1, Math.round(size / 16)));
+    },
+  } : box;
+  return colored(run, font.color);
+}
+
+/** 原版 18px 的富文本普通行基线间距：Times New Roman 20、Arial 21、宋体 18。 */
+function paragraphGap(font: FontSpec, size: number): number {
+  if (/^(?:宋体|SimSun|黑体|SimHei)$/i.test(font.name)) return 0;
+  if (font.name === 'Arial') return 3;
+  return Math.round(size * 0.11);
+}
+
+/** 排出结构树，顶层纵排是文本段落，公式内的纵排有独立行距。 */
+export function layoutRich(ctx: CanvasRenderingContext2D, n: RichNode, refText: (index: number, mode?: 'A' | 'D') => string, fallback: FontSpec, scale = 1, paragraph = true, onRef?: (index: number, bounds: Rect) => void): MathBox {
   fenceCtx = ctx;
-  const L = (x: RichNode, s = scale) => layoutRich(ctx, x, refText, fallback, s);
+  const L = (x: RichNode, s = scale) => layoutRich(ctx, x, refText, fallback, s, false, onRef);
   const f = firstFont(n) ?? fallback, size = f.size * scale;
   switch (n.t) {
-    case 'run': return colored(name(ctx, n.text, css(n.font, n.font.size * scale), n.font.size * scale), n.font.color);
-    case 'ref': return colored(name(ctx, refText(n.index, n.mode), css(n.font, n.font.size * scale), n.font.size * scale), n.font.color);
+    case 'run': return richRun(ctx, n.text, n.font, scale);
+    case 'ref': {
+      const run = richRun(ctx, refText(n.index, n.mode), n.font, scale);
+      if (!onRef || run.w <= 0) return run;
+      return { ...run, draw(c, x, base) {
+        onRef(n.index, { x0: x, y0: base - run.asc, x1: x + run.w, y1: base + run.desc });
+        run.draw(c, x, base);
+      } };
+    }
     case 'row': return row(n.items.map(x => L(x)));
     case 'col': {
-      const lines = n.items.map(x => L(x)), gap = size * 0.3;
+      const lines = n.items.map(x => L(x)), gap = paragraph ? paragraphGap(f, size) : size * 0.3;
       if (!lines.length) return row([]);
       const total = lines.reduce((a, b, i) => a + b.asc + b.desc + (i ? gap : 0), 0);
       return {

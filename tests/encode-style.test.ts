@@ -3,6 +3,29 @@ import { decodeGsp, encodeGsp } from '../src/gsp/codec';
 import { compareContent } from '../src/gsp/semantic';
 import { createSystem } from '../src/core/construct';
 import { Store } from '../src/core/store';
+import { readRecords } from '../src/gsp/records';
+
+it('文字继承 2008 所指样式的颜色，缺少可用样式时采用对象头颜色', () => {
+  const st = new Store();
+  st.add({ k: 'text', text: '标题', at: { x: 20, y: 20 }, w: 100, h: 30,
+    font: { name: 'Times New Roman', size: 18, bold: false, italic: false, underline: false, color: '#000000' } });
+  const encoded = encodeGsp(st.doc);
+  const records = readRecords(encoded).records;
+  const header = records.find(r => r.tag === 2000)!;
+  const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+  const styleRef = records.find(r => r.tag === 2008)!;
+  const styleIndex = view.getUint16(styleRef.offset + 8, true);
+  const styleStart = records.filter(r => r.tag === 1203)[styleIndex].offset + 8;
+  view.setUint16(styleStart + 2, 18, true);
+  view.setUint16(styleStart + 14, 256, true);
+  view.setUint16(styleStart + 16, 1, true);
+  view.setUint16(styleStart + 18, 1, true);
+  encoded.set([0, 0, 255], header.offset + 8 + 12);
+  const decode = () => decodeGsp(encoded).doc.pages[0].objects[0].def;
+  expect(decode()).toMatchObject({ k: 'text', font: { color: '#ff0000' } });
+  view.setUint16(styleStart + 2, 0, true);
+  expect(decode()).toMatchObject({ k: 'text', font: { color: '#0000ff' } });
+});
 
 /** 重新编码后再读回，对象的名字、颜色、线型、隐藏状态这些样式信息不能丢（全库强制重编码审计里数量最多的几类差异）。 */
 describe('重编码保留对象样式和名字', () => {

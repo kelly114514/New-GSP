@@ -2,7 +2,8 @@
  * npx tsx tools/desktop-save-smoke.ts <release.exe> [--shell]
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { chromium } from '@playwright/test';
@@ -16,6 +17,7 @@ const ngsp = join(dir, '中文启动.NGSP'), gsp = join(dir, '保留元数据.gs
 const doc = newDoc('桌面保存');
 const def = { k: 'free', x: 100, y: 100 } as const;
 doc.pages[0].objects.push({ id: 1, def, style: defaultStyle(def), hidden: false, label: 'A', labelShown: true });
+doc.pages[0].nextId = 2;
 writeFileSync(ngsp, encodeNgsp(doc));
 const plain = encodeGsp(doc), record = new Uint8Array(12), rv = new DataView(record.buffer);
 rv.setUint32(0, 4, true); rv.setUint32(4, 9008, true); rv.setUint32(8, 42, true);
@@ -26,7 +28,7 @@ const checks: string[] = [];
 function check(name: string, ok: boolean) { if (!ok) throw Error(name); checks.push(name); console.log('通过：', name); }
 
 function launch(file: string, profile: string) {
-  const env = { ...process.env, NEW_GSP_TEST_RECOVERY_DIR: join(dir, `recovery-${profile}`),
+  const env = { ...process.env, NEW_GSP_TEST_UI: '1', NEW_GSP_TEST_RECOVERY_DIR: join(dir, `recovery-${profile}`),
     WEBVIEW2_USER_DATA_FOLDER: join(dir, `profile-${profile}`), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` };
   if (!shell) return spawn(exe, [file], { windowsHide: true, stdio: 'ignore', env });
   // 使用 Windows 的默认文件关联。测试安装器先确认两种扩展名均指向它的临时注册项。
@@ -76,8 +78,37 @@ try {
     await page.waitForFunction(() => (window as any).__app?.active?.path?.endsWith('.NGSP'), undefined, { timeout: 20000 });
     check(shell ? 'Windows 文件关联打开中文 .NGSP' : '中文 .NGSP 启动参数打开且名称不带扩展名', await page.evaluate(() => (window as any).__app.active.store.doc.name === '中文启动'));
     check('真实 Tauri / 隔离恢复目录', await page.evaluate(async () => !!(window as any).__TAURI_INTERNALS__ && (await (window as any).__TAURI_INTERNALS__.invoke('recovery_list')).length === 0));
+    check('同一路径及大小写变体复用已编辑的窗口', await page.evaluate(async file => {
+      const app = (window as any).__app, original = app.active;
+      original.store.run('新增点', () => original.store.add({ k: 'free', x: 200, y: 100 }));
+      await Promise.all([app.openFile(file), app.openFile(file.toUpperCase())]);
+      return app.docs.length === 1 && app.active === original && original.store.dirty && original.store.page.objects.length === 2;
+    }, ngsp));
+    const outside = structuredClone(doc);
+    outside.pages[0].objects[0].def = { k: 'free', x: 300, y: 100 };
+    const outsideBytes = Buffer.from(encodeNgsp(outside));
+    writeFileSync(ngsp, outsideBytes);
+    const refused = await page.evaluate(async () => {
+      const app = (window as any).__app;
+      return !(await app.save(app.active, false)) && app.active.store.dirty;
+    });
+    check('外部修改后的课件禁止覆盖，窗口仍有未保存标记', refused && outsideBytes.equals(readFileSync(ngsp)) &&
+      (await page.getByRole('dialog').innerText()).includes('磁盘上的课件已更改'));
+    await page.getByRole('dialog').getByRole('button', { name: '确定', exact: true }).click();
     await page.evaluate(async file => { await (window as any).__app.openFile(file); }, gsp);
     check('未修改原版格式原样保存', await page.evaluate(() => { const a = (window as any).__app; return a.save(a.active, false); }) && original.equals(readFileSync(gsp)));
+    const saveAsRefused = await page.evaluate(async file => {
+      const app = (window as any).__app, original = app.active;
+      app.newDocument(); const draft = app.active;
+      draft.store.run('新增点', () => draft.store.add({ k: 'free', x: 400, y: 100 }));
+      // 预置文件选择器返回的目标，复验通用保存路径的占用校验。
+      draft.path = file;
+      try { return !(await app.save(draft, false)) && draft.store.dirty; }
+      finally { app.focusDoc(original); }
+    }, gsp);
+    check('目标路径已在另一个窗口打开时拒绝覆盖', saveAsRefused && original.equals(readFileSync(gsp)) &&
+      (await page.getByRole('dialog').innerText()).includes('另一个窗口'));
+    await page.getByRole('dialog').getByRole('button', { name: '确定', exact: true }).click();
     await page.evaluate(() => { const st = (window as any).__app.active.store; st.run('拖动自由点', () => st.moveFree(1, 140, 160)); });
     check('拖动自由点保留源格式写回', await page.evaluate(() => { const a = (window as any).__app; return a.save(a.active, false); }));
     const stable = readFileSync(gsp);
@@ -100,5 +131,7 @@ try {
   // 只清理本脚本 mkdtemp 创建的目录，验证绝对路径在系统临时目录内。
   if (!resolve(dir).startsWith(resolve(tmpdir()) + sep)) throw Error('拒绝清理临时目录之外的路径');
   // Windows 的 WebView2 子进程可能在主程序退出后仍短暂持有配置目录。
-  rmSync(dir, { recursive: true, force: true, maxRetries: 60, retryDelay: 500 });
+  await rm(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 }).catch(error => {
+    console.error('Windows 暂时占用测试目录：', dir, String(error));
+  });
 }

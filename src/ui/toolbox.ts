@@ -88,6 +88,14 @@ export class Toolbox {
     for (const g of this.groups) { if (g.tools.includes(t)) g.current = t; (this.buttons.get(g.id) as unknown as { render: () => void }).render(); }
   }
 
+  cycle(direction: number): boolean {
+    const group = this.groups.find(g => g.tools.length > 1 && g.tools.includes(this.current));
+    if (!group) return false;
+    const { tools } = group, index = tools.indexOf(this.current);
+    this.app.setTool(tools[(index + direction + tools.length) % tools.length]);
+    return true;
+  }
+
   private openFlyout(g: Group, anchor: HTMLElement) {
     this.closeFlyout();
     const fly = document.createElement('div'); fly.className = 'flyout';

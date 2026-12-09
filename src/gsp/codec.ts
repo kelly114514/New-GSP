@@ -7,7 +7,7 @@ import { ANIMATION_SPEED_FIELDS, animationSpeedFromFile, originalAnimationOption
 import { fontRecord, originalFontName } from './fonts';
 import { compareContent, describeDifference, sourceSnapshot } from './semantic';
 import { type FuncForm, DEFAULT_DISPLAY, TEXT_CATS, TEXT_DEFAULTS, TEXT_REF, VALUE_DISPLAYS, baseGeometryDef, defaultValueDisplay, formatTableCell, type DisplayPrefs, type TextStyle, newDoc, emptyPage, defaultStyle, parentsOf, isArcDef, isCircleDef, isPointDef, isStraightDef, pageAutoSnap, pageDisplay, type Def, type Doc, type EmbeddedTool, type Id, type LabelFamily, type Obj, type Page, type Style, type TableCell, type TableTextCell } from '../core/model';
-import { CM, cmToPx, evalExpr, type Expr } from '../core/expr';
+import { CM, cmToPx, evalExpr, EXPR_PRECEDENCE, type Expr } from '../core/expr';
 import { BISECTOR_PARAMETER_SCALE, evaluatePage, evaluateTargets, polygonEdgeAt, tableCellOf, type Results } from '../core/engine';
 import { imageBox, imageCorners, type Affine } from '../core/image';
 import { isExternalActionUrl, legacyHelpTopic } from '../core/link';
@@ -148,7 +148,6 @@ function textRec2307(o: Obj, decimals: number): Uint8Array {
 // ---- 表达式/参数记录（2311）：令牌流。数字 0-9、小数点 0x0a、( 0x0b、) 0x0c、x 0x0f；+ - * / ^ 为 0x1000..0x1004；引用第 i 个父对象为 0x6000+i；度/厘米单位 0x0101/0x0201 ----
 const OPS = { '+': 0x1000, '-': 0x1001, '*': 0x1002, '/': 0x1003, '^': 0x1004 } as const;
 const OPS_BY_TOKEN = new Map<number, keyof typeof OPS>(Object.entries(OPS).map(([k, v]) => [v, k as keyof typeof OPS]));
-const PRECEDENCE: Record<string, number> = { '+': 1, '-': 1, '*': 2, '/': 2, '^': 4 };
 /** 函数令牌 0x2000+n，后面是自变量，以 ) 结束（原版真实鼠标采集 + 画板截图核对数值得出）。 */
 const FN_NAMES = ['sin', 'cos', 'tan', 'arcsin', 'arccos', 'arctan', 'abs', 'sqrt', 'ln', 'log', 'sgn', 'round', 'trunc'] as const;
 const UNIT_TOKEN = { angle: 0x0101, distance: 0x0201 } as const;
@@ -182,9 +181,9 @@ function exprTokens(e: Expr, refIndex: (id: Id) => number, out: number[] = [], p
     case 'ref': out.push(0x6000 + refIndex(e.id)); return out;
     case 'neg': { const wrap = parent >= 4; if (wrap) out.push(0x0b); out.push(0x1001); exprTokens(e.a, refIndex, out, 3); if (wrap) out.push(0x0c); return out; }   // (−1)^x 的负号要加括号，否则读回来成了 −(1^x)
     case 'bin': {
-      const p = PRECEDENCE[e.op], wrap = p < parent;
+      const p = EXPR_PRECEDENCE[e.op], wrap = p < parent, power = e.op === '^';
       if (wrap) out.push(0x0b);
-      exprTokens(e.a, refIndex, out, p); out.push(OPS[e.op]); exprTokens(e.b, refIndex, out, p + (e.op === '^' ? 0 : 1));
+      exprTokens(e.a, refIndex, out, power ? p + 1 : p); out.push(OPS[e.op]); exprTokens(e.b, refIndex, out, power ? p : p + 1);
       if (wrap) out.push(0x0c);
       return out;
     }
@@ -1464,8 +1463,9 @@ const DEFAULT_TEXT_FONT = 'Times New Roman';
 const DEFAULT_FONT_SPECS = new WeakSet<object>();
 function textFont(markup: string, fonts: string[], parent?: import('../core/model').FontSpec, color?: string): import('../core/model').FontSpec {
   const f = { ...(parent ?? { name: DEFAULT_TEXT_FONT, size: 16, bold: false, italic: false, underline: false, color: '#000000' }) };
-  // 文字颜色缺省取对象头的颜色（自定义 绕轴转.gsp 的说明文字没有颜色标记，原版画成红色），标记里的 R/G/L 再覆盖
-  if (color) f.color = color;
+  // 先用 2008 引用的样式表，缺少该样式时用对象头颜色。分段标记的 R/G/L 可覆盖继承的颜色。
+  // 金华题在原版分别替换 1203 和 2000 的颜色后，题头只随 1203 变色。
+  if (!parent && color) f.color = color;
   const m = /^<S([^<>]*)</.exec(markup); if (!m) { if (!parent) DEFAULT_FONT_SPECS.add(f); return f; }
   let rgb: [number, number, number] | undefined;
   for (const a of m[1].matchAll(/([#PWSURGL])([0-9A-F]*)/g)) {

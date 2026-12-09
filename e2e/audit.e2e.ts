@@ -54,6 +54,46 @@ test('菜单键盘：Alt+N 第一项高亮，方向键移动，回车执行；�
   await expect(page.locator('.top.open')).toHaveCount(0);
 });
 
+test('持续按 Alt 时，变换菜单优先接收 D 和 R；无匹配字母仍可切换顶层', async ({ page }) => {
+  await threePts(page);
+  await select(page, [1]);
+  const top = page.locator('.top.open .toplabel');
+  const dialog = page.locator('.dlg-title');
+
+  await page.keyboard.down('Alt');
+  try {
+    await page.keyboard.press('t');
+    await expect(top).toHaveText('变换(T)');
+    await page.keyboard.press('d');
+    await expect(dialog).toHaveText('缩放');
+  } finally { await page.keyboard.up('Alt'); }
+  await page.keyboard.press('Escape');
+
+  await page.keyboard.press('Alt+t');
+  await page.keyboard.press('Alt+r');
+  await expect(dialog).toHaveText('旋转');
+  await page.keyboard.press('Escape');
+
+  await page.keyboard.press('Alt+d');
+  await expect(top).toHaveText('显示(D)');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Alt+t');
+  await page.keyboard.press('Alt+g');
+  await expect(top).toHaveText('绘图(G)');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Alt+n');
+  await expect(top).toHaveText('数据(N)');
+  await page.keyboard.press('Alt+w');
+  await expect(dialog).toHaveText('新建参数');
+  await page.keyboard.press('Escape');
+
+  await select(page, []);
+  await page.keyboard.press('Alt+t');
+  await page.keyboard.press('Alt+d');
+  await expect(top).toHaveText('变换(T)');
+  await expect(dialog).toHaveCount(0);
+});
+
 test('右键菜单：访问字母和方向键；标签命令带省略号', async ({ page }) => {
   await setTool(page, 'circle'); await dragTo(page, [200, 200], [300, 200]); await setTool(page, 'move'); await select(page, []);
   const q = await canvasXY(page, 300, 200); await page.mouse.click(q.x - 100 - 70.7, q.y - 70.7, { button: 'right' }).catch(() => undefined);
@@ -503,7 +543,9 @@ test('文档窗口有滚动条且可用；状态栏显示选择数量，空白�
   await expect(page).toHaveTitle(/未命名1.*新版/);
   await expect(page.locator('.docwin.active .sbv')).toBeVisible(); await expect(page.locator('.docwin.active .sbh')).toBeVisible();
   await threePts(page);
-  await select(page, [1, 2]); await expect(page.locator('#status')).toHaveText('2 点');
+  await select(page, [1, 2]);
+  await page.locator('#menubar').hover();
+  await expect(page.locator('#status')).toHaveText('2 点');
   await setTool(page, 'segment'); await select(page, []);
   await expect(page.locator('#status')).not.toHaveText('');
   await page.evaluate(() => { const v = window.__app.active; v.store.run('t', () => v.store.moveFree(1, 100, 2400)); });

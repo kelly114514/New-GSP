@@ -1,5 +1,6 @@
 /** 参数颜色变换：分量归一化、灰度、RGB、HSV 和单参数光谱。 */
-import type { Def } from './model';
+import type { Results } from './engine';
+import type { Def, Obj } from './model';
 type Coloring = Extract<Def, { k: 'colorize' }>;
 export function parameterColor(d: Coloring, values: number[]): string | undefined {
   if (!values.every(Number.isFinite) || d.to === d.from) return undefined;
@@ -26,4 +27,20 @@ export function parameterColor(d: Coloring, values: number[]): string | undefine
       : w < 6450 ? [rise((6450 - w) / 1350), rise((w - 5100) / 1350), 0] : [1, 0, 0];
   }
   return `#${rgb.map(n => Math.max(0, Math.min(255, Math.round(n * 255))).toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** 对象显示用的颜色，优先取求值时计算的着色。 */
+export function objectColor(o: Obj, results: Results): string {
+  const computed = results.get(o.id)?.color;
+  if (computed) return computed;
+  const cb = o.colorBy;
+  if (!cb) return o.style.color;
+  const s = results.get(cb.param)?.shape;
+  if (s?.k !== 'num' || cb.to === cb.from) return o.style.color;
+  let u = (s.q.v - cb.from) / (cb.to - cb.from);
+  if (cb.cycle === 'none') u = Math.min(1, Math.max(0, u));
+  else if (cb.cycle === 'one') u -= Math.floor(u);
+  else { const w = ((u % 2) + 2) % 2; u = w <= 1 ? w : 2 - w; }
+  if (cb.mode === 'gray') { const g = Math.round(u * 255); return `rgb(${g},${g},${g})`; }
+  return `hsl(${Math.round(u * 300)},85%,45%)`;
 }

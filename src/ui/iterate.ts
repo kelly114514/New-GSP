@@ -1,10 +1,8 @@
 /** 迭代面板：不挡住画板，在画板里单击对象来给每个原象指定初象；“显示”“结构”两个弹出菜单。 */
 import type { App } from '../app';
 import { ITER_MAX_DEPTH } from '../core/engine';
-import { classOf } from '../core/construct';
 import { constructIteration, isNumericObj, iterationTargets, tableColumns } from '../core/iterate';
 import type { Id, Obj } from '../core/model';
-import { hitAll } from '../core/hit';
 import { h } from './dialogs';
 import type { DocView } from './docview';
 import { typeName } from './render';
@@ -17,58 +15,56 @@ export class IterPanel {
   private cur = 0;
   private depth = 3;
   private finalOnly = false;
-  private nonPoint: boolean;
+  private nonPoint = false;
   private nonPointTouched = false;
   private random = false;
   /** 生成迭代数据表：有数值原象时默认勾选（原版采集：结构菜单里该项默认带勾）。 */
   private table = true;
-  private readonly box: HTMLElement;
   private readonly rows = h('div', { class: 'iter-rows' });
   private readonly depthText = h('div', { class: 'iter-depth' });
   private readonly mapBar = h('div', { class: 'iter-mapbar' });
-  private readonly go = h('button', { class: 'primary' }, '迭代') as HTMLButtonElement;
+  private go?: HTMLButtonElement;
   private popup?: HTMLElement;
-  private done?: () => void;
 
   constructor(private app: App, private view: DocView, pre: Obj[], private depthParam?: Obj) {
     this.pre = pre;
     this.maps = [pre.map(() => undefined)];
-    this.nonPoint = false;
+  }
+
+  /** 打开面板，按当前空位决定哪些画板对象可以拾取。 */
+  async open(): Promise<void> {
     const showBtn = h('button', { class: 'iter-pop', onclick: (e: Event) => this.openMenu(e.currentTarget as HTMLElement, this.displayMenu()) }, '显示(D) ▾');
     const structBtn = h('button', { class: 'iter-pop', onclick: (e: Event) => this.openMenu(e.currentTarget as HTMLElement, this.structureMenu()) }, '结构(S) ▾');
-    const cancel = h('button', { onclick: () => this.close() }, '取消');
-    this.go.onclick = () => this.iterate();
-    this.box = h('div', { class: 'iterpanel', role: 'dialog' },
-      h('div', { class: 'dlg-title' }, depthParam ? '深度迭代' : '迭代'),
-      h('div', { class: 'dlg-body' },
-        h('div', { class: 'iter-head' }, h('span', {}, '原象'), h('span', {}, '到'), h('span', {}, '初象')),
-        this.mapBar, this.rows,
-        h('div', { class: 'iter-hint' }, '在画板里单击对象，依次给每个原象指定初象。'),
-        this.depthText,
-        h('div', { class: 'row' }, showBtn, structBtn)),
-      h('div', { class: 'dlg-btns' }, cancel, this.go));
-  }
-
-  /** 打开面板；面板关闭（迭代或取消）时 resolve。 */
-  open(): Promise<void> {
-    return new Promise(resolve => {
-      this.done = resolve;
-      this.view.pickHook = p => this.pick(p);
-      document.addEventListener('keydown', this.onKey, true);
-      document.addEventListener('pointerdown', this.onOutside, true);
-      document.body.append(this.box);
-      this.refresh();
+    const body = h('div', {},
+      h('div', { class: 'iter-head' }, h('span', {}, '原象'), h('span', {}, '到'), h('span', {}, '初象')),
+      this.mapBar, this.rows,
+      h('div', { class: 'iter-hint' }, '在画板里单击对象，依次给每个原象指定初象。'),
+      this.depthText,
+      h('div', { class: 'row' }, showBtn, structBtn));
+    document.addEventListener('pointerdown', this.onOutside, true);
+    const made = await this.app.dlg.modal<Id[]>(this.depthParam ? '深度迭代' : '迭代', body, () => this.iterate(), '迭代', {
+      className: 'iterpanel', noHelp: true,
+      okRef: ok => { this.go = ok; this.refresh(); },
+      onKey: e => this.onKey(e),
+      onClose: () => {
+        this.closePopup();
+        document.removeEventListener('pointerdown', this.onOutside, true);
+      },
+      canvasPick: {
+        view: this.view, classes: ['point', 'measure'],
+        active: () => this.pre[this.activeSlot()]?.id,
+        accepts: (o, shape) => {
+          const want = this.pre[this.activeSlot()];
+          return !!want && (isNumericObj(want) ? shape.k === 'num' && isNumericObj(o) : shape.k === 'pt');
+        },
+        select: o => {
+          this.maps[this.cur][this.activeSlot()] = o.id;
+          this.syncDefaultStructure();
+          this.refresh();
+        },
+      },
     });
-  }
-
-  private close() {
-    this.closePopup();
-    document.removeEventListener('keydown', this.onKey, true);
-    document.removeEventListener('pointerdown', this.onOutside, true);
-    this.view.pickHook = undefined;
-    this.box.remove();
-    this.view.invalidate();
-    this.done?.();
+    if (made?.length) this.view.setSel(made);
   }
 
   private label(o: Obj | undefined, id?: Id): string {
@@ -93,7 +89,8 @@ export class IterPanel {
       h('button', { onclick: () => { this.cur = (this.cur + 1) % this.maps.length; this.refresh(); } }, '▶'),
     ] : []));
     this.depthText.textContent = this.depthParam ? `迭代次数取自参数 ${this.depthParam.label ?? '参数'}，当前 ${this.paramDepth()}。` : `迭代次数：${this.depth}。`;
-    this.go.disabled = !this.complete();
+    if (this.go) this.go.disabled = !this.complete();
+    this.view.invalidate();
   }
 
   private paramDepth(): number {
@@ -101,33 +98,17 @@ export class IterPanel {
     return s?.k === 'num' && Number.isFinite(s.q.v) ? Math.round(s.q.v) : 0;
   }
 
-  /** 画板里的一次单击：选作当前空位的初象（点对点、数值对数值）。 */
-  private pick(p: { x: number; y: number }): boolean {
-    this.closePopup();
-    const slot = this.activeSlot();
-    if (slot < 0) return true;
-    const want = this.pre[slot];
-    const st = this.view.store;
-    const hits = hitAll(st.page, st.results, p, this.view.power, { classes: isNumericObj(want) ? ['measure'] : ['point'] });
-    const id = hits.find(i => { const o = st.get(i); return !!o && o.def.k !== 'iterate' && o.def.k !== 'iterimg' && (isNumericObj(want) ? isNumericObj(o) : classOf(o) === 'point'); });
-    if (id === undefined) { this.app.setStatus(isNumericObj(want) ? '初象必须是数值对象：参数、计算结果或度量值。' : '初象必须是点。'); return true; }
-    this.maps[this.cur][slot] = id;
-    this.syncDefaultStructure();
-    this.refresh();
-    return true;
-  }
-
   /** 有多个映射时，默认只保留非点类象（和原版一致）；用户手动选过就不再自动改。 */
   private syncDefaultStructure() { if (!this.nonPointTouched) this.nonPoint = this.maps.length > 1; }
 
-  private onKey = (e: KeyboardEvent) => {
-    const t = e.target as HTMLElement | null;
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (this.popup) this.closePopup(); else this.close(); }
-    else if (e.key === 'Enter' && !t?.matches('button')) { e.preventDefault(); e.stopPropagation(); if (this.complete()) this.iterate(); }
-    else if ((e.key === '+' || e.key === '=') && !e.ctrlKey) { e.preventDefault(); this.changeDepth(1); }
-    else if ((e.key === '-' || e.key === '_') && !e.ctrlKey) { e.preventDefault(); this.changeDepth(-1); }
-    else if (e.key.toLowerCase() === 'a' && e.ctrlKey) { e.preventDefault(); e.stopPropagation(); this.addMap(); }
-  };
+  private onKey(e: KeyboardEvent): boolean {
+    if (e.key === 'Escape' && this.popup) this.closePopup();
+    else if ((e.key === '+' || e.key === '=') && !e.ctrlKey) this.changeDepth(1);
+    else if ((e.key === '-' || e.key === '_') && !e.ctrlKey) this.changeDepth(-1);
+    else if (e.key.toLowerCase() === 'a' && e.ctrlKey) this.addMap();
+    else return false;
+    return true;
+  }
   private onOutside = (e: PointerEvent) => { if (this.popup && !(e.target as HTMLElement).closest('.ipop')) this.closePopup(); };
 
   private changeDepth(d: number) {
@@ -184,8 +165,8 @@ export class IterPanel {
   }
   private closePopup() { this.popup?.remove(); this.popup = undefined; }
 
-  private iterate() {
-    if (!this.complete()) return;
+  private iterate(): { ok: Id[] } | { error: string } {
+    if (!this.complete()) return { error: '请先指定所有初象。' };
     const st = this.view.store;
     const made: Id[] = [];
     try {
@@ -197,9 +178,8 @@ export class IterPanel {
         });
         made.push(...r.images.map(o => o.id));
       });
-    } catch (e) { this.app.dlg.message(`无法迭代：${e instanceof Error ? e.message : String(e)}`); return; }
-    this.close();
-    if (made.length) this.view.setSel(made);
+    } catch (e) { return { error: `无法迭代：${e instanceof Error ? e.message : String(e)}` }; }
+    return { ok: made };
   }
 }
 

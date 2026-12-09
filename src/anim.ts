@@ -2,7 +2,7 @@
 import { motionPathParameter, pathPointAt, polygonEdgeAt, projectOnPath, type Shape } from './core/engine';
 import { dragSysUnit } from './core/construct';
 import * as G from './core/geom';
-import { ancestors, parentsOf, type ButtonAction, type Id, type Obj, type Page } from './core/model';
+import { ancestors, byId, parentsOf, type ButtonAction, type Id, type Obj, type Page } from './core/model';
 import { animationScalar, defaultParameterAnimation, originalAnimationOptions, parameterAnimation, targetAnimationSpec } from './gsp/animation';
 import type { Store } from './core/store';
 import type { App } from './app';
@@ -15,7 +15,7 @@ const ANIMATION_PX_PER_SEC = { slow: 35, medium: 105, fast: 175, high: 600 };
 type AnimateButton = Extract<ButtonAction, { type: 'animate' }>;
 type ParamRun = NonNullable<ReturnType<typeof parameterAnimation>> & { initial: number; elapsed: number; distance: number };
 interface PathOnceRun { initialT: number; traveled: number }
-interface Run { view: DocView; page: Page; id: Id; dir: Direction; rate: number; factor: number; sign: 1 | -1; v?: { x: number; y: number }; param?: ParamRun; pathOnce?: PathOnceRun }
+interface Run { key: number; view: DocView; page: Page; id: Id; dir: Direction; rate: number; factor: number; sign: 1 | -1; v?: { x: number; y: number }; param?: ParamRun; pathOnce?: PathOnceRun }
 interface Move { view: DocView; page: Page; id: Id; from: G.Pt; to: G.Pt; elapsed: number; dur: number; group?: object; follow?: { id: Id; speed: Speed }; t?: [number, number]; value?: [number, number]; sys?: Id }
 export interface AnimatorRuntime { now(): number; random(): number; requestFrame(cb: FrameRequestCallback): number; cancelFrame(id: number): void }
 const DEFAULT_RUNTIME: AnimatorRuntime = {
@@ -68,11 +68,16 @@ export class Animator {
   private moves: Move[] = [];
   private raf = 0;
   private last = 0;
+  private nextRunKey = 1;
+  private suspended: Run[] = [];
   factor = 1;
   paused = false;
 
   constructor(private app: App, private runtime: AnimatorRuntime = DEFAULT_RUNTIME) {}
-  get running() { return this.runs.length > 0 || this.moves.length > 0; }
+  get running() { return this.runs.some(run => !run.view.agentLocked) || this.moves.some(move => !move.view.agentLocked); }
+  private get shouldTick() {
+    return this.paused ? this.runs.some(run => run.view.agentLocked) || this.moves.some(move => move.view.agentLocked) : this.runs.length > 0 || this.moves.length > 0;
+  }
   private isAnimating(view: DocView, id: Id) { return this.runs.some(r => r.view === view && r.page === view.store.page && r.id === id); }
 
   private animationRate(o: Obj, speed: Speed) {
@@ -105,7 +110,31 @@ export class Animator {
     return running.size > 0 && this.units(view, objs).some(o => running.has(o.id));
   }
   /** 只停所选对象的动画。 */
-  stopFor(view: DocView, objs: Obj[]) { const ids = new Set(this.units(view, objs).map(o => o.id)); this.runs = this.runs.filter(r => r.view !== view || !ids.has(r.id)); if (!this.running && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; } this.app.refresh(); }
+  stopFor(view: DocView, objs: Obj[]) {
+    const ids = new Set(this.units(view, objs).map(o => o.id));
+    const keep = (r: Run) => r.view !== view || r.page !== view.store.page || !ids.has(r.id);
+    this.runs = this.runs.filter(keep);
+    this.suspended = this.suspended.filter(keep);
+    if (!this.shouldTick && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; }
+    this.app.refresh();
+  }
+  selectParents(view: DocView, points: Obj[], parents: Id[]) {
+    const ids = new Set(points.filter(o => o.def.k === 'onpath' && parents.includes(o.def.path)).map(o => o.id));
+    const leaving = (r: Run) => r.view === view && r.page === view.store.page && ids.has(r.id);
+    this.suspended.push(...this.runs.filter(leaving));
+    this.runs = this.runs.filter(r => !leaving(r));
+    if (!this.shouldTick && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; }
+  }
+  selectChildren(view: DocView, parents: Set<Id>, children: Id[]) {
+    this.suspended = this.suspended.filter(r => {
+      if (r.view !== view || r.page !== view.store.page || !children.includes(r.id)) return true;
+      const def = view.store.get(r.id)?.def;
+      if (def?.k !== 'onpath' || !parents.has(def.path)) return true;
+      if (!this.isAnimating(view, r.id)) this.runs.push(r);
+      return false;
+    });
+    this.kick();
+  }
   /** 只改所选对象的动画速度。 */
   speedFor(view: DocView, objs: Obj[], f: number) {
     const ids = new Set(this.units(view, objs).map(o => o.id));
@@ -118,6 +147,7 @@ export class Animator {
     if (allOn) { this.stopFor(view, targets); }
     else for (const o of targets) {
       if (this.isAnimating(view, o.id)) continue;
+      this.suspended = this.suspended.filter(r => r.view !== view || r.page !== view.store.page || r.id !== o.id);
       const buttonIndex = button ? button.targets.indexOf(o.id) : -1;
       const spec = button ? targetAnimationSpec(button, buttonIndex >= 0 ? buttonIndex : 0) : undefined;
       const d = (buttonIndex >= 0 ? spec?.direction : dir) ?? o.anim?.direction ?? 'forward';
@@ -145,10 +175,12 @@ export class Animator {
         initialT: st.ctx.tOverride?.get(o.id) ?? motionPathParameter(o.def, st.results.get(o.def.path)?.shape),
         traveled: 0,
       } : undefined;
-      this.runs.push({ view, page: st.page, id: o.id, dir: d, rate, factor: 1, sign, param, pathOnce, v: o.def.k === 'free' ? { x: Math.cos(ang), y: Math.sin(ang) } : undefined });
+      this.runs.push({ key: this.nextRunKey++, view, page: st.page, id: o.id, dir: d, rate, factor: 1, sign, param, pathOnce, v: o.def.k === 'free' ? { x: Math.cos(ang), y: Math.sin(ang) } : undefined });
     }
-    this.paused = false;
-    if (this.runs.length) this.app.motion.show();   // 动画开始时运动控制台自动出现
+    if (!view.agentLocked) {
+      this.paused = false;
+      if (this.runs.length) this.app.motion.show();
+    }
     this.kick(); this.app.refresh();
   }
   movePairs(view: DocView, pairs: [Id, Id][], speed: Speed, initial = false) {
@@ -201,28 +233,42 @@ export class Animator {
     }
     this.kick();
   }
-  /** 所有（或 only 指定的）运动对象掉头。 */
-  reverse(only?: Id) { for (const r of this.runs) if (only === undefined || r.id === only) { r.sign = r.sign === 1 ? -1 : 1; if (r.v) r.v = { x: -r.v.x, y: -r.v.y }; } }
+  /** 按当前动画的唯一编号反向，未指定编号时反转所有动画。 */
+  reverse(key?: number) { for (const r of this.runs) if (!r.view.agentLocked && (key === undefined || r.key === key)) r.sign = r.sign === 1 ? -1 : 1; }
+  reverseView(view: DocView) { for (const r of this.runs) if (r.view === view) r.sign = r.sign === 1 ? -1 : 1; }
   /** 当前正在运动的对象（运动控制台的目标列表）。 */
-  get targets(): { view: DocView; id: Id }[] { return this.runs.map(r => ({ view: r.view, id: r.id })); }
+  get targets(): Pick<Run, 'key' | 'view' | 'page' | 'id'>[] { return this.runs.map(({ key, view, page, id }) => ({ key, view, page, id })); }
   setPaused(on: boolean) { this.paused = on; if (!on) this.kick(); this.app.motion.refresh(); }
   setFactor(f: number) { this.factor = Math.min(8, Math.max(0.125, f)); this.app.motion.refresh(); }
   speedUp(f: number) { this.factor = Math.min(8, Math.max(0.125, this.factor * f)); }
-  stopAll() { this.runs = []; this.moves = []; this.paused = false; this.app.refresh(); }
-  stopView(v: DocView) { this.runs = this.runs.filter(r => r.view !== v); this.moves = this.moves.filter(m => m.view !== v); if (!this.running && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; } }
+  stopAll() {
+    this.runs = this.runs.filter(run => run.view.agentLocked);
+    this.suspended = this.suspended.filter(run => run.view.agentLocked);
+    this.moves = this.moves.filter(move => move.view.agentLocked);
+    this.paused = false;
+    this.app.refresh();
+  }
+  stopView(v: DocView) { this.runs = this.runs.filter(r => r.view !== v); this.suspended = this.suspended.filter(r => r.view !== v); this.moves = this.moves.filter(m => m.view !== v); if (!this.shouldTick && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; } }
   /** 删除对象后丢弃指向它们的动画。 */
-  prune(v: DocView) { this.runs = this.runs.filter(r => r.view !== v || !!v.store.get(r.id)); }
+  prune(v: DocView) {
+    const keep = (r: Run) => r.view !== v || !!byId(r.page, r.id);
+    this.runs = this.runs.filter(keep);
+    this.suspended = this.suspended.filter(keep);
+  }
 
-  private kick() { if (!this.raf && this.running && !this.paused) { this.last = this.runtime.now(); this.raf = this.runtime.requestFrame(t => this.tick(t)); } }
+  private kick() { if (!this.raf && this.shouldTick) { this.last = this.runtime.now(); this.raf = this.runtime.requestFrame(t => this.tick(t)); } }
 
   private tick(now: number) {
     this.raf = 0;
-    if (this.paused) return;
-    const dt = Math.min(0.1, (now - this.last) / 1000) * this.factor;
+    if (!this.shouldTick) return;
+    const seconds = Math.min(0.1, (now - this.last) / 1000);
+    const elapsed = (view: DocView) => view.agentLocked ? seconds : this.paused ? 0 : seconds * this.factor;
     this.last = now;
     const touched = new Map<DocView, Id[]>();
     const mark = (v: DocView, id: Id) => { const l = touched.get(v) ?? []; l.push(id); touched.set(v, l); };
     for (const r of [...this.runs]) {
+      if (this.paused && !r.view.agentLocked) continue;
+      const dt = elapsed(r.view);
       const st = r.view.store, o = st.get(r.id);
       if (!o || r.page !== st.page) { this.runs = this.runs.filter(x => x !== r); continue; }
       st.ctx.tOverride ??= new Map(); st.ctx.valOverride ??= new Map();
@@ -296,7 +342,8 @@ export class Animator {
     this.moves = this.moves.filter(m => m.page === m.view.store.page);
     this.resolveMoveTargets();
     for (const m of [...this.moves]) {
-      const st = m.view.store; m.elapsed += dt;
+      if (this.paused && !m.view.agentLocked) continue;
+      const st = m.view.store; m.elapsed += elapsed(m.view);
       st.ctx.posOverride ??= new Map();
       const u = m.dur === 0 ? 1 : Math.min(1, m.elapsed / m.dur);
       // 原版点移动的夹具从首个可见步进一直匀速。数值目标的插值仍需定标。
@@ -324,7 +371,7 @@ export class Animator {
     }
     for (const [v, ids] of touched) { v.store.recompute(ids); v.invalidate(); }
     this.app.motion.refresh();
-    if (this.running) this.raf = this.runtime.requestFrame(t => this.tick(t));
+    if (this.shouldTick) this.raf = this.runtime.requestFrame(t => this.tick(t));
     else this.app.refresh();
   }
 

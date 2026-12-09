@@ -274,6 +274,56 @@ test('新建参数对话框：Shift+Ctrl+P 建立参数', async ({ page }) => {
   expect(p[0]).toMatchObject({ k: 'param', name: 'k', value: 3.5 });
 });
 
+test('参数按定义精度连续增减，可直接编辑数值框并更新后代', async ({ page }) => {
+  await page.keyboard.press('Control+Shift+P');
+  const dialog = page.locator('.dlg');
+  await dialog.locator('input[type=text]').nth(0).fill('parameter[1]');
+  await dialog.locator('input[type=text]').nth(1).fill('1.000');
+  await dialog.locator('button.primary').click();
+  await page.evaluate(() => {
+    const { store } = window.__app.active;
+    const parameter = store.page.objects[0];
+    store.run('计算', () => store.add({ k: 'calc', unit: 'none', expr: { t: 'bin', op: '*', a: { t: 'ref', id: parameter.id }, b: { t: 'num', v: 2 } } }));
+  });
+  const current = () => page.evaluate(() => {
+    const { store } = window.__app.active;
+    const [parameter, dependent] = store.page.objects;
+    return { value: parameter.def.value, digits: parameter.decimals, dependent: store.results.get(dependent.id).shape.q.v };
+  });
+
+  await page.keyboard.press('Shift+Equal');
+  expect(await current()).toEqual({ value: 1.001, digits: 3, dependent: 2.002 });
+  await page.keyboard.down('Minus');
+  await page.keyboard.down('Minus');
+  await page.keyboard.down('Minus');
+  await page.keyboard.up('Minus');
+  expect(await current()).toEqual({ value: 0.998, digits: 3, dependent: 1.996 });
+
+  const layout = await page.evaluate(async () => {
+    const render = '/src/ui/render.ts', hit = '/src/core/hit.ts';
+    const { parameterEditors } = await import(/* @vite-ignore */ render);
+    const { boxOf } = await import(/* @vite-ignore */ hit);
+    const view = window.__app.active, [parameter] = view.store.page.objects;
+    await new Promise(requestAnimationFrame);
+    return { number: parameterEditors.get(parameter).bounds, highlight: boxOf(parameter, view.store.results.get(parameter.id).shape) };
+  });
+  expect(layout.highlight).toMatchObject({ x1: layout.number.x1, y0: layout.number.y0, y1: layout.number.y1 });
+  await click(page, layout.number.x1 - 2, (layout.number.y0 + layout.number.y1) / 2);
+  const field = page.getByRole('textbox', { name: 'parameter[1] 的数值' });
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue('0.998');
+  await field.press('Shift+Equal');
+  await expect(field).toHaveValue('0.999');
+  await field.press('Control+a');
+  await field.press('Minus');
+  await field.press('2');
+  await field.press('Enter');
+  await expect(field).toHaveCount(0);
+  expect(await current()).toEqual({ value: -2, digits: 3, dependent: -4 });
+  await page.keyboard.press('Control+z');
+  expect(await current()).toEqual({ value: 0.999, digits: 3, dependent: 1.998 });
+});
+
 test('参数计算与函数图像：新建函数 x^2 并绘制', async ({ page }) => {
   await page.keyboard.press('Control+g');
   await expect(page.locator('.dlg-title')).toHaveText('新建函数');

@@ -536,9 +536,9 @@ test('Shift+Ctrl+Z 撤消所有；参数右键“增加/减少数值”', async 
   expect(await page.evaluate(() => window.__app.active.store.page.objects.length)).toBe(0);
   await page.keyboard.press('Control+Shift+r');
   expect(await page.evaluate(() => window.__app.active.store.page.objects.length)).toBe(6);
-  await page.evaluate(() => { const st = window.__app.active.store; st.run('x', () => { st.add({ k: 'param', name: 't', value: 2, unit: 'none', showEdit: true }, { at: { x: 5, y: 5 } }); }); window.__app.active.setSel([7]); });
+  await page.evaluate(() => { const st = window.__app.active.store; st.run('x', () => { st.add({ k: 'param', name: 't', value: 2, unit: 'none', showEdit: true }, { at: { x: 5, y: 5 }, decimals: 3 }); }); window.__app.active.setSel([7]); });
   await exec(page, 200003);
-  expect(await page.evaluate(() => window.__app.active.store.get(7).def.value)).toBe(3);
+  expect(await page.evaluate(() => window.__app.active.store.get(7).def.value)).toBe(2.001);
 });
 
 test('打印：保留打印内容后导出 PDF，是 1 页 A4 且含画板图像', async ({ page }) => {

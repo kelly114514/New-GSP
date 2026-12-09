@@ -42,6 +42,29 @@ it('三点弧的参数从第一个点走向第三个点，变换后与投影一�
 });
 
 describe('几何数学', () => {
+  it('线段和轨迹按值绘点遵守各自的端点范围，依赖对象随取值恢复', () => {
+    const st = new Store();
+    const a = free(st, 100, 100), b = free(st, 400, 100);
+    const segment = st.add({ k: 'seg', a, b }).id;
+    const driver = st.add({ k: 'onpath', path: segment, t: 0.5 }).id;
+    const driven = st.add({ k: 'mid', seg: st.add({ k: 'seg', a: driver, b }).id }).id;
+    const locus = st.add({ k: 'locus', driver, out: driven, samples: 101 }).id;
+    for (const [path, includesEnd] of [[segment, true], [locus, false]] as const) {
+      for (const [value, valid] of [[-0.01, false], [0, true], [0.5, true], [0.999, true], [1, includesEnd], [1.01, false]] as const) {
+        const mark = st.add({ k: 'pointval', path, fixed: value }).id;
+        expect(st.results.get(mark)?.status).toBe(valid ? 'ok' : 'undefined');
+      }
+      const parameter = { k: 'param', name: 't', unit: 'none', value: -0.5, showEdit: true } as const;
+      const value = st.add(parameter);
+      const mark = st.add({ k: 'pointval', path, value: value.id }).id;
+      const attached = st.add({ k: 'seg', a: mark, b }).id;
+      expect(st.results.get(attached)?.status).toBe('undefined');
+      st.update(value.id, { ...parameter, value: 0.5 });
+      expect(st.results.get(attached)?.status).toBe('ok');
+    }
+    expect(projectToPath(st.results.get(segment)?.shape, { x: 60, y: 100 })?.t).toBe(0);
+  });
+
   it('只求目标及其依赖时，与全页结果一致，并且不求无关对象', () => {
     const st = new Store(), a = st.add({ k: 'free', x: 20, y: 40 }, {}, false), b = st.add({ k: 'free', x: 220, y: 40 }, {}, false);
     const segment = st.add({ k: 'seg', a: a.id, b: b.id }, {}, false);

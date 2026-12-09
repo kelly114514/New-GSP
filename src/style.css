@@ -54,6 +54,11 @@ html, body { height: 100%; margin: 0; overflow: hidden; font: 13px 'Segoe UI', '
 .sbcorner { background: #f0f0f0; }
 .cv { position: absolute; left: 0; top: 0; touch-action: none; }
 .textedit { position: absolute; resize: none; border: 1px dashed #333; background: rgba(255,255,255,.9); outline: none; padding: 3px; line-height: 1.3; z-index: 5; user-select: text; }
+.textedit-preview { position: absolute; z-index: 4; pointer-events: none; overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word; border: 1px solid transparent; background: rgba(255,255,255,.9); padding: 3px; line-height: 1.3; }
+.textedit.textedit-mixed { background: transparent; }
+.textedit-mixed::selection { color: transparent; background: #3679c950; }
+.parameter-edit { position: absolute; z-index: 5; appearance: none; border: 0; padding: 0; background: transparent; outline: none; user-select: text; }
+.parameter-edit[aria-invalid="true"] { outline: 1px solid #b00020; }
 #textbar { display: flex; gap: 6px; align-items: center; padding: 3px 8px; background: #f0f0f0; border-top: 1px solid #aaa; }
 #textbar[hidden], #pagebar[hidden] { display: none; }
 #textbar button.on { background: #bcd4f2; }
@@ -62,6 +67,9 @@ html, body { height: 100%; margin: 0; overflow: hidden; font: 13px 'Segoe UI', '
 #pagebar button { border: 1px solid #999; background: #eee; padding: 1px 12px; }
 #pagebar button.on { background: #fff; font-weight: bold; }
 #status { height: 24px; line-height: 22px; padding: 0 8px; background: #f0f0f0; border-top: 1px solid #aaa; white-space: nowrap; overflow: hidden; }
+.agent-bar { flex: none; display: flex; align-items: center; background: #f0f0f0; }
+.agent-bar #status { flex: 1; min-width: 0; }
+.agent-bar button { flex: none; margin-inline-end: 5px; }
 .motion { position: fixed; right: 32px; bottom: 56px; width: 190px; background: #f0f0f0; border: 1px solid #777; display: flex; flex-direction: column; gap: 4px; padding: 0 0 6px; z-index: 40; box-shadow: 2px 2px 6px #0004; }
 .mo-title { display: flex; justify-content: space-between; align-items: center; padding: 2px 2px 2px 8px; background: #dcdcdc; cursor: move; user-select: none; }
 .mo-title button { border: 0; background: transparent; padding: 0 6px; }

@@ -25,8 +25,10 @@ export type Shape =
   | { k: 'func'; heightPaths?: Pt[][] }
   | { k: 'table'; cols: { name: string; unit: string }[]; rows: TableCell[][]; intFirst?: boolean }
   | { k: 'box'; at: Pt; w: number; h: number; image?: { data: string; mime: string; corners: Pt[]; clips?: Pt[][]; mesh?: WarpMesh }; textValues?: (Extract<Shape, { k: 'num' | 'coords' }> | undefined)[] }
-  | { k: 'multi'; items: Shape[]; colors?: (string | undefined)[] } // 迭代象、非点对象轨迹
-  | { k: 'iter'; states: Result[][]; chain?: Result[][]; zeroDepth?: true };                    // 迭代对象本身：要显示的各层状态（每个状态是各前像的取值）
+  | { k: 'multi'; items: Shape[]; colors?: (string | undefined)[]; stateIndices?: number[] } // 迭代象、非点对象轨迹
+  | { k: 'iter'; states: Result[][]; chain?: Result[][]; zeroDepth?: true; layers?: IterationLayers }; // 每个状态是各前像的取值
+/** 单映射每层一个状态。多映射记录各层在平坦状态数组中的起始索引。 */
+type IterationLayers = { first: number } | { starts: { depth: number; index: number }[] };
 export type Status = 'ok' | 'undefined' | 'missing' | 'unsupported';
 export interface Result { shape?: Shape; status: Status; color?: string }
 export type Results = Map<Id, Result>;
@@ -478,6 +480,15 @@ function iterationDepth(requested: number, branches: number): number {
 }
 type IterDef = Extract<Def, { k: 'iterate' }>;
 type IterState = Result[] & { randomPoints?: ReadonlyMap<Id, number> };
+
+function sameIterationValue(a: Result, b: Result): boolean {
+  if (a === b) return true;
+  if (a.status !== b.status || a.color !== b.color) return false;
+  const x = a.shape, y = b.shape;
+  if (x?.k === 'pt' && y?.k === 'pt') return Object.is(x.p.x, y.p.x) && Object.is(x.p.y, y.p.y);
+  return x?.k === 'num' && y?.k === 'num' && x.q.u === y.q.u && Object.is(x.q.v, y.q.v);
+}
+
 interface IterPlan {
   body: Set<Id>;
   pre: Map<Id, number>;
@@ -594,7 +605,7 @@ function evalRandomIteration(d: IterDef, pre: Result[], depth: number, get: Get,
       chain.push(s);
       if (!d.finalOnly || level === depth) states.push(s);
     }
-    return OK({ k: 'iter', states, chain, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
+    return OK({ k: 'iter', states, chain, layers: { first: d.finalOnly ? depth : 1 }, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
   }
   // 多映射在开始下一条分支前先展开本分支。完整层数上限也限制了这里的递归深度。
   const levels = Array.from({ length: depth }, (): Result[][] => []);
@@ -609,7 +620,10 @@ function evalRandomIteration(d: IterDef, pre: Result[], depth: number, get: Get,
     }
   };
   visit(pre, 0);
-  return OK({ k: 'iter', states: levels.flat(), ...(depth === 0 ? { zeroDepth: true as const } : {}) });
+  const starts: { depth: number; index: number }[] = [];
+  let index = 0;
+  levels.forEach((row, level) => { if (row.length) starts.push({ depth: level + 1, index }); index += row.length; });
+  return OK({ k: 'iter', states: levels.flat(), layers: { starts }, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
 }
 
 /** 求值 iterate：逐层把前像换成映射的初象，记下要显示的各层状态；每个迭代象再在这些状态下求自己的原象。 */
@@ -629,6 +643,7 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
     if (program?.multi?.length === d.maps.length) {
       const bases = program.multi.map(p => prepareFast(p, get));
       if (bases.every((b): b is Float64Array => !!b)) {
+        const starts: { depth: number; index: number }[] = [];
         // 最常见的几何 IFS：单个点前像、各映射都产生一个点。状态展开只存平坦坐标，
         // 避免每个候选状态都创建 Result[] 和 Result；仅对最终需要展示的层建立对象。
         if (pre.length === 1 && pre[0].shape?.k === 'pt' && program.multi.every(p => p.pre.length === 1 && p.pre[0].kind === 'pt')) {
@@ -636,8 +651,11 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
           const shown: Result[][] = [];
           for (let level = 0; level <= depth && coords.length; level++) {
             const shouldShow = level >= 1 && (!d.finalOnly || level === depth || capped);
-            if (shouldShow) for (let i = 0; i < coords.length; i += 2)
-              shown.push([{ shape: { k: 'pt', p: { x: coords[i], y: coords[i + 1] } }, status: 'ok' } as Result]);
+            if (shouldShow) {
+              starts.push({ depth: level, index: shown.length });
+              for (let i = 0; i < coords.length; i += 2)
+                shown.push([{ shape: { k: 'pt', p: { x: coords[i], y: coords[i + 1] } }, status: 'ok' } as Result]);
+            }
             if (level === depth || capped) break;
             const capacity = Math.min(coords.length / 2 * program.multi.length, ITER_MAX_MULTI_STATES - total);
             const next = new Float64Array(capacity * 2); let written = 0;
@@ -648,13 +666,17 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
             if (!supported) break;
             coords = written === capacity ? next : next.slice(0, written * 2);
           }
-          if (supported) return OK({ k: 'iter', states: shown, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
+          if (supported) return OK({ k: 'iter', states: shown, layers: { starts }, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
         }
+        starts.length = 0;
         let states: Result[][] = [pre], total = 0, capped = false;
         const shown: Result[][] = [];
         let supported = true;
         for (let level = 0; level <= depth && states.length; level++) {
-          if (level >= 1 && (!d.finalOnly || level === depth || capped)) for (const st of states) shown.push(st);
+          if (level >= 1 && (!d.finalOnly || level === depth || capped)) {
+            starts.push({ depth: level, index: shown.length });
+            for (const st of states) shown.push(st);
+          }
           if (level === depth || capped) break;
           const next: Result[][] = [];
           outer: for (const st of states) for (let m = 0; m < program.multi.length; m++) {
@@ -666,13 +688,13 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
           if (!supported) break;
           states = next;
         }
-        if (supported) return OK({ k: 'iter', states: shown, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
+        if (supported) return OK({ k: 'iter', states: shown, layers: { starts }, ...(depth === 0 ? { zeroDepth: true as const } : {}) });
       }
     }
   }
 
   let states: Result[][] = [pre], total = 0, capped = false;
-  const shown: Result[][] = [], chain: Result[][] = [];
+  const shown: Result[][] = [], chain: Result[][] = [], starts: { depth: number; index: number }[] = [];
   // 已用原版核验的独立初象先取给定位置，后续每条映射在自己的路径上选点（单原象与多原象均成立）。
   const independentImages = d.random && d.pre.length >= 1 && d.maps.every(map => map.length === d.pre.length && map.every(id => {
     const def = byId(page, id)?.def;
@@ -701,7 +723,10 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
   for (let level = 0; level <= depth && states.length; level++) {
     if (d.maps.length === 1 && states.length === 1) chain.push(states[0]);
     // 逐个追加：一层的状态可达数万个，参数展开会让调用栈溢出（1135 放宽状态上限时的栈溢出就出在这里）。
-    if (level >= 1 && (!d.finalOnly || level === depth || capped)) for (const st of states) shown.push(st);
+    if (level >= 1 && (!d.finalOnly || level === depth || capped)) {
+      if (d.maps.length !== 1 || d.finalOnly) starts.push({ depth: level, index: shown.length });
+      for (const st of states) shown.push(st);
+    }
     if (level === depth || capped) break;
     const next: Result[][] = [];
     outer: for (const st of states) {
@@ -723,9 +748,23 @@ function evalIterate(d: IterDef, get: Get, page: Page, ctx: EvalCtx, results: Re
         if (ns.every(r => r.status === 'ok' && r.shape)) { next.push(ns); if (++total >= ITER_MAX_MULTI_STATES) { capped = true; break outer; } }
       }
     }
+    const current = states[0];
+    if (!d.random && d.maps.length === 1 && next.length === 1 && current.length === next[0].length
+        && next[0].every((value, i) => sameIterationValue(value, current[i]))) {
+      // 确定性的映射已到不动点。共用本层求值，但每个序号仍须出现在状态链和数据表中。
+      for (let i = level + 1; i <= depth; i++) {
+        chain.push(current);
+        if (!d.finalOnly || i === depth) {
+          if (d.finalOnly) starts.push({ depth: i, index: shown.length });
+          shown.push(current);
+        }
+      }
+      break;
+    }
     states = next;
   }
-  return OK({ k: 'iter', states: shown, ...(d.maps.length === 1 ? { chain } : {}), ...(depth === 0 ? { zeroDepth: true as const } : {}) });
+  const layers = d.maps.length === 1 && !d.finalOnly ? { first: 1 } : { starts };
+  return OK({ k: 'iter', states: shown, layers, ...(d.maps.length === 1 ? { chain } : {}), ...(depth === 0 ? { zeroDepth: true as const } : {}) });
 }
 
 /** 迭代数据表：每一层状态一行，[序号, 各数值初象的值]。 */
@@ -761,10 +800,13 @@ function evalIterImage(d: Extract<Def, { k: 'iterimg' }>, get: Get, page: Page, 
       }
     }
   }
-  for (const st of s.states) {
+  let stateIndices: number[] | undefined;
+  for (const [index, st] of s.states.entries()) {
     const valueAt = underState(io.def, st, get, page, ctx, results);
     const r = valueAt(d.src);
     if (r.status !== 'ok' || !r.shape || r.shape.k === 'num') continue;
+    if (index !== items.length && !stateIndices) stateIndices = Array.from({ length: items.length }, (_, i) => i);
+    stateIndices?.push(index);
     if (r.shape.k === 'box' && source?.k === 'text' && source.refs?.length) {
       const textValues = source.refs.map(id => {
         const shape = valueAt(id).shape;
@@ -775,7 +817,7 @@ function evalIterImage(d: Extract<Def, { k: 'iterimg' }>, get: Get, page: Page, 
     colors.push(r.color);
   }
   // 迭代 0 次时迭代象是有定义的空集合：什么也不画（0867 的 0 层方块），但取迭代点时仍落在原象上（0617）。
-  return items.length ? OK({ k: 'multi', items, ...(colors.some(Boolean) ? { colors } : {}) }) : s.zeroDepth ? OK({ k: 'multi', items: [] }) : UNDEF;
+  return items.length ? OK({ k: 'multi', items, ...(colors.some(Boolean) ? { colors } : {}), ...(stateIndices ? { stateIndices } : {}) }) : s.zeroDepth ? OK({ k: 'multi', items: [] }) : UNDEF;
 }
 
 /** 只读取迭代象的最后一个可显示对象，结果与先展开整个迭代象再取末尾一致。 */
@@ -887,7 +929,8 @@ function evalSingleMapLastIterPoint(d: Extract<Def, { k: 'iterimg' }>, iter: Ite
       if (r.status !== 'ok' || !r.shape || r.shape.k === 'num') return evalSingleMapLastIterPoint(d, iter, get, page, ctx, results, cacheIteration);
     }
   }
-  cacheIteration(OK({ k: 'iter', states: shown, ...(retainAll ? { chain } : {}), ...(depth === 0 ? { zeroDepth: true as const } : {}) }));
+  const first = retainAll && !iter.finalOnly ? 1 : level;
+  cacheIteration(OK({ k: 'iter', states: shown, layers: { first }, ...(retainAll ? { chain } : {}), ...(depth === 0 ? { zeroDepth: true as const } : {}) }));
   for (let i = shown.length - 1; i >= 0; i--) {
     state = shown[i]; gen++;
     const r = g(d.src);
@@ -1058,6 +1101,10 @@ function evalObject(o: Obj, get: Get, page: Page, ctx: EvalCtx, results: Results
         return sys?.k === 'sys' && v0 && y ? OK({ k: 'pt', p: fromSys(sys, v0.v, y.v) }) : UNDEF;
       }
       const path = sh(get, d.path); if (!path || !v0) return UNDEF;
+      // 原版按值绘点：线段含两端，采样轨迹只含起点和末端之前的取值。
+      // 点无定义时依赖它的图片也消失；鼠标投影与普通附着点仍按各自的规则限位。
+      if (path.k === 'line' && path.s.ext === 'segment' && (v0.v < 0 || v0.v > 1)) return UNDEF;
+      if (path.k === 'paths' && pdef?.k === 'locus' && (v0.v < 0 || v0.v >= 1)) return UNDEF;
       const scale = path.k === 'circle' ? G.TAU : pdef?.k === 'bisect' ? BISECTOR_PARAMETER_SCALE : 1;
       const p = pathPointAt(path, v0.v * scale); return p ? OK({ k: 'pt', p }) : UNDEF;
     }
