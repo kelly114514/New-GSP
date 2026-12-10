@@ -1,9 +1,10 @@
 /** 打印与打印预览：把页面渲染到离屏画布，再切成一张张纸交给系统打印。
  * 比例 100 表示正好放进一页，更大就铺到多张纸上（原版实测 probe_bigprint2：100 → “1页”，200 → “1页-2页”，内容跨过纸边继续）。 */
-import { applyDisplay, drawPage, measureTable } from './render';
+import { applyDisplay, drawPage, measureLabel, measureTable } from './render';
 import type { DocView } from './docview';
 import { pageDisplay, type Page } from '../core/model';
 import { evaluatePage, type Results } from '../core/engine';
+import { visitShapes } from '../core/iteration-display';
 
 /** 页面上是否有可打印的内容（原版空白文档会提示，不进预览）。 */
 export function hasPrintable(page: Page): boolean { return page.objects.some(o => !o.hidden); }
@@ -23,18 +24,22 @@ function chartBounds(ctx: CanvasRenderingContext2D, page: Page, results: Results
   };
   for (const o of page.objects) {
     if (o.hidden) continue;
-    const s = results.get(o.id)?.shape; if (!s) continue;
-    if (s.k === 'pt') grow(s.p.x, s.p.y);
-    else if (s.k === 'line' && s.s.ext === 'segment') { grow(s.s.a.x, s.s.a.y); grow(s.s.b.x, s.s.b.y); }
-    else if (s.k === 'circle') { grow(s.c.c.x - s.c.r, s.c.c.y - s.c.r); grow(s.c.c.x + s.c.r, s.c.c.y + s.c.r); }
-    else if (s.k === 'arc' || s.k === 'sector' || s.k === 'disk') { const c = s.k === 'arc' || s.k === 'sector' ? s.c : s.c; const r = s.r; grow(c.x - r, c.y - r); grow(c.x + r, c.y + r); }
-    else if (s.k === 'poly') s.pts.forEach(p => grow(p.x, p.y));
-    else if (s.k === 'paths') s.paths.forEach(pa => pa.forEach(p => grow(p.x, p.y)));
-    else if (s.k === 'box') { grow(s.at.x, s.at.y); grow(s.at.x + s.w, s.at.y + s.h); }
-    else if (o.at) {
-      const { w, h } = s.k === 'table' ? measureTable(ctx, page, results, o, s) : { w: 200, h: 24 };
-      grow(o.at.x, o.at.y); grow(o.at.x + w, o.at.y + h);
-    }
+    const shape = results.get(o.id)?.shape; if (!shape) continue;
+    visitShapes(shape, s => {
+      if (s.k === 'pt') grow(s.p.x, s.p.y);
+      else if (s.k === 'line') { grow(s.s.a.x, s.s.a.y); grow(s.s.b.x, s.s.b.y); }
+      else if (s.k === 'circle') { grow(s.c.c.x - s.c.r, s.c.c.y - s.c.r); grow(s.c.c.x + s.c.r, s.c.c.y + s.c.r); }
+      else if (s.k === 'arc' || s.k === 'sector' || s.k === 'disk') { grow(s.c.x - s.r, s.c.y - s.r); grow(s.c.x + s.r, s.c.y + s.r); }
+      else if (s.k === 'poly') s.pts.forEach(p => grow(p.x, p.y));
+      else if (s.k === 'paths') s.paths.forEach(path => path.forEach(p => grow(p.x, p.y)));
+      else if (s.k === 'box') { grow(s.at.x, s.at.y); grow(s.at.x + s.w, s.at.y + s.h); }
+      else if (o.at) {
+        const { w, h } = s.k === 'table' ? measureTable(ctx, page, results, o, s) : { w: 200, h: 24 };
+        grow(o.at.x, o.at.y); grow(o.at.x + w, o.at.y + h);
+      }
+    });
+    const label = measureLabel(ctx, o, shape);
+    if (label) { grow(label.x0, label.y0); grow(label.x1, label.y1); }
   }
   if (!Number.isFinite(x1 - x0) || !Number.isFinite(y1 - y0)) { x0 = 0; y0 = 0; x1 = 400; y1 = 300; }
   const pad = 20;
@@ -86,6 +91,7 @@ function tiles(chart: Chart, lay: ReturnType<typeof layout>): string[] {
 }
 
 export function printDocument(v: DocView, preview: boolean) {
+  if (preview && v.app.printPreviewOpen) return;
   if (!hasPrintable(v.store.page)) { void v.app.dlg.message('这一页没有可以打印的内容。'); return; }
   const paper = paperOf(v);
   let scalePct = 100, zoom = 1, pageIdx = v.store.doc.current;
@@ -93,7 +99,7 @@ export function printDocument(v: DocView, preview: boolean) {
     const chart = renderChart(v, 3000, pageIdx), lay = layout(chart, paper, scalePct), imgs = tiles(chart, lay);
     const root = document.createElement('div'); root.id = 'printroot';
     const style = document.createElement('style');
-    style.textContent = `@page{size:${paper.name} ${paper.landscape ? 'landscape' : 'portrait'};margin:${paper.margin}mm}@media print{body>*:not(#printroot):not(#printpreview){display:none!important}#printroot{display:block!important}#printroot img{display:block;width:100%;height:auto}#printroot .tile{break-after:page}#printroot .tile:last-child{break-after:auto}.pvbar{display:none!important}#printpreview{position:static!important;background:none!important}}`;
+    style.textContent = `@page{size:${paper.name} ${paper.landscape ? 'landscape' : 'portrait'};margin:${paper.margin}mm}@media print{body>*:not(#printroot){display:none!important}#printroot{display:block!important}#printroot img{display:block;width:100%;height:auto}#printroot .tile{break-after:page}#printroot .tile:last-child{break-after:auto}}`;
     root.append(style);
     for (const u of imgs) { const d = document.createElement('div'); d.className = 'tile'; const im = document.createElement('img'); im.src = u; d.append(im); root.append(d); }
     document.body.append(root);
@@ -101,7 +107,9 @@ export function printDocument(v: DocView, preview: boolean) {
   };
   if (!preview) { run(); return; }
 
-  const back = document.createElement('div'); back.id = 'printpreview';
+  const back = document.createElement('dialog'); back.id = 'printpreview';
+  back.setAttribute('aria-label', '打印预览');
+  back.onclose = () => back.remove();
   const bar = document.createElement('div'); bar.className = 'pvbar';
   const mk = (t: string, tip: string, fn: () => void) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = t; b.title = tip; b.onclick = fn; bar.append(b); return b; };
   const scroller = document.createElement('div'); scroller.className = 'pvscroll';
@@ -117,7 +125,7 @@ export function printDocument(v: DocView, preview: boolean) {
   const bigLab = document.createElement('label'); bigLab.className = 'pvbig'; bigLab.title = '本版暂缓：原版里这个选项在比例 100 和 200 时都是灰的，启用条件没有查清';
   const big = document.createElement('input'); big.type = 'checkbox'; big.disabled = true; bigLab.append(big, '打印大图表(L)'); bar.append(bigLab);
   mk('打印(P)…', '打印', () => run());
-  mk('关闭(C)', '关闭预览', () => back.remove());
+  mk('关闭(C)', '关闭预览', () => back.close());
   const status = document.createElement('div'); status.className = 'pvstatus';
   const draw = () => {
     const pages = v.store.doc.pages;
@@ -136,5 +144,6 @@ export function printDocument(v: DocView, preview: boolean) {
     zout.disabled = zoom <= 0.25; zin.disabled = zoom >= 4;
   };
   back.append(bar, scroller, status); document.body.append(back);
+  back.showModal();
   draw();
 }

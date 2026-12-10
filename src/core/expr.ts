@@ -68,7 +68,7 @@ function evalIn(e: Expr, env: EvalEnv): Q | undefined {
   switch (e.t) {
     case 'num': return Number.isFinite(e.v) ? (e.ang && radianMode ? q(1) : inMode(q(e.v, e.u ?? 'none'))) : undefined;
     case 'ref': return inMode(env.ref(e.id));
-    case 'x': return env.x;
+    case 'x': return inMode(env.x);
     case 'neg': { const a = evalExpr(e.a, env); return a && q(-a.v, a.u); }
     case 'bin': {
       const a = evalExpr(e.a, env), b = evalExpr(e.b, env);
@@ -217,7 +217,7 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
   }
   function unary(): Expr {
     skip();
-    if (peek() === '-') { i++; return { t: 'neg', a: unary() }; }
+    if (peek() === '-' || peek() === '−') { i++; return { t: 'neg', a: unary() }; }
     if (peek() === '+') { i++; return unary(); }
     return powr();
   }

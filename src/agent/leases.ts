@@ -79,6 +79,13 @@ export class AgentLeases {
 
   revokeAll() { for (const view of this.leases.keys()) this.revoke(view); }
 
+  expire() {
+    const now = Date.now();
+    for (const [view, lease] of this.leases) {
+      if (!lease.revoked && now >= lease.expires) this.revoke(view);
+    }
+  }
+
   canWrite(view: DocView, token: unknown) {
     const lease = this.leases.get(view);
     return !!lease && !lease.revoked && lease.token === token && Date.now() < lease.expires;

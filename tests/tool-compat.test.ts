@@ -18,14 +18,15 @@ const concat = (parts: Uint8Array[]) => { const b = new Uint8Array(parts.reduce(
 
 describe('工具兼容修复', () => {
   it('旧工具正文以新版记录保存时保留中文名、标签和前提', () => {
-    const sig = new Uint8Array(28); sig[0] = 4;
+    const sig = new Uint8Array(28); sig[0] = 4; sig[4] = 1;
+    const tool = new Uint8Array(36); tool[24] = 1;
     const point = new Uint8Array(16); point[6] = 1; point[8] = 4;
     const position = new Uint8Array(16), xy = new DataView(position.buffer);
     xy.setFloat64(0, 20, true); xy.setFloat64(8, 40, true);
     const text = new Uint8Array([0xb2, 0xe2, 0xca, 0xd4, 0, 0]);
     const label = new Uint8Array(30); label[0] = 6; label[22] = 4; label.set(text, 24);
     const prereq = new Uint8Array([1, 0, 0, 0, 1, 0, 0, 0]);
-    const legacy = readTools(concat([new TextEncoder().encode('GSP4'), rec(900, sig), rec(1002, new Uint8Array(36)),
+    const legacy = readTools(concat([new TextEncoder().encode('GSP4'), rec(900, sig), rec(1002, tool),
       rec(1100, text), rec(2000, point), rec(2005, label), rec(2201, position), rec(2007), rec(1204, prereq), rec(1003), rec(901)]))[0];
     expect(legacy.legacy).toBe(true);
     const st = new Store(); st.doc.tools = [legacy];

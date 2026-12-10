@@ -3,7 +3,7 @@ import './style.css';
 import { App } from './app';
 import { desktop } from './desktop';
 import { Store } from './core/store';
-import type { Doc } from './core/model';
+import { decodeDocumentJson } from './gsp/codec';
 import { startDesktopAgent } from './agent/desktop-agent';
 
 const root = document.querySelector<HTMLDivElement>('#app')!;
@@ -31,7 +31,7 @@ async function recoverDocuments() {
       if (!ok) { await desktop.deleteRecovery(name); continue; }
       const text = await desktop.readRecovery(name);
       if (!text) continue;
-      const doc = JSON.parse(text) as Doc;
+      const doc = decodeDocumentJson(text);
       if (!doc.name.endsWith('（恢复）')) doc.name += '（恢复）';
       // 沿用快照名，保存或放弃前一直保留一份可恢复的落盘内容。
       app.addView(new Store(doc, { unsaved: true }), undefined, name);

@@ -18,8 +18,8 @@ export function isCircleRadius(st: Store, object: Obj): boolean {
   return value?.k === 'num' && value.q.u === 'distance' && Number.isFinite(value.q.v) && value.q.v >= 0;
 }
 
-export function classOf(o: Obj): ObjClass {
-  const d = o.def;
+export function classOf(o: Obj, page?: Page): ObjClass {
+  const d = page ? baseGeometryDef(page, o.def) : o.def;
   if (isPointDef(d)) return 'point';
   if (isStraightDef(d)) return 'straight';
   if (isCircleDef(d)) return 'circle';
@@ -131,11 +131,14 @@ export function constructIntersections(st: Store, a: Id, b: Id): Obj[] {
       out.push(existing);
       continue;
     }
-    const probe = st.add({ k: 'inter', a, b, branch });
+    const probe = st.add({ k: 'inter', a, b, branch }, { labelShown: false });
     const p = ptOf(st, probe.id);
     const duplicate = p && samePoint(p, first);
     const reusedId = p && shared.find(id => { const q = ptOf(st, id); return q && G.dist(p, q) <= G.EPS; });
-    if (p && !duplicate && reusedId === undefined) out.push(probe);
+    if (p && !duplicate && reusedId === undefined) {
+      if (st.doc.settings.autoLabelPoints) st.showLabel(probe.id, true);
+      out.push(probe);
+    }
     else {
       st.page.objects.pop();
       st.page.nextId--;
@@ -147,16 +150,14 @@ export function constructIntersections(st: Store, a: Id, b: Id): Obj[] {
 }
 
 export function intersectionCount(st: Store, a: Id, b: Id): number {
-  let n = 0;
   const sa = shape(st, a), sb = shape(st, b);
   if (!sa || !sb) return 0;
   const asS = (s: Shape) => (isLine(s) ? s.s : undefined), asC = (s: Shape): G.Circ | undefined => (isCirc(s) ? s.c : s.k === 'arc' ? { c: s.c, r: s.r } : undefined);
   const x = asS(sa), y = asS(sb), c = asC(sa), d = asC(sb);
-  if (x && y) n = G.intersectStraights(x, y) ? 1 : 0;
-  else if (x && d) n = G.intersectStraightCircle(x, d).length;
-  else if (y && c) n = G.intersectStraightCircle(y, c).length;
-  else if (c && d) n = G.intersectCircles(c, d).length;
-  return n;
+  if (x && y) return G.intersectStraights(x, y) ? 1 : 0;
+  const straight = x ?? y, circle = c ?? d;
+  const hits = straight && circle ? G.intersectStraightCircle(straight, circle) : c && d ? G.intersectCircles(c, d) : [];
+  return hits.filter(p => (sa.k !== 'arc' || G.arcIncludesDirection(sa, p)) && (sb.k !== 'arc' || G.arcIncludesDirection(sb, p))).length;
 }
 
 export function constructParallelPerp(st: Store, kind: 'parallel' | 'perp', pt: Id, line: Id): Obj { return constructOnce(st, { k: kind, pt, line }); }
@@ -228,11 +229,13 @@ export function clipImageToPolygon(st: Store, image: Obj, polygon: Obj) {
 }
 
 export function constructInterior(st: Store, sel: Obj[]): Obj[] {
-  const points = sel.filter(o => classOf(o) === 'point');
+  const points = sel.filter(o => classOf(o, st.page) === 'point');
   if (points.length >= 3 && points.length === sel.length) return [st.add({ k: 'poly', pts: points.map(p => p.id) })];
-  return sel.filter(o => o.def.k === 'circle' || o.def.k === 'circle-seg' || o.def.k === 'arc-circle' || o.def.k === 'arc3').map(o => {
-    if (isCircleDef(o.def)) return st.add({ k: 'circle-int', circle: o.id });
-    return st.add({ k: 'arc-int', arc: o.id, mode: 'sector' });
+  return sel.flatMap(o => {
+    const type = classOf(o, st.page);
+    if (type === 'circle') return [st.add({ k: 'circle-int', circle: o.id })];
+    if (type === 'arc') return [st.add({ k: 'arc-int', arc: o.id, mode: 'sector' })];
+    return [];
   });
 }
 
@@ -410,11 +413,12 @@ export function dragSysUnit(st: Store, sys: Obj, unit: Id, p: Pt): boolean {
 /** 度量时给被度量的对象显示标签（参数选项“应用于度量过的对象”）：点直接显示，其它对象显示定义它的点。 */
 export function labelMeasured(st: Store, refs: Id[]) {
   const seen = new Set<Id>();
-  const show = (id: Id) => { if (seen.has(id)) return; seen.add(id); const o = st.get(id); if (o && classOf(o) === 'point') st.showLabel(id, true); };
+  const show = (id: Id) => { if (seen.has(id)) return; seen.add(id); const o = st.get(id); if (o && classOf(o, st.page) === 'point') st.showLabel(id, true); };
   for (const id of refs) {
     const o = st.get(id); if (!o) continue;
-    if (classOf(o) === 'point') show(id);
-    else if (classOf(o) !== 'sys') for (const p of parentsOf(o.def)) show(p);
+    const type = classOf(o, st.page);
+    if (type === 'point') show(id);
+    else if (type !== 'sys') for (const p of parentsOf(o.def)) show(p);
   }
 }
 

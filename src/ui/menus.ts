@@ -108,7 +108,7 @@ export function buildMenus(app: App, onlyRefresh = false) {
         const sub = makeItems(it.children, it.name ?? '');
         if (it.name === '颜色') {
           const sw = document.createElement('div'); sw.className = 'swrow';
-          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.onmousedown = e => e.preventDefault(); b.onclick = () => { const v = app.active; if (!v.agentLocked) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); closeMenus(); }; sw.append(b); }
+          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.onmousedown = e => e.preventDefault(); b.onclick = () => { const v = app.active; if (!v.agentLocked && !v.store.protectedReason) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); closeMenus(); }; sw.append(b); }
           sub.prepend(sw);
         }
         row.append(sub);
@@ -157,7 +157,7 @@ export function buildMenus(app: App, onlyRefresh = false) {
     document.addEventListener('mousedown', e => { if (!(e.target as HTMLElement).closest('#menubar')) closeMenus(); }, true);
     window.addEventListener('keydown', e => {
       if (e.key === 'Shift' && !shiftDown) { shiftDown = true; if (openTop) refreshStates(app); }
-      if (app.dlg.open) return;
+      if (app.dlg.open || app.printPreviewOpen) return;
       // 当前层先解释访问字母，即使用户仍按住 Alt。
       if (openTop) {
         const dd = openTop.querySelector(':scope > .dropdown') as HTMLElement;
@@ -184,7 +184,8 @@ let closeMenus: () => void = () => undefined;
 function refreshStates(app: App) {
   if (!app.active) return;
   const ctx: Ctx = app.ctx(shiftDown);
-  app.menubar.querySelectorAll<HTMLButtonElement>('.swrow .sw').forEach(b => { b.disabled = !queryCommand(36909, ctx).enabled; });
+  const colorEnabled = !ctx.view.store.protectedReason && queryCommand(36909, ctx).enabled;
+  app.menubar.querySelectorAll<HTMLButtonElement>('.swrow .sw').forEach(b => { b.disabled = !colorEnabled; });
   // 窗口菜单的文档列表
   const win = app.menubar.querySelector('.windowmenu');
   if (win && win.querySelectorAll('.docitem').length !== app.docs.length) {
@@ -230,7 +231,7 @@ export function contextItems(v: DocView): CItem[] {
   const s = analyse(v);
   if (s.n === 0) return [P(36870), P(36871), P(36874), SEP, P(36889), P(36896), SEP, P(36921), P(36922), P(36923), SEP, P(36970), P(36971), P(36975), SEP, P(36980), P(36981), P(36982), P(36983), SEP, P(36984), P(36985), P(36987), P(36988), P(36990), P(36991)];
   if (s.n > 1) return [P(36890), P(36891), P(36895), SEP, color, SEP, { cmd: 36911 }, { cmd: 36913 }, { cmd: 36915 }, SEP, P(36878), P(36879), P(36881)];
-  const o = s.objs[0], c = classOf(o);
+  const o = s.objs[0], c = classOf(o, v.store.page);
   const k = o.def.k;
   if (c === 'point') return [...(k === 'onpath' ? [P(36890), P(36893)] : k === 'free' ? [] : [P(36890)]), P(36895), SEP, ...sizes, color, SEP, { cmd: 36911, label: () => '隐藏点' }, { cmd: 36913 }, { cmd: 36914, label: () => '点的标签…' }, { cmd: 36915, label: () => '追踪点' }, { cmd: 36917, label: () => '生成点的动画' }, SEP, P(36939), SEP, ...(k === 'onpath' ? [P(36963)] : []), P(36964), P(36965), P(36966)];
   if (c === 'straight') return [...common('line'), SEP, P(36940), SEP, ...(k === 'seg' ? [P(36953)] : []), P(36968), ...(k === 'line' ? [P(36969)] : []), SEP, P(36987)];
@@ -245,7 +246,7 @@ export function contextItems(v: DocView): CItem[] {
   if (k === 'func') return [P(36894), P(36895), color, SEP, { cmd: 36911 }, { cmd: 36914 }, SEP, P(36976), P(36990)];
   if (k === 'table') return [P(36890), P(36895), color, SEP, { cmd: 36911 }, SEP, P(36973), SEP, P(36989)];
   if (k === 'button') return [P(36890), P(36895), color, SEP, { cmd: 36911 }, { cmd: 36914 }];
-  if (k === 'image') return [P(36895), color, SEP, { cmd: 36911 }, SEP, P(36977)];
+  if (c === 'image') return [P(36895), color, SEP, { cmd: 36911 }, SEP, P(36977)];
   if (k === 'text') return [P(36895), color, SEP, { cmd: 36911, label: () => '隐藏说明' }];
   return [P(36890), P(36895), SEP, { cmd: 36911 }];
 }
@@ -256,7 +257,7 @@ export class ContextMenu {
     this.el.className = 'dropdown ctxmenu'; this.el.hidden = true;
     document.addEventListener('mousedown', e => { if (!this.el.contains(e.target as Node)) this.hide(); }, true);
     window.addEventListener('keydown', e => {
-      if (this.el.hidden) return;
+      if (this.el.hidden || this.app.dlg.open || this.app.printPreviewOpen) return;
       if (menuKey(e, this.el, undefined, () => this.hide())) { e.preventDefault(); e.stopImmediatePropagation(); }
     }, true);
   }
@@ -271,8 +272,8 @@ export class ContextMenu {
           row.classList.add('sub'); row.dataset.access = 'C'; row.innerHTML = '<span class="ck"></span><span class="nm">颜色(C)</span><span class="arrow">▶</span>';
           const sub = document.createElement('div'); sub.className = 'dropdown';
           const sw = document.createElement('div'); sw.className = 'swrow';
-          const colorEnabled = queryCommand(36909, ctx).enabled;
-          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.disabled = !colorEnabled; b.onclick = () => { this.hide(); if (!v.agentLocked) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); }; sw.append(b); }
+          const colorEnabled = !v.store.protectedReason && queryCommand(36909, ctx).enabled;
+          for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.disabled = !colorEnabled; b.onclick = () => { this.hide(); if (!v.agentLocked && !v.store.protectedReason) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); }; sw.append(b); }
           sub.append(sw);
           if (colorEnabled) { const other = document.createElement('div'); other.className = 'item'; other.dataset.access = 'O'; other.innerHTML = '<span class="ck"></span><span class="nm">其它(O)…</span>'; other.onclick = () => { this.hide(); void this.app.exec(36909); }; sub.append(other); }
           row.append(sub);

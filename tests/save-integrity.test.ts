@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { decodeGsp, decodeFile, encodeGsp, encodeFile, encodeNgsp } from '../src/gsp/codec';
+import { decodeDocumentJson, decodeGsp, decodeFile, encodeGsp, encodeFile, encodeNgsp } from '../src/gsp/codec';
 import { compareContent, sourceSnapshot } from '../src/gsp/semantic';
-import { DEFAULT_DISPLAY, defaultStyle, newDoc, pageDisplay, type Doc, type Def } from '../src/core/model';
+import { DEFAULT_DISPLAY, defaultStyle, emptyPage, formatTableCell, newDoc, pageDisplay, type Doc, type Def } from '../src/core/model';
 import { readRecords } from '../src/gsp/records';
 import { Store } from '../src/core/store';
 import { evaluatePage, tableCellOf } from '../src/core/engine';
@@ -25,6 +25,148 @@ function rejectWithoutLoss(doc: Doc, path: string) {
 }
 
 describe('保存完整性与失败保护', () => {
+  it('识别失败的表格缓存经过撤消、恢复和新版课件时保留状态', () => {
+    const st = new Store();
+    const n = st.add({ k: 'param', name: 'n', value: 2, unit: 'none', showEdit: true });
+    st.add({ k: 'table', cols: [n.id], rows: [[1], [2]] }, { hidden: true });
+    const bytes = encodeGsp(st.doc);
+    const table = readRecords(bytes).records.find(r => r.tag === 2317)!;
+    const payload = new TextDecoder().decode(table.data.subarray(28));
+    const field = payload.indexOf('1.00');
+    expect(field).toBeGreaterThanOrEqual(0);
+    bytes[table.offset + 8 + 28 + new TextEncoder().encode(payload.slice(0, field)).length] = 88;
+
+    const imported = decodeGsp(bytes), reopened = new Store(imported.doc);
+    const rows = (doc: Doc) => {
+      const def = doc.pages[0].objects[1].def;
+      if (def.k !== 'table') throw new Error('没有读回表格');
+      return def.rows;
+    };
+    expect(rows(reopened.doc)).toEqual([['unrecognized'], [2]]);
+    expect(formatTableCell(rows(reopened.doc)[0][0], String)).toBe('无法解析');
+    expect(encodeFile(reopened.doc, imported.source)).toMatchObject({ ok: true, bytes });
+    expect(encodeFile(reopened.doc, undefined)).toMatchObject({ ok: false, unsupported: ['表格包含无法写入的单元格'] });
+    reopened.run('改名', () => { reopened.page.name = '改名后的页面'; });
+    reopened.doUndo();
+    expect(rows(reopened.doc)).toEqual([['unrecognized'], [2]]);
+    expect(decodeFile(encodeNgsp(reopened.doc), '表格.ngsp').doc).toEqual(reopened.doc);
+    const old = JSON.stringify(reopened.doc).replace('"unrecognized"', 'null');
+    expect(rows(decodeDocumentJson(old))).toEqual([['unrecognized'], [2]]);
+    expect(rows(decodeFile(new TextEncoder().encode(`NGSP1\n${old}`), '旧表格.ngsp').doc)).toEqual([['unrecognized'], [2]]);
+  });
+
+  it('拒绝没有课件页的损坏文件和当前页越界的新版课件', () => {
+    const doc = newDoc();
+    const bytes = (value: unknown) => new TextEncoder().encode(`NGSP1\n${JSON.stringify(value)}`);
+    expect(() => decodeGsp(new TextEncoder().encode('GSP4'))).toThrow('文件没有课件页或自定义工具');
+    for (const malformed of [{ ...doc, pages: [] }, { ...doc, current: 1 }, { ...doc, pages: [null] }]) {
+      expect(() => decodeFile(bytes(malformed), '损坏.ngsp')).toThrow('不是有效的新版课件');
+    }
+  });
+
+  it('原版课件在记录边界截断或缺对象时报告结构不完整', () => {
+    const doc = pointDoc();
+    doc.pages.push(emptyPage('第二页'));
+    const bytes = encodeGsp(doc);
+    const records = readRecords(bytes).records;
+    const object = records.find(r => r.tag === 2000)!;
+    const objectEnd = records.find(r => r.tag === 2007)!;
+    const [firstPageEnd, secondPageEnd] = records.filter(r => r.tag === 1001);
+    const end = records.at(-1)!;
+    const omit = (first: number, last: number) =>
+      Uint8Array.from(Buffer.concat([bytes.subarray(0, first), bytes.subarray(last)]));
+    for (const bad of [
+      bytes.subarray(0, end.offset),
+      bytes.subarray(0, firstPageEnd.offset),
+      omit(object.offset, objectEnd.offset + objectEnd.raw.length),
+      omit(firstPageEnd.offset + firstPageEnd.raw.length, secondPageEnd.offset + secondPageEnd.raw.length),
+    ]) {
+      expect(readRecords(bad).complete).toBe(true);
+      expect(() => decodeGsp(bad)).toThrow('文件结构不完整');
+    }
+  });
+
+  it('新版课件拒绝重复对象编号并修复过期的分配游标', () => {
+    const doc = pointDoc();
+    doc.pages.push(emptyPage('第二页'));
+    const second = doc.pages[1];
+    second.objects.push(structuredClone(doc.pages[0].objects[0]));
+    const decoded = decodeFile(encodeNgsp(doc), '编号.ngsp').doc;
+    decoded.current = 1;
+    const store = new Store(decoded);
+    expect(store.add({ k: 'free', x: 3, y: 4 }).id).toBe(11);
+    second.objects.push(structuredClone(second.objects[0]));
+    expect(() => decodeFile(encodeNgsp(doc), '重复编号.ngsp')).toThrow('不是有效的新版课件');
+    expect(() => decodeDocumentJson(JSON.stringify(doc))).toThrow('不是有效的新版课件');
+  });
+
+  it('移动多种来源路径点时只改参数记录并保留其它字节', () => {
+    const st = new Store();
+    const a = st.add({ k: 'free', x: 120, y: 140 }).id;
+    const b = st.add({ k: 'free', x: 300, y: 140 }).id;
+    const c = st.add({ k: 'free', x: 170, y: 30 }).id;
+    const paths = (['seg', 'line', 'ray'] as const).map(k => st.add({ k, a, b }).id);
+    const circle = st.add({ k: 'circle', c: a, p: b }).id;
+    const arc = st.add({ k: 'arc3', a, b, c }).id;
+    const perpendicular = st.add({ k: 'perp', pt: c, line: paths[1] }).id;
+    const sys = createSystem(st, { x: 330, y: 300 });
+    if (sys.def.k !== 'sys') throw new Error('坐标系');
+    const axis = sys.def.axisY;
+    const parallel = st.add({ k: 'parallel', pt: c, line: axis }).id;
+    const points = [
+      ...[...paths, circle, arc, perpendicular].map(path => st.add({ k: 'onpath', path, t: 0.25 })),
+      ...[axis, parallel].map(path => st.add({ k: 'onpath', path, t: 50, abs: true })),
+    ];
+    const base = encodeGsp(st.doc);
+    const bytes = new Uint8Array(base.length + 12);
+    bytes.set(base.subarray(0, -8));
+    bytes.set([4, 0, 0, 0, 48, 35, 0, 0, 42, 0, 0, 0], base.length - 8); // 9008，已知边界，内容未解码
+    bytes.set(base.subarray(-8), base.length + 4);
+    const input = decodeGsp(bytes);
+    const changed = points.map((point, i) => {
+      const object = input.doc.pages[0].objects[point.id - 1];
+      if (object.def.k !== 'onpath') throw new Error('路径点');
+      object.def.t = object.def.abs ? -25 : i === 3 ? -1.2 : 0.75;
+      return object.def.t;
+    });
+
+    const saved = encodeFile(input.doc, input.source);
+    if (!saved.ok) throw new Error(saved.reason);
+    const output = decodeGsp(saved.bytes).doc.pages[0];
+    points.forEach(({ id }, i) => {
+      const def = output.objects[id - 1].def;
+      if (def.k !== 'onpath') throw new Error('路径点');
+      expect(def.t).toBeCloseTo(changed[i], 10);
+    });
+    const unchanged = (file: Uint8Array) => readRecords(file).records.map(record =>
+      record.tag === 2003 && record.data[0] === 15 ? { tag: record.tag, type: record.data[2] } : record.raw);
+    expect(unchanged(saved.bytes)).toEqual(unchanged(bytes));
+  });
+
+  it('逐页保存有效背景颜色，并且能只改来源颜色表的背景项', () => {
+    const doc = pointDoc();
+    doc.settings.display = { ...DEFAULT_DISPLAY, background: '#F0F1F2' };
+    doc.pages.push({ ...emptyPage('第二页'), background: '#123456' }, { ...emptyPage('第三页'), background: '#ffffff' });
+    const saved = encodeFile(doc, undefined);
+    if (!saved.ok) throw new Error(saved.reason);
+    const opened = decodeGsp(saved.bytes);
+    expect(opened.doc.pages.map(page => pageDisplay(opened.doc, page).background)).toEqual(['#f0f1f2', '#123456', '#ffffff']);
+    expect(compareContent(doc, opened.doc)).toEqual([]);
+    opened.doc.pages[1].background = '#ffffff';
+    const changed = encodeFile(opened.doc, opened.source);
+    if (!changed.ok) throw new Error(changed.reason);
+    const reread = decodeGsp(changed.bytes).doc;
+    expect(reread.pages.map(page => pageDisplay(reread, page).background)).toEqual(['#f0f1f2', '#ffffff', '#ffffff']);
+    const originalRecords = readRecords(saved.bytes).records;
+    const differences = readRecords(changed.bytes).records.flatMap((r, i) => {
+      const old = originalRecords[i];
+      return r.raw.every((value, offset) => value === old.raw[offset]) ? [] : [r.tag, [...r.data]];
+    });
+    expect(differences).toEqual([10020, [7, 0, 255, 255, 255, 0]]);
+    doc.pages[1].background = '无法表示的颜色';
+    rejectWithoutLoss(doc, 'pages.1.background');
+  });
+
   it('重编码保留数字页名、参数精度及参数和函数的工具标签', () => {
     const st = new Store();
     st.page.name = '141';
@@ -323,6 +465,26 @@ describe('保存完整性与失败保护', () => {
     expect(saved.ok).toBe(true);
     if (saved.ok) expect(saved.bytes).toEqual(bytes);
   });
+  it('新版来源保存时所在页和滚动位置不会阻止结构修改', () => {
+    const doc = pointDoc();
+    doc.pages.push({ ...emptyPage('第二页'), scroll: { x: 150, y: -75 } });
+    doc.current = 1;
+    const first = encodeFile(doc, undefined);
+    if (!first.ok) throw new Error(first.reason);
+    const opened = decodeGsp(first.bytes);
+    expect(opened.doc.current).toBe(1);
+    expect(opened.doc.pages[1].scroll).toEqual({ x: 150, y: -75 });
+    for (const [original, source] of [[doc, first.source], [opened.doc, opened.source]] as const) {
+      const store = new Store(original);
+      store.add({ k: 'free', x: 500, y: 200 });
+      const saved = encodeFile(store.doc, source);
+      if (!saved.ok) throw new Error(saved.reason);
+      const again = decodeGsp(saved.bytes);
+      expect(again.doc.current).toBe(1);
+      expect(again.doc.pages[1].scroll).toEqual({ x: 150, y: -75 });
+      expect(again.doc.pages[1].objects.map(o => o.def)).toEqual([{ k: 'free', x: 500, y: 200 }]);
+    }
+  });
   it('修改不复用旧字节，撤销至导入内容后恢复原样输出', () => {
     const bytes = encodeGsp(pointDoc()), imported = decodeGsp(bytes);
     const def = imported.doc.pages[0].objects[0].def;
@@ -357,11 +519,20 @@ describe('保存完整性与失败保护', () => {
     const point = imported.doc.pages[0].objects[0];
     if (point.def.k !== 'free') throw new Error('点');
     point.def.x += 10; point.style.color = '#123456';
+    point.labelDx = 47; point.labelDy = -19;
     const moved = encodeFile(imported.doc, imported.source);
     expect(moved.ok).toBe(true);
     if (!moved.ok) throw new Error(moved.reason);
-    expect(decodeGsp(moved.bytes).doc.pages[0].objects[0]).toMatchObject({ def: { x: 110 }, style: { color: '#123456' } });
+    expect(decodeGsp(moved.bytes).doc.pages[0].objects[0]).toMatchObject({ def: { x: 110 }, style: { color: '#123456' }, labelDx: 47, labelDy: -19 });
     expect(moved.bytes.slice(-20, -8)).toEqual(extra); // 未理解的记录逐字节保留
+    const record = readRecords(bytes).records.find(r => r.tag === 2005)!;
+    const oldLabel = Uint8Array.from(record.data), labelView = new DataView(oldLabel.buffer);
+    labelView.setInt16(6, 49, true); labelView.setInt16(8, -20, true);
+    expect(readRecords(moved.bytes).records.find(r => r.tag === 2005)?.data).toEqual(oldLabel);
+    point.labelDx = 6; point.labelDy = 6;
+    const restored = encodeFile(imported.doc, moved.source);
+    if (!restored.ok) throw new Error(restored.reason);
+    expect(readRecords(restored.bytes).records.find(r => r.tag === 2005)?.data).toEqual(record.data);
     imported.doc.pages[0].objects[0].label = '新标签';
     expect(encodeFile(imported.doc, imported.source)).toMatchObject({ ok: false, unsupported: ['来源课件含有尚不能确认完整保留的格式信息'] });
     expect(decodeFile(encodeNgsp(imported.doc), '修改.ngsp').doc).toEqual(imported.doc);
@@ -422,9 +593,9 @@ describe('保存完整性与失败保护', () => {
     if (!encoded.ok) throw new Error(encoded.reason);
     expect(compareContent(doc, decodeGsp(encoded.bytes).doc)).toEqual([]);
   });
-  it('显示精度、背景和纸型等不能写成原版格式时拒绝', () => {
+  it('显示设置和纸型不能写成原版格式时拒绝', () => {
     const doc = pointDoc();
-    doc.settings.display = { angleUnit: 'deg', anglePrec: 4, distUnit: 'cm', distPrec: 3, otherPrec: 5, background: '#ffff00', selected: '#d000d0', mathItalic: true };
+    doc.settings.display = { angleUnit: 'deg', anglePrec: 4, distUnit: 'cm', distPrec: 3, otherPrec: 5, background: '#ffff00', selected: '#112233', mathItalic: true };
     rejectWithoutLoss(doc, 'settings.display');
     delete doc.settings.display;
     doc.paper.landscape = true;

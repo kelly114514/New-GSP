@@ -13,6 +13,8 @@ export function describeDifference(path: string): string {
   const match = /^pages\.(\d+)\.objects\.(\d+)\.(.+)/.exec(path);
   const labels: Record<string, string> = { settings: '文档显示设置', paper: '页面设置', tools: '自定义工具', labelDx: '标签位置', labelDy: '标签位置', label: '标签文字', labelShown: '标签显示', hidden: '隐藏状态', trace: '追踪设置', style: '外观样式', at: '文字位置', def: '构造或文本内容', anim: '动画设置', unselectable: '选择设置', colorBy: '参数着色' };
   if (match) return `第${Number(match[1]) + 1}页第${Number(match[2]) + 1}个对象的${labels[match[3].split('.')[0]] ?? '属性'}`;
+  const pageBackground = /^pages\.(\d+)\.background$/.exec(path);
+  if (pageBackground) return `第${Number(pageBackground[1]) + 1}页的背景颜色`;
   if (path.startsWith('pages.')) return '页面内容或标签计数';
   return labels[path.split('.')[0]] ?? '课件内容';
 }
@@ -70,6 +72,10 @@ function objectContent(o: Obj, page: Page, ids: Map<number, number>) {
   const style = { ...(def.k === 'text' ? {} : { color: o.style.color }), ...(point ? { pointSize: o.style.pointSize } : {}), ...(line ? { width: o.style.width, dash: o.style.dash } : {}), ...(region ? { fillAlpha: Math.round((o.style.fillAlpha ?? 0.5) * 255) / 255 } : {}) };
   const { id: _id, src: _src, style: _style, def: _def, ...rest } = o;
   const content = { ...rest, label: o.label ?? (def.k === 'param' || def.k === 'func' ? def.name : undefined), trace: !!o.trace, unselectable: !!o.unselectable, def, style };
+  if (o.label !== undefined && point && isPointDef(def)) {
+    content.labelDx ??= 6;
+    content.labelDy ??= 6;
+  }
   if (def.k === 'button') content.at ??= def.at;
   if (def.k === 'calc' || def.k === 'measure') content.valueDisplay ??= defaultValueDisplay(o);
   if (content.colorBy) content.colorBy = { ...content.colorBy, param: ids.get(content.colorBy.param) ?? content.colorBy.param };
@@ -83,7 +89,8 @@ export function documentContent(doc: Doc): unknown {
     settings: { ...doc.settings, display: doc.pages[0] ? pageDisplay(doc, doc.pages[0]) : { ...DEFAULT_DISPLAY, ...doc.settings.display } }, paper: doc.paper, tools: doc.tools ?? [],
     pages: doc.pages.map(page => {
       const ids = new Map(page.objects.map((o, i) => [o.id, i + 1]));
-      return { name: page.name, labelCounter: page.labelCounter, labelCounters: page.labelCounters ?? {}, autoSnap: pageAutoSnap(page), display: pageDisplay(doc, page), transforms: (page.transforms ?? []).map(t => ({ ...t, src: ids.get(t.src) ?? t.src, img: ids.get(t.img) ?? t.img })), savedSelection: (page.savedSelection ?? []).map(id => ids.get(id) ?? id), objects: page.objects.map(o => objectContent(o, page, ids)) };
+      const display = pageDisplay(doc, page);
+      return { name: page.name, labelCounter: page.labelCounter, labelCounters: page.labelCounters ?? {}, autoSnap: pageAutoSnap(page), display, background: display.background.toLowerCase(), transforms: (page.transforms ?? []).map(t => ({ ...t, src: ids.get(t.src) ?? t.src, img: ids.get(t.img) ?? t.img })), savedSelection: (page.savedSelection ?? []).map(id => ids.get(id) ?? id), objects: page.objects.map(o => objectContent(o, page, ids)) };
     }),
   };
 }
@@ -122,7 +129,7 @@ export function compareContent(before: Doc, after: Doc): ContentDifference[] {
     // 来源标记不是显示设置；实际精度、字体样式等即使来自文件也必须完整比较。
     if (path === 'settings.display' || /^pages\.\d+\.display$/.test(path)) {
       const plain = (d: unknown) => {
-        const { fromFile: _source, mathItalicKnown: _known, textStyles, ...prefs } = (d ?? {}) as Partial<DisplayPrefs>;
+        const { fromFile: _source, mathItalicKnown: _known, background: _background, textStyles, ...prefs } = (d ?? {}) as Partial<DisplayPrefs>;
         const styles: Record<string, Record<string, unknown>> = {};
         for (const cat of Object.keys(textStyles ?? {}).sort()) {
           const style = textStyles?.[cat as TextCat] as Record<string, unknown> | undefined;

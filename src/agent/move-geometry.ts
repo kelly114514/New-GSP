@@ -12,7 +12,7 @@ export function moveGeometry(store: Store, args: Parameters, resolve: (input: un
   const selected = targets(args.objects, 'objects', resolve);
   const roots = movableRoots(store, selected), requested = new Set(selected);
   const one = selected.length === 1 ? store.get(selected[0]) : undefined;
-  if (mode === 'move' && one && classOf(one) === 'point' && !roots.free.has(one.id) && !roots.path.has(one.id)) {
+  if (mode === 'move' && one && classOf(one, store.page) === 'point' && !roots.free.has(one.id) && !roots.path.has(one.id)) {
     throw new AgentError('invalid_geometry', '派生点需要移动它的构造前提');
   }
   let transform: (point: Pt) => Pt;

@@ -1,12 +1,12 @@
 /** 文件编解码：原版 .gsp（已用原版生成的样本核实的子集）与新版课件 .ngsp（完整、无损）。 */
-import { readRecords, type RecordEntry } from './records';
+import { checkGspStructure, readRecords, type RecordEntry } from './records';
 import { buttonSize } from '../core/button';
 import { hasStructure, isCoordinateCacheMarkup, isPlainTextMarkup, isTableTextMarkup, readRichText, readRichTextRuns, readRichTextTree, type RichNode } from './richtext';
 import { bitmapPng, legacyBitmap } from './bitmap';
 import { ANIMATION_SPEED_FIELDS, animationSpeedFromFile, originalAnimationOptions } from './animation';
 import { fontRecord, originalFontName } from './fonts';
 import { compareContent, describeDifference, sourceSnapshot } from './semantic';
-import { type FuncForm, DEFAULT_DISPLAY, TEXT_CATS, TEXT_DEFAULTS, TEXT_REF, VALUE_DISPLAYS, baseGeometryDef, defaultValueDisplay, formatTableCell, type DisplayPrefs, type TextStyle, newDoc, emptyPage, defaultStyle, parentsOf, isArcDef, isCircleDef, isPointDef, isStraightDef, pageAutoSnap, pageDisplay, type Def, type Doc, type EmbeddedTool, type Id, type LabelFamily, type Obj, type Page, type Style, type TableCell, type TableTextCell } from '../core/model';
+import { type FuncForm, DEFAULT_DISPLAY, TEXT_CATS, TEXT_DEFAULTS, TEXT_REF, VALUE_DISPLAYS, baseGeometryDef, byId, defaultValueDisplay, formatTableCell, type DisplayPrefs, type TextStyle, newDoc, emptyPage, defaultStyle, parentsOf, isArcDef, isCircleDef, isPointDef, isStraightDef, pageAutoSnap, pageDisplay, type Def, type Doc, type EmbeddedTool, type Id, type LabelFamily, type Obj, type Page, type Style, type TableCell, type TableTextCell } from '../core/model';
 import { CM, cmToPx, evalExpr, EXPR_PRECEDENCE, type Expr } from '../core/expr';
 import { BISECTOR_PARAMETER_SCALE, evaluatePage, evaluateTargets, polygonEdgeAt, tableCellOf, type Results } from '../core/engine';
 import { imageBox, imageCorners, type Affine } from '../core/image';
@@ -1218,7 +1218,7 @@ function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false,
       });
     }
     {
-      const bg = page.background;
+      const bg = display.background;
       if (bg && /^#[0-9a-f]{6}$/i.test(bg) && bg.toLowerCase() !== '#ffffff') {
         // 颜色表按全库最常见的出厂值写，第 7 项为背景
         const table = ['ff0000', '000080', '008000', '8a66d9', '800080', '800000', 'ff00ff', bg.slice(1), 'c0c0c0', '000000', 'ff8000', '000000', '606060', '404040', 'ff0000'];
@@ -1264,7 +1264,7 @@ function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false,
 interface RawObj { styleFont?: import('../core/model').FontSpec; pageFonts?: string[]; labelCustom?: boolean; bitmap?: Uint8Array; d2309?: Uint8Array; d2314?: Uint8Array; fonts?: string[]; d2308?: Uint8Array; imgIndex?: number; headIndex?: number; d2316?: Uint8Array; d2216?: Uint8Array; d2307?: Uint8Array; rect2307?: [number, number]; rect2210?: [number, number, number, number]; d2317?: Uint8Array; d2318?: DataView; d2319?: DataView; d2300?: Uint8Array; rect2200?: [number, number, number, number]; d2310?: Uint8Array; d2311?: Uint8Array; d2306?: Uint8Array; rect?: [number, number, number, number]; method: number; cat: number; kind: number; hidden: boolean; trace: boolean; color: string; dash: 'solid' | 'dash' | 'dot'; width: number; pointSize: number; alpha: number; parents: number[]; p3?: DataView; pos?: [number, number]; label?: string; labelShown: boolean; labelPos?: [number, number]; has: Set<number> }
 
 /** 把 1002…1003 的记录打包成内嵌工具：取名称（1100）、前提条件（1204）、注释（9007），其余原样保存。 */
-function isLegacyContainer(recs: RecordEntry[]): boolean {
+function isLegacyContainer(recs: readonly RecordEntry[]): boolean {
   const signature = recs.find(r => r.tag === 900)?.data;
   return signature?.[0] === 4 && signature[1] === 0;
 }
@@ -1280,12 +1280,25 @@ function makeTool(recs: RecordEntry[], legacy = false): EmbeddedTool {
 }
 
 type RawTextStyle = { name: string; size: number; bold: boolean; italic: boolean; underline: boolean };
-function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
+function readPageScroll(data: Uint8Array): Page['scroll'] {
+  if (data.length < 8) return { x: 0, y: 0 };
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return { x: view.getInt16(4, true), y: view.getInt16(6, true) };
+}
+
+function readCurrentPage(records: readonly RecordEntry[], pages: number): number {
+  const data = records.find(r => r.tag === 900)?.data;
+  if (!data || data.length < 18) return 0;
+  const current = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint16(16, true);
+  return current < pages ? current : 0;
+}
+
+function parseRaw(recs: readonly RecordEntry[], _toolMode = false, legacyTool = false) {
   const scrolls: { x: number; y: number }[] = [];
   const snaps: boolean[] = [];
   const textTable: RawTextStyle[] = [], pageTextTables: RawTextStyle[][] = [];
   const mathItalicFlags: (boolean | undefined)[] = [];
-  const precisions: number[] = [], pagePrecisions: number[][] = [], angleUnitCodes: (number | undefined)[] = []; let angleUnitCode: number | undefined, background: string | undefined; const backgrounds: (string | undefined)[] = [];
+  const precisions: number[] = [], pagePrecisions: number[][] = [], angleUnitCodes: (number | undefined)[] = []; let angleUnitCode: number | undefined; const backgrounds: (string | undefined)[] = [];
   const pages: RawObj[][] = [], counters: number[] = [], names: (string | undefined)[] = [], resources: Uint8Array[] = [], fonts: string[] = [], transforms: { src: number; img: number; name: string }[][] = [];
   const labelCounters: NonNullable<Page['labelCounters']>[] = [];
   const tools: EmbeddedTool[] = [];
@@ -1310,7 +1323,8 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
       const comp = (at: number) => { const x = r.data.length >= at + 2 ? v.getUint16(at, true) : 1; return x >= 1 && x <= 256 ? x - 1 : 0; };
       pageStyles.push({ name: pageFonts[v.getUint16(0, true)] ?? 'Arial', size, bold: v.getUint16(4, true) === 2, italic: v.getUint16(6, true) === 2, underline: v.getUint16(8, true) === 2, color: rgb(comp(14), comp(16), comp(18)) });
     }
-    else if (r.tag === 1000) { page = []; pages.push(page); pagePrecisions.push([]); pageTextTables.push([]); pageFonts = []; pageStyles = []; counters.push(0); scrolls.push(r.data.length >= 8 ? { x: v.getInt16(4, true), y: v.getInt16(6, true) } : { x: 0, y: 0 }); snaps.push(r.data.length >= 12 && v.getUint16(10, true) !== 0); names.push(undefined); transforms.push([]); cur = undefined; }
+    else if (r.tag === 1000) { page = []; pages.push(page); pagePrecisions.push([]); pageTextTables.push([]); pageFonts = []; pageStyles = []; counters.push(0); scrolls.push(readPageScroll(r.data)); snaps.push(r.data.length >= 12 && v.getUint16(10, true) !== 0); names.push(undefined); transforms.push([]); cur = undefined; }
+    else if (r.tag === 1001) { page = undefined; cur = undefined; }
     else if (r.tag === 9000 && page && r.data.length % 4 === 0) {
       const ids = savedSelection[pages.length - 1] ??= [];
       for (let at = 0; at < r.data.length; at += 4) ids.push(v.getUint32(at, true));
@@ -1325,7 +1339,7 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
     else if (r.tag === 10005 && page && r.data.length >= 2) mathItalicFlags[pages.length - 1] = v.getUint16(0, true) !== 0;
     // 颜色表 10020 = [u16 序号][R G B][0]，共 15 项；序号 7 是绘图区背景（全库 1,308 份有这张表，268 份背景不是白色，截图核对）
     // 每页各有一张；幂函数.gsp 第 1 页白色、第 2 页黑色
-    else if (r.tag === 10020 && page && r.data.length >= 5 && v.getUint16(0, true) === 7) { const c = rgb(r.data[2], r.data[3], r.data[4]); backgrounds[pages.length - 1] = c; if (pages.length === 1) background = c; }
+    else if (r.tag === 10020 && page && r.data.length >= 5 && v.getUint16(0, true) === 7) backgrounds[pages.length - 1] = rgb(r.data[2], r.data[3], r.data[4]);
     else if (r.tag === 10044 && page && r.data.length > 26) {
       // 六类文本的文档样式（标签、标题、数值、按钮、表格、坐标轴）：[序号][?][?][字号][粗 1/2][斜 1/2][下划线 1/2]…偏移 26 字体名
       const z = r.data.indexOf(0, 26);
@@ -1378,7 +1392,7 @@ function parseRaw(recs: RecordEntry[], _toolMode = false, legacyTool = false) {
       else if (r.tag === 2005 && r.data.length >= 24) { const n = v.getUint16(22, true); if (24 + n <= r.data.length) { cur.label = legacyText(r.data.subarray(24, 24 + n), legacyTool); cur.labelShown = v.getUint16(2, true) !== 0; cur.labelCustom = v.getUint16(4, true) !== 0; cur.labelPos = [v.getInt16(6, true), v.getInt16(8, true)]; } }
     }
   }
-  return { pages, counters, labelCounters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, background, backgrounds, names, resources, fonts, transforms, savedSelection, tools, mathItalicFlags };
+  return { pages, counters, labelCounters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, backgrounds, names, resources, fonts, transforms, savedSelection, tools, mathItalicFlags };
 }
 
 function readTableText(bytes: Uint8Array): TableTextCell | undefined {
@@ -1397,7 +1411,7 @@ function tableRows(bytes: Uint8Array, columns: ('number' | 'coords' | 'text')[])
   const marks: number[] = [];
   const number = (text = '') => {
     const value = Number(text.replace(/[–−]/g, '-').replace(/,/g, ''));
-    return text.trim() !== '' && Number.isFinite(value) ? value : NaN;
+    return text.trim() !== '' && Number.isFinite(value) ? value : undefined;
   };
   while (i < bytes.length) {
     if (bytes[i] === 48 && bytes[i + 1] !== 46) { marks.push(cells.length); i++; continue; }
@@ -1427,7 +1441,7 @@ function tableRows(bytes: Uint8Array, columns: ('number' | 'coords' | 'text')[])
     }
     const column = cells.length < nc ? cells.length : cells.length - (marks.at(-1) ?? 0);
     if (columns[column] === 'text') {
-      cells.push(readTableText(bytes.subarray(start, i)) ?? NaN);
+      cells.push(readTableText(bytes.subarray(start, i)) ?? 'unrecognized');
       continue;
     }
     const text = parts.length === 1 ? parts[0].trim() : undefined;
@@ -1438,12 +1452,12 @@ function tableRows(bytes: Uint8Array, columns: ('number' | 'coords' | 'text')[])
     else if (markup === '<!A5>' || markup === '<H<!103><!A5>>') cells.push(markup === '<!A5>' ? 'positive-infinity' : 'negative-infinity');
     else if (!symbolic && (text === '∞' || text === '−∞' || text === '–∞')) cells.push(text === '∞' ? 'positive-infinity' : 'negative-infinity');
     else if (!symbolic && text === '未定义') cells.push('undefined');
-    else if (symbolic) cells.push(NaN); // 未识别的公式保留单元位置并在写回时提示。
+    else if (symbolic) cells.push('unrecognized'); // 未识别的公式保留单元位置并在写回时提示。
     else if (cells.length >= nc && columns[column] === 'coords') {
       const [open, x, comma, y, close] = parts;
       const a = number(x), b = number(y);
-      cells.push(open === '(' && comma?.trim() === ',' && close === ')' && parts.length === 5 && Number.isFinite(a) && Number.isFinite(b) ? [a, b] : NaN);
-    } else cells.push(number(parts[0]));
+      cells.push(open === '(' && comma?.trim() === ',' && close === ')' && parts.length === 5 && a !== undefined && b !== undefined ? [a, b] : 'unrecognized');
+    } else cells.push(number(parts[0]) ?? 'unrecognized');
   }
   // 表头：第一批 nc 个单元前的标记都属于开头
   const rows: TableCell[][] = [];
@@ -1610,10 +1624,13 @@ const DECODERS: Record<number, Mk> = {
 export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?: boolean; fullAnchorCheck?: boolean } = {}): DecodeResult {
   const rd = readRecords(bytes);
   if (!rd.complete) throw new Error(`文件结构不完整：${rd.warnings.join('；')}`);
+  if (!rd.records.length) throw new Error('文件没有课件页或自定义工具');
+  checkGspStructure(rd.records, opts.tool);
   const fileCompat = rd.records.find(r => r.tag === 902)?.data;
   const ownCompat = compat('file');
   const legacyDecimalRefs = fileCompat?.length === ownCompat.length && ownCompat.every((byte, i) => fileCompat[i] === byte);
-  const { pages: rawPages, counters, labelCounters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, background, backgrounds, names, resources, fonts: fontTable, transforms: rawTransforms, savedSelection, tools: rawTools, mathItalicFlags } = parseRaw(rd.records, opts.tool, opts.legacyTool);
+  const { pages: rawPages, counters, labelCounters, scrolls, snaps, textTable, pageTextTables, precisions, pagePrecisions, angleUnitCode, angleUnitCodes, backgrounds, names, resources, fonts: fontTable, transforms: rawTransforms, savedSelection, tools: rawTools, mathItalicFlags } = parseRaw(rd.records, opts.tool, opts.legacyTool);
+  if (!rawPages.length && !rawTools.length) throw new Error('文件没有课件页或自定义工具');
   const angleUnit = angleUnitCode === 0 ? 'rad' : angleUnitCode === 2 ? 'dir' : 'deg';
   const doc = newDoc('未命名');
   doc.pages = [];
@@ -1756,7 +1773,7 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
       }
       else if (r.cat === 0 && (r.kind === 36 || r.kind === 37) && (r.method === 50 || r.method === 51) && r.parents.length === 2) def = { k: 'measure', m: 'equation', refs: r.parents.map(ids) };
       else if (r.cat === 0 && r.kind === 34 && r.method === 49 && r.parents.length === 2) def = { k: 'measure', m: 'coords', refs: r.parents.map(ids) };
-      else if (r.cat === 17 && r.kind === 83 && r.method === 91 && r.d2317 && r.parents.length >= 1) {
+      else if (r.cat === 17 && r.kind === 83 && r.method === 91 && r.d2317 && r.d2317.length >= 28 && r.parents.length >= 1) {
         const dv = new DataView(r.d2317.buffer, r.d2317.byteOffset, r.d2317.byteLength);
         const columns = r.parents.map(id => {
           const source = sysCandidates.get(id);
@@ -1973,14 +1990,11 @@ export function decodeGsp(bytes: Uint8Array, opts: { tool?: boolean; legacyTool?
   // 数学标签用斜体（页设置 10005）：第 1 页的值是文档级，其余页只在与文档级不同时记在页上。
   if (mathItalicFlags[0] !== undefined) doc.settings.display = { ...DEFAULT_DISPLAY, ...doc.settings.display, fromFile: true, mathItalic: mathItalicFlags[0], mathItalicKnown: true };
   doc.pages.forEach((pg, i) => { if (i > 0 && mathItalicFlags[i] !== undefined && mathItalicFlags[i] !== (mathItalicFlags[0] ?? DEFAULT_DISPLAY.mathItalic)) pg.display = { ...pg.display, mathItalic: mathItalicFlags[i] }; });
-  void background;
-  doc.pages.forEach((pg, i) => { const c = backgrounds[i]; if (c && c !== '#ffffff') pg.background = c; });   // 没有颜色表的页按原版缺省（白色）
-  doc.current = 0;
+  doc.pages.forEach((pg, i) => { if (backgrounds[i]) pg.background = backgrounds[i]; });
+  // 900 偏移 16：保存时显示的页（0 起）；原版打开文件时停在这一页。
+  doc.current = readCurrentPage(rd.records, doc.pages.length);
   const source: Source = { kind: 'gsp', bytes: Uint8Array.from(bytes), unmodifiedJson: sourceSnapshot(doc) };
   if (unknown) { source.protectedReason = `含有 ${unknown} 个新版暂不支持的对象`; notes.push(`文件里有 ${unknown} 个对象新版还不能处理，课件已按只读打开：可以查看和演示，不能编辑；不修改时可以原样另存。`); }
-  // 900 偏移 16：保存时显示的页（0 起）；原版打开文件时停在这一页。
-  const sig900 = rd.records.find(r => r.tag === 900)?.data;
-  if (sig900 && sig900.length >= 18) { const cur = new DataView(sig900.buffer, sig900.byteOffset, sig900.byteLength).getUint16(16, true); if (cur < doc.pages.length) doc.current = cur; }
   return { doc, source, notes };
 }
 
@@ -2005,6 +2019,7 @@ export function readTools(bytes: Uint8Array): EmbeddedTool[] {
 /** 解析一个工具的对象：返回只有这个工具的“页”。对象 ID 就是工具内的 1 起序号；每个对象的 `src` 记着原始方法/大类/类型。 */
 export function decodeToolBody(t: EmbeddedTool): { page: Page; unknown: string[] } {
   const rd = readRecords(cat([enc.encode('GSP4'), b64ToBytes(t.data)]));
+  if (!rd.complete || rd.records[0]?.tag !== 1002 || rd.records.at(-1)?.tag !== 1003) throw new Error('自定义工具记录不完整');
   const body = rd.records.filter(r => r.tag !== 1002 && r.tag !== 1003 && r.tag !== 1100);
   const bytes = cat([enc.encode('GSP4'), recBytes(1000, new Uint8Array(36)), ...body.map(r => r.raw), recBytes(1001), recBytes(901)]);
   const page = decodeGsp(bytes, { tool: true, legacyTool: t.legacy }).doc.pages[0];
@@ -2162,28 +2177,55 @@ export function encodeToolBody(objects: Obj[], name: string, prereq: number[], c
 }
 
 // ======================= 统一入口 =======================
+/** 新版课件及恢复快照共用文档结构检查。恢复快照默认采用当前迭代序列。 */
+export function decodeDocumentJson(json: string, fromNgsp = false): Doc {
+  const data = JSON.parse(json) as (Doc & { randomIterationVersion?: number }) | null;
+  const invalid = () => new Error('不是有效的新版课件');
+  if (!data || typeof data.name !== 'string' || !data.settings || typeof data.settings !== 'object' ||
+      !data.paper || typeof data.paper !== 'object' || !Array.isArray(data.pages) ||
+      !Number.isInteger(data.current) || data.current < 0 || data.current >= data.pages.length) throw invalid();
+  const { randomIterationVersion, ...doc } = data;
+  for (const page of doc.pages as (Page & { startupButtons?: Id[] })[]) {
+    if (!page || typeof page.name !== 'string' || !Number.isFinite(page.scroll?.x) || !Number.isFinite(page.scroll?.y) || !Array.isArray(page.objects) ||
+        !Number.isSafeInteger(page.nextId) || page.nextId < 1 || !Number.isSafeInteger(page.labelCounter)) throw invalid();
+    if (page.startupButtons) {
+      if (!Array.isArray(page.startupButtons)) throw invalid();
+      page.savedSelection ??= page.startupButtons;
+      delete page.startupButtons;
+    }
+    if (page.savedSelection !== undefined && !Array.isArray(page.savedSelection)) throw invalid();
+    const ids = new Set<Id>();
+    for (const o of page.objects) {
+      if (!o || !Number.isSafeInteger(o.id) || o.id < 1 || o.id >= Number.MAX_SAFE_INTEGER || ids.has(o.id) ||
+          !o.style || typeof o.def?.k !== 'string') throw invalid();
+      ids.add(o.id);
+      page.nextId = Math.max(page.nextId, o.id + 1);
+      if (o.def.k === 'table') {
+        if (!Array.isArray(o.def.rows)) throw invalid();
+        for (const row of o.def.rows) {
+          if (!Array.isArray(row)) throw invalid();
+          // 旧版 JSON 把无法识别的缓存数值 NaN 写成 null。
+          for (let i = 0; i < row.length; i++) if (row[i] === null) row[i] = 'unrecognized';
+        }
+      }
+      if (fromNgsp && randomIterationVersion !== 2 && o.def.k === 'iterate' && o.def.random) o.def.legacyRandom = true;
+    }
+  }
+  return doc;
+}
+
 export function decodeFile(bytes: Uint8Array, name: string): DecodeResult {
   const head = dec.decode(bytes.subarray(0, NGSP_MAGIC.length));
-  if (head === NGSP_MAGIC) {
-    const { randomIterationVersion, ...doc } = JSON.parse(dec.decode(bytes.subarray(NGSP_MAGIC.length))) as Doc & { randomIterationVersion?: number };
-    if (!Array.isArray(doc.pages)) throw new Error('不是有效的新版课件');
-    for (const page of doc.pages as (Page & { startupButtons?: Id[] })[]) {
-      if (page.startupButtons) {
-        page.savedSelection ??= page.startupButtons;
-        delete page.startupButtons;
-      }
-      if (randomIterationVersion !== 2) for (const o of page.objects) {
-        if (o.def.k === 'iterate' && o.def.random) o.def.legacyRandom = true;
-      }
-    }
-    return { doc, source: { kind: 'ngsp' }, notes: [] };
-  }
+  if (head === NGSP_MAGIC) return {
+    doc: decodeDocumentJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(NGSP_MAGIC.length)), true),
+    source: { kind: 'ngsp' }, notes: [],
+  };
   void name;
   return decodeGsp(bytes);
 }
 
 /** 保留来源全部记录，只改已有依据的字段和可完整识别的简单文本；其它变化返回 undefined。
- * 依据：2201 自由点位置、2003 类型 44 路径距离、方法 96 的失真度和采样数、2000 头的样式字段，以及原版互读的简单文本标记。
+ * 依据：2201 自由点位置、2003 路径参数、方法 96 的失真度和采样数、2000 头的样式字段，以及原版互读的简单文本标记。
  * 候选模型先限制变化范围，再由正式入口重读校验，未解码字节不参与重建。
  */
 function selectionRecord(ids: readonly Id[], index: ReadonlyMap<Id, number>): Uint8Array {
@@ -2192,7 +2234,42 @@ function selectionRecord(ids: readonly Id[], index: ReadonlyMap<Id, number>): Ui
   return b.b;
 }
 
-function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
+/** 只改写已确认的参数槽，不重建对象或尾部数据。 */
+function writeSourcePathParameter(view: DataView, a: Extract<Def, { k: 'onpath' }>, b: typeof a, page: Page): boolean {
+  if (view.getUint16(0, true) !== 15 || a.path !== b.path || a.abs !== b.abs || !Number.isFinite(b.t)) return false;
+  const type = view.getUint16(2, true);
+  if (isPolygonPathType(type)) {
+    if (b.abs || view.byteLength < 16 || a.edge === undefined || b.edge === undefined ||
+        !Number.isInteger(b.edge) || b.edge < 0 || b.edge > 0xffff || b.t < 0 || b.t > 1) return false;
+    view.setFloat64(4, b.t, true);
+    view.setUint16(12, b.edge, true);
+    return true;
+  }
+  if (a.edge !== undefined || b.edge !== undefined) return false;
+  if (type === 28 && view.byteLength >= 20 && !b.abs) {
+    const norm = Math.hypot(view.getFloat64(4, true), view.getFloat64(12, true));
+    if (!Number.isFinite(norm) || norm === 0) return false;
+    view.setFloat64(4, norm * Math.cos(b.t), true);
+    view.setFloat64(12, norm * Math.sin(b.t), true);
+    return true;
+  }
+  let t = b.t;
+  if (b.abs && (type === 38 || type === 46 || type === 47)) {
+    const path = byId(page, b.path);
+    const axis = type === 38 ? path : path?.def.k === 'perp' || path?.def.k === 'parallel' ? byId(page, path.def.line) : undefined;
+    const role = axis?.def.k === 'axis-line' ? axis.def.axis : (axis?.src as AxisSource | undefined)?.axisRole;
+    if (role === 'axisX' || role === 'x') t = 0.5 + t / AXIS_PX;
+    else if (role === 'axisY' || role === 'y') t = 0.5 - t / AXIS_PX;
+    else return false;
+  } else if (!b.abs && (type === 46 || type === 47)) t += 0.5;
+  else if (!b.abs && type === 44 && view.byteLength === 12) t /= BISECTOR_PARAMETER_SCALE;
+  else if (b.abs || (![12, 13, 14, 67].includes(type) &&
+      !(view.byteLength === 12 && [42, 58, 90, 99].includes(type)))) return false;
+  view.setFloat64(4, t, true);
+  return true;
+}
+
+function patchSource(doc: Doc, src: Source, records: readonly RecordEntry[]): Uint8Array | undefined {
   if (!src.bytes || !src.unmodifiedJson) return;
   const before = JSON.parse(src.unmodifiedJson) as Doc;
   if (before.pages.length !== doc.pages.length) return;
@@ -2203,13 +2280,11 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
   let pi = -1, oi = -1, tool = false, active = false;
   let pair: { a: Obj; b: Obj } | undefined;
   let pointPosition: RecordEntry | undefined;
-  const rd = readRecords(src.bytes);
-  if (!rd.complete) return;
-  const raw = parseRaw(rd.records);
-  const signature = rd.records.find(r => r.tag === 900)?.data;
+  const raw = parseRaw(records);
+  const signature = records.find(r => r.tag === 900)?.data;
   const utf8TextSource = signature?.[0] === 5 && signature[1] === 0;
   const movedText = new Set<string>(), textPositionReady = new Set<string>();
-  for (const r of rd.records) {
+  for (const r of records) {
     if (r.tag === 1002) { tool = true; pair = undefined; }
     if (tool) { if (r.tag === 1003) tool = false; continue; }
     if (r.tag === 1000) {
@@ -2248,6 +2323,15 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
       active = false; pair = undefined;
     }
     if (!active) continue;
+    if (r.tag === 10020 && r.data.length >= 5 && r.data[0] === 7 && r.data[1] === 0) {
+      const a = before.pages[pi], bg = doc.pages[pi].background;
+      if (bg && bg !== a.background && /^#[0-9a-f]{6}$/i.test(bg)) {
+        const bytes = Uint8Array.from(r.raw);
+        bytes.set(hex(bg), 10);
+        patches.set(r, bytes);
+        a.background = bg;
+      }
+    }
     if (!pair && r.tag === 1203) {
       if (defaultStyleIndex === undefined && r.data.length >= 4 && r.data[2] === 0 && r.data[3] === 0) defaultStyleIndex = nextStyle;
       nextStyle++;
@@ -2292,12 +2376,27 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
         if (a.style.dash !== b.style.dash) { bytes[off + 10] = (bytes[off + 10] & 0x0f) | ({ solid: 2, dash: 1, dot: 0 }[b.style.dash] << 4); a.style.dash = b.style.dash; }
       }
       patches.set(r, bytes);
-    } else if (r.tag === 2005 && r.data.length >= 24 && pair && pair.a.label !== undefined && pair.a.label === pair.b.label && !!pair.a.labelShown !== !!pair.b.labelShown) {
+    } else if (r.tag === 2005 && r.data.length >= 24 && pair && pair.a.label !== undefined && pair.a.label === pair.b.label) {
+      const { a, b } = pair;
+      const visibilityChanged = !!a.labelShown !== !!b.labelShown;
+      const positionChanged = raw.pages[pi]?.[oi]?.cat === 1 && isPointDef(a.def) && isPointDef(b.def) &&
+        (a.labelDx !== b.labelDx || a.labelDy !== b.labelDy);
+      if (!visibilityChanged && !positionChanged) continue;
       const bytes = Uint8Array.from(r.raw), view = new DataView(bytes.buffer);
-      if (view.getUint16(10, true) !== (pair.a.labelShown ? 1 : 0)) continue;
-      view.setUint16(10, pair.b.labelShown ? 1 : 0, true);
+      if (visibilityChanged && view.getUint16(10, true) === (a.labelShown ? 1 : 0)) {
+        view.setUint16(10, b.labelShown ? 1 : 0, true);
+        a.labelShown = b.labelShown;
+      }
+      if (positionChanged && view.getInt16(14, true) === (a.labelDx ?? 6) + 2 && view.getInt16(16, true) === (a.labelDy ?? 6) - 1) {
+        const dx = (b.labelDx ?? 6) + 2, dy = (b.labelDy ?? 6) - 1;
+        if (dx === fpx(dx) && dy === fpx(dy)) {
+          view.setInt16(14, dx, true);
+          view.setInt16(16, dy, true);
+          a.labelDx = b.labelDx;
+          a.labelDy = b.labelDy;
+        }
+      }
       patches.set(r, bytes);
-      pair.a.labelShown = pair.b.labelShown;
     } else if (r.tag === 2300 && pair && pair.a.def.k === 'text' && pair.b.def.k === 'text') {
       const a = pair.a.def, b = pair.b.def, obj = raw.pages[pi]?.[oi];
       if (!utf8TextSource || !obj || obj.method !== 0 || obj.kind !== 19 || a.anchor !== undefined || b.anchor !== undefined || a.refs?.length || b.refs?.length || a.math || b.math || r.data.length < 20) continue;
@@ -2365,19 +2464,10 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
         patches.set(r, bytes);
         continue;
       }
-      if (a.k !== 'onpath' || b.k !== 'onpath' || a.path !== b.path || (a.t === b.t && a.edge === b.edge)) continue;
-      const bytes = Uint8Array.from(r.raw), v = new DataView(bytes.buffer);
-      if (v.getUint16(8, true) !== 15 || !Number.isFinite(b.t) || b.t < 0) continue;
-      const type = v.getUint16(10, true);
-      if (type === 44 && r.data.length === 12 && !a.abs && !b.abs) {
-        v.setFloat64(12, b.t / BISECTOR_PARAMETER_SCALE, true);
-      } else if (isPolygonPathType(type) && r.data.length >= 16 && a.edge !== undefined && b.edge !== undefined &&
-                 Number.isInteger(b.edge) && b.edge >= 0 && b.edge <= 0xffff && b.t <= 1) {
-        v.setFloat64(12, b.t, true);
-        v.setUint16(20, b.edge, true);
-        a.edge = b.edge;
-      } else continue;
-      a.t = b.t;
+      if (a.k !== 'onpath' || b.k !== 'onpath' || (a.t === b.t && a.edge === b.edge)) continue;
+      const bytes = Uint8Array.from(r.raw), v = new DataView(bytes.buffer, 8, r.data.length);
+      if (!writeSourcePathParameter(v, a, b, before.pages[pi])) continue;
+      a.t = b.t; a.edge = b.edge;
       patches.set(r, bytes);
     } else if (r.tag === 2308 && r.data.length >= 4 && pair && pair.a.def.k === 'sys' && pair.b.def.k === 'sys') {
       const a = pair.a.def, b = pair.b.def;
@@ -2419,7 +2509,7 @@ function patchSource(doc: Doc, src: Source): Uint8Array | undefined {
   if ([...movedText].some(key => !textPositionReady.has(key))) return;
   // 对象数、依赖、标签、设置、工具等任何其它变化都不能走定长补丁路径。
   if (sourceSnapshot(before) !== sourceSnapshot(doc)) return;
-  return cat([src.bytes.subarray(0, 4), ...rd.records.map(r => patches.get(r) ?? r.raw)]);
+  return cat([src.bytes.subarray(0, 4), ...records.map(r => patches.get(r) ?? r.raw)]);
 }
 
 export function encodeFile(doc: Doc, source: unknown): EncodeResult {
@@ -2428,13 +2518,20 @@ export function encodeFile(doc: Doc, source: unknown): EncodeResult {
   if (src?.kind === 'gsp' && src.bytes && src.unmodifiedJson === snapshot) return { ok: true, bytes: src.bytes, source: src, ext: 'gsp', notes: [] };
   if (src?.kind === 'gsp' && src.protectedReason) return { ok: false, reason: '只读课件的内容发生变化，不能用原文件覆盖修改', unsupported: [src.protectedReason] };
   try {
-    const patched = src?.kind === 'gsp' ? patchSource(doc, src) : undefined;
+    const raw = src?.kind === 'gsp' && src.bytes ? readRecords(src.bytes) : undefined;
+    const patched = raw?.complete && src ? patchSource(doc, src, raw.records) : undefined;
     const notes = new Set<string>();
     // 模型审计看不到尚未解码的记录/字段。只有源文件可被当前写入器逐字节重建，
     // 才允许以重建方式改写它；否则保留原文件，改存当前模型为 .ngsp。
     if (!patched && src?.kind === 'gsp' && src.bytes) {
-      if (!src.unmodifiedJson) throw new Unsupported('来源课件缺少完整性快照，请重新打开后保存');
+      if (!src.unmodifiedJson || !raw?.complete) throw new Unsupported('来源课件缺少完整性快照，请重新打开后保存');
       const before = JSON.parse(src.unmodifiedJson) as Doc;
+      // 内容快照排除会话视图。逐字节重建仍须使用磁盘里原有的当前页及滚动位置。
+      before.current = readCurrentPage(raw.records, before.pages.length);
+      let index = 0;
+      for (const record of raw.records) if (record.tag === 1000 && before.pages[index]) {
+        before.pages[index++].scroll = readPageScroll(record.data);
+      }
       const matches = (baseline: Uint8Array) => baseline.length === src.bytes!.length && baseline.every((v, i) => v === src.bytes![i]);
       if (!matches(encodeGsp(before)) && !matches(encodeGspBytes(before, new Set(), true))) {
         throw new Unsupported('来源课件含有尚不能确认完整保留的格式信息');

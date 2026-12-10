@@ -1,8 +1,8 @@
-import { addSegmentLike, applyCustomTransform, clipImageToPolygon, constructArcOnCircle, constructBisector, constructInterior, constructIntersections, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath, createSystem, customChain, dilateBy, dragSysUnit, findSys, isCircleRadius, reflectBy, rotateBy, setGridStyle, translateBy } from '../core/construct';
+import { addSegmentLike, applyCustomTransform, classOf, clipImageToPolygon, constructArcOnCircle, constructBisector, constructInterior, constructIntersections, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath, createSystem, customChain, dilateBy, dragSysUnit, findSys, isCircleRadius, reflectBy, rotateBy, setGridStyle, translateBy } from '../core/construct';
 import { evaluateExpression, initialPlotDomain, projectOnPath, tableCellOf } from '../core/engine';
 import { canBePreimage, constructIteration, isNumericObj } from '../core/iterate';
 import { derive, parseExpr } from '../core/expr';
-import { isPointDef, pageDisplay, VALUE_DISPLAYS, type AngleBy, type FontSpec, type FuncForm, type MeasureKind, type Obj, type RatioBy, type Style, type TranslateBy } from '../core/model';
+import { pageDisplay, VALUE_DISPLAYS, type AngleBy, type FontSpec, type FuncForm, type MeasureKind, type Obj, type RatioBy, type Style, type TranslateBy } from '../core/model';
 import type { Store } from '../core/store';
 import { AgentError, dict, invalid, number, string, type Parameters } from './response';
 import { addButton, choice } from './buttons';
@@ -77,11 +77,9 @@ function movePoint(st: Store, a: Parameters, ref: Resolve): StepResult {
   if (axes && dragSysUnit(st, axes, obj.id, { x, y })) st.recompute();
   else if (obj.def.k === 'free') st.moveFree(obj.id, x, y);
   else if (obj.def.k === 'onpath') {
-    const projected = projectOnPath(st.page, st.results, obj.def.path, { x, y });
+    const projected = projectOnPath(st.page, st.results, obj.def.path, { x, y }, !!obj.def.abs);
     if (!projected) throw new AgentError('undefined_geometry', '不能投影到此路径');
-    const { abs, edge, ...rest } = obj.def;
-    st.update(obj.id, { ...rest, t: projected.side?.t ?? projected.t, ...(projected.abs ? { abs: true } : {}),
-      ...(projected.side ? { edge: projected.side.edge } : {}) });
+    st.update(obj.id, { ...obj.def, t: projected.t, ...(obj.def.edge !== undefined ? projected.side : undefined) });
   } else throw new AgentError('invalid_geometry', '该点由其他对象构造，请移动它的前提对象');
   return defined(st, [obj]);
 }
@@ -462,7 +460,7 @@ export const tools = new Map<string, ToolInfo>([
   ['last_iteration_point', { name: '提取点型迭代象的末层点', inputSchema: s.args({ image: s.ref('点型迭代象') }), run: (st, a, ref) => {
     const image = ref(a.image);
     const source = image.def.k === 'iterimg' ? st.get(image.def.src) : undefined;
-    if (!source || !isPointDef(source.def)) invalid('image', '应引用点型迭代象');
+    if (!source || classOf(source, st.page) !== 'point') invalid('image', '应引用点型迭代象');
     return { objects: [st.add({ k: 'iterpt', img: image.id })] };
   } }],
   ['set_iteration_depth', { name: '设置迭代次数', inputSchema: s.args({ iteration: s.ref('迭代'), depth: s.integer }), run: (st, a, ref) => {

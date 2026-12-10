@@ -9,7 +9,7 @@ import { functionExpression, type Results, type Shape } from '../core/engine';
 import { objectColor } from '../core/color';
 import { iterationDisplay, visitShapes } from '../core/iteration-display';
 import { TEXT_DEFAULTS, type DisplayPrefs, type Id, type Obj, type Page, type TableCell, type TextCat, type TextRun } from '../core/model';
-import { byId, DEFAULT_DISPLAY, defaultValueDisplay, formatTableCell, parentsOf, TEXT_REF } from '../core/model';
+import { baseGeometryDef, byId, DEFAULT_DISPLAY, defaultValueDisplay, formatTableCell, parentsOf, TEXT_REF } from '../core/model';
 import { fontAt, normalizeRuns } from '../core/text-runs';
 import { TAU } from '../core/geom';
 import type { Pt } from '../core/geom';
@@ -154,7 +154,7 @@ const overlined = (t: string) => t.replace(/[A-Za-z\u0391-\u03c9](?![^\[]*\])/g,
 function measureNameInner(page: Page, _results: Results, o: Obj, state: { remaining: number; active: Set<Id> }): string {
   { const own = displayLabel(page, o); if (own) return own; }
   const d = o.def;
-  const nm = (id: Id) => { const p = byId(page, id); return p?.label ?? (p ? defaultName(p) : '?'); };
+  const nm = (id: Id) => { const p = byId(page, id); return p?.label ?? (p ? defaultName(p, page) : '?'); };
   if (d.k === 'param') return d.name;
   if (d.k === 'func') return funcHead(d);
   if (d.k === 'calc') {
@@ -185,7 +185,7 @@ function measureNameInner(page: Page, _results: Results, o: Obj, state: { remain
     case 'distance': {
       if (r.length !== 2) return '距离';
       const a = byId(page, r[0]), b = byId(page, r[1]);
-      return a?.label && b?.label && classOf(b) === 'point' ? `${a.label}${b.label}` : `${nm(r[0])}到${nm(r[1])}的距离`;
+      return a?.label && b?.label && classOf(b, page) === 'point' ? `${a.label}${b.label}` : `${nm(r[0])}到${nm(r[1])}的距离`;
     }
     case 'angle': return `∠${nm(r[0])}${nm(r[1])}${nm(r[2])}`;
     case 'markedangle': {
@@ -215,8 +215,8 @@ function measureNameInner(page: Page, _results: Results, o: Obj, state: { remain
     }
   }
 }
-export function defaultName(o: Obj): string {
-  switch (classOf(o)) { case 'point': return '点'; case 'straight': return '线'; case 'circle': return '圆'; default: return '对象'; }
+export function defaultName(o: Obj, page?: Page): string {
+  switch (classOf(o, page)) { case 'point': return '点'; case 'straight': return '线'; case 'circle': return '圆'; default: return '对象'; }
 }
 
 /** 文字型对象（度量、参数、计算、方程）要显示的整行文字。 */
@@ -373,7 +373,10 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
   for (const x of objs) {
     if (!x.labelShown || !x.label) continue;
     const pos = labelAnchor(x, results.get(x.id)?.shape);
-    if (pos && inView(pos)) drawLabel(ctx, x, pos, o.labelHit);
+    if (pos && inView(pos)) {
+      const bounds = layoutLabel(ctx, x, pos, true, !!o.labelHit);
+      if (bounds) o.labelHit?.set(x, bounds);
+    }
   }
   // 文字型对象
   // 文字对象靠前的画在上面（原版 0813 的两个同位置标题，先建的红字压在后建的绿字上，只露出绿边；其余 290 份含文字的课件得分不变）。
@@ -765,7 +768,12 @@ export function labelAnchor(o: Obj, s: Shape | undefined): Pt | undefined {
   return undefined;
 }
 
-function drawLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt, hit?: Map<Obj, Rect>) {
+export function measureLabel(ctx: CanvasRenderingContext2D, o: Obj, shape: Shape): Rect | undefined {
+  const at = o.labelShown && o.label ? labelAnchor(o, shape) : undefined;
+  return at ? layoutLabel(ctx, o, at, false, true) : undefined;
+}
+
+function layoutLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt, paint: boolean, measure: boolean): Rect | undefined {
   ctx.save();
   ctx.font = o.font ? objectFont(o, 'label') : catFont('label', FONT_LABEL, true, MATH_ITALIC); ctx.fillStyle = fontColor(o, 'label', '#000'); ctx.textBaseline = 'top';
   // 标签里的 [..] 是下标（原版 example-09.gsp 的 L[2] 显示为 L₂）
@@ -775,19 +783,21 @@ function drawLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt, hit?: Map<Obj,
     ctx.font = ctx.font.replace(/'楷体_GB2312'/, "'Arial'");
     at = { x: at.x + 2, y: at.y + 3 };
   }
+  let bounds: Rect | undefined;
   if (/\[[^\]]*\]/.test(label)) {
     const line = layoutValueLine(ctx, label, at, false);
-    paintValueLine(ctx, line);
-    if (line.box) hit?.set(o, line.box);
+    if (paint) paintValueLine(ctx, line);
+    if (measure) bounds = line.box;
   } else {
-    ctx.fillText(label, at.x, at.y);
-    if (hit) {
+    if (paint) ctx.fillText(label, at.x, at.y);
+    if (measure) {
       const m = ctx.measureText(label);
-      hit.set(o, { x0: at.x - 2, y0: at.y - 2, x1: at.x + m.width + 2, y1: at.y + m.fontBoundingBoxDescent + 2 });
+      bounds = { x0: at.x - 2, y0: at.y - 2, x1: at.x + m.width + 2, y1: at.y + m.fontBoundingBoxDescent + 2 };
     }
   }
-  underlineIf(ctx, 'label', label, at.x, at.y);
+  if (paint) underlineIf(ctx, 'label', label, at.x, at.y);
   ctx.restore();
+  return bounds;
 }
 
 function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, selected: boolean, draft?: string, pickLinks = false) {
@@ -1279,16 +1289,17 @@ function drawTable(ctx: CanvasRenderingContext2D, page: Page, results: Results, 
 }
 
 /** 用于信息工具、状态栏的对象类型名（短命令名，不抄原文）。 */
-export function typeName(o: Obj): string {
-  const d = o.def;
+export function typeName(o: Obj, page?: Page): string {
+  const d = page ? baseGeometryDef(page, o.def) : o.def;
+  if (d !== o.def && classOf(o, page) === 'point') return '点';
   if (d.k === 'segment-mark') return '线段标记';
   if (d.k === 'angle-mark') return '角标';
   switch (d.k) {
     case 'free': return '点'; case 'onpath': return '线上的点'; case 'mid': return '中点'; case 'inter': return '交点';
     case 'translate': case 'rotate': case 'dilate': case 'reflect': return '点';
-    case 'seg': return '线段'; case 'ray': return '射线'; case 'line': return '直线'; case 'parallel': case 'perp': return '直线';
+    case 'seg': return '线段'; case 'ray': return '射线'; case 'line': case 'parallel': case 'perp': case 'axis-line': return '直线';
     case 'bisect': return '射线';
-    case 'circle': case 'circle-seg': return '圆'; case 'arc-circle': case 'arc3': return '弧';
+    case 'circle': case 'circle-seg': return '圆'; case 'arc-circle': case 'arc3': case 'arc-center': return '弧';
     case 'poly': return d.pts.length === 3 ? '三角形内部' : d.pts.length === 4 ? '四边形内部' : '多边形内部';
     case 'circle-int': return '圆内部'; case 'arc-int': return '扇形内部';
     case 'locus': return '轨迹'; case 'plot': return '函数图像'; case 'pcurve': return '参数曲线';

@@ -1,5 +1,5 @@
 /** 单个文档窗口：画布、选择、工具交互。几何运算全部在 core 里，这里只做输入到命令的翻译。 */
-import { classOf, constructLines, constructInterior, constructPointOnPath, dragSysUnit, movableRoots, type Marks, type ObjClass } from '../core/construct';
+import { classOf, constructLines, constructInterior, constructPointOnPath, dragSysUnit, marksUsable, movableRoots, type Marks, type ObjClass } from '../core/construct';
 import * as G from '../core/geom';
 import type { Pt } from '../core/geom';
 import { hitAll, hitRect, hitRadii, nearestPointId, normRect, shapeHitsRect, view as hitView, type Power, type Rect } from '../core/hit';
@@ -106,8 +106,16 @@ export class DocView {
   readonly title = document.createElement('div');
   store: Store;
   sel: Id[] = [];
-  private readonly pageSelections = new WeakMap<Page, Id[]>();
-  marks: Marks = {};
+  private readonly pageSelections = new Map<number, Id[]>();
+  private readonly pageMarks = new Map<number, Marks>();
+  private shownPage: number;
+  get marks(): Marks {
+    const key = this.store.pageKey(this.store.page);
+    let marks = this.pageMarks.get(key);
+    if (!marks) this.pageMarks.set(key, marks = {});
+    return marks;
+  }
+  set marks(marks: Marks) { this.pageMarks.set(this.store.pageKey(this.store.page), marks); }
   /** 标记指示只在发起动作的页面上绘制。 */
   private markFx?: { kind: 'center' | 'mirror'; id: Id; page: Page; t0: number };
   path?: string;
@@ -115,6 +123,7 @@ export class DocView {
   /** 自定义工具已经点选的前提条件（对象 ID，按点选顺序）。 */
   toolPicks: (Id | undefined)[] = [];
   private drag: Drag = { mode: 'none', start: { x: 0, y: 0 }, cur: { x: 0, y: 0 }, moved: false, shift: false };
+  private pointerId?: number;
   private poly: Snap[] = [];
   pointerOnCanvas = false;
   private infoEscapePending = false;
@@ -142,7 +151,7 @@ export class DocView {
   scroll: Pt = { x: 0, y: 0 };
   tChanges = new Map<Id, number>();       // 动画运行时覆盖（不写入定义）
 
-  constructor(public app: App, store: Store, readonly rid = `doc-${Math.random().toString(36).slice(2, 10)}`) {
+  constructor(public app: App, store: Store, readonly rid = `doc-${crypto.randomUUID()}`) {
     this.fallbackDisplay = structuredClone(app.settings.display ?? DEFAULT_DISPLAY);
     this.store = store;
     store.selection = () => this.sel;
@@ -162,9 +171,16 @@ export class DocView {
     this.sbH.addEventListener('scroll', () => this.onBar());
     this.bind(this.overlay);
     this.scroll = { ...(store.page.scroll ?? { x: 0, y: 0 }) };
-    let shownPage = store.doc.current;
+    this.shownPage = store.pageKey(store.page);
     this.stopStore = store.on(() => {
-      if (store.doc.current !== shownPage) { shownPage = store.doc.current; this.cancelCanvasPick(); this.scroll = { ...(store.page.scroll ?? { x: 0, y: 0 }) }; this.updateView(); this.eraseTraces(); }
+      this.syncPageState();
+      const marks = this.pageMarks.get(this.shownPage);
+      if (marks) {
+        const usable = marksUsable(store, marks);
+        for (const key of Object.keys(usable) as (keyof typeof usable)[]) if (!usable[key]) delete marks[key];
+        if (marks.rectDistances?.some(id => !store.get(id))) delete marks.rectDistances;
+      }
+      this.app.clearCleanRecovery(this);
       this.invalidate();
     });
     imageLoaded.add(this.onImageLoaded);
@@ -266,8 +282,10 @@ export class DocView {
   updateView() { this.store.setView(this.viewRect()); }
 
   get interactionBusy() {
-    return this.userCommands > 0 || this.drag.mode !== 'none' || !!(this.textEdit || this.parameterEdit || this.pendingCanvasPick || this.dialogPick);
+    return this.userCommands > 0 || this.pointerGestureActive || this.drag.mode !== 'none' || !!(this.textEdit || this.parameterEdit || this.pendingCanvasPick || this.dialogPick);
   }
+
+  get pointerGestureActive() { return this.pointerId !== undefined; }
 
   captureCanvas(maxSize: number, region?: Rect) {
     if (this.disposed || !this.hasViewport || this.backgroundDragging || this.dragCompleting) return undefined;
@@ -539,7 +557,7 @@ export class DocView {
         if (!link) continue;
         const obj = st.get(link.id), result = st.results.get(link.id), shape = result?.shape;
         if (obj && !obj.unselectable && result?.status === 'ok' && shape &&
-          pick.classes.includes(classOf(obj)) && pick.accepts?.(obj, shape) !== false) {
+          pick.classes.includes(classOf(obj, this.store.page)) && pick.accepts?.(obj, shape) !== false) {
           return { obj, shape, target: { id: obj.id, caption: caption.id, bounds: link.rect } };
         }
       }
@@ -595,10 +613,10 @@ export class DocView {
   }
   /** 构造工具终点吸附：10 px 内的点 > 路径（依附点）> 自由。 */
   snapAt(p: Pt): Snap {
-    const st = this.store, rad = 10;
+    const st = this.store, rad = 10 / this.dpr;
     const id = nearestPointId(st.page, st.results, p, rad);
     if (id !== undefined) return { kind: 'point', id };
-    const paths = hitAll(st.page, st.results, p, this.power, { classes: ['straight', 'circle', 'arc', 'locus', 'plot', 'interior'] }).filter(i => classOf(st.get(i)!) !== 'interior' || false);
+    const paths = hitAll(st.page, st.results, p, this.power, { classes: ['straight', 'circle', 'arc', 'locus', 'plot'] });
     if (paths.length) { const pr = projectToPath(st.results.get(paths[0])?.shape, p); if (pr) return { kind: 'path', id: paths[0], p: pr.p }; }
     return { kind: 'free', p: this.gridSnap(p) };
   }
@@ -623,22 +641,36 @@ export class DocView {
   setSel(ids: Id[]) { this.sel = [...new Set(ids)].filter(i => this.store.get(i)); this.app.refresh(); this.invalidate(); }
   switchPage(index: number, agent = false) {
     if (this.agentLocked && !agent) return;
-    if (index === this.store.doc.current) return;
+    if (index === this.store.doc.current || index < 0 || index >= this.store.doc.pages.length) return;
     this.commitText();
+    this.finishParameterEdit();
+    if (this.pointerGestureActive || this.drag.background) this.cancelDrag();
+    this.store.switchPage(index);
+    this.app.refresh();
+  }
+
+  /** 页面更替也可能来自文档选项、撤消或重做。 */
+  syncPageState() {
+    const page = this.store.page, key = this.store.pageKey(page);
+    if (key === this.shownPage) return;
+    this.pageSelections.set(this.shownPage, this.sel);
+    this.shownPage = key;
+    this.sel = (this.pageSelections.get(key) ?? page.savedSelection ?? []).filter(id => this.store.get(id));
     this.cancelCanvasPick();
     this.poly = [];
     this.pendingFirst = undefined;
-    this.finishParameterEdit();
-    this.pageSelections.set(this.store.page, this.sel);
-    this.store.switchPage(index);
+    this.toolPicks = [];
+    this.hoverId = undefined;
+    this.clearBubbles();
+    this.scroll = { ...(page.scroll ?? { x: 0, y: 0 }) };
+    this.updateView();
     this.eraseTraces();
-    this.setSel(this.pageSelections.get(this.store.page) ?? this.store.page.savedSelection ?? []);
   }
 
   documentForSave(): Doc {
     const { doc } = this.store;
     return { ...doc, pages: doc.pages.map((page, i) => {
-      const ids = i === doc.current ? this.sel : this.pageSelections.get(page);
+      const ids = i === doc.current ? this.sel : this.pageSelections.get(this.store.pageKey(page));
       if (ids === undefined) return { ...page };
       const existing = new Set(page.objects.map(o => o.id));
       const savedSelection = ids.filter(id => existing.has(id));
@@ -652,7 +684,9 @@ export class DocView {
     el.addEventListener('pointerdown', e => this.onDown(e));
     el.addEventListener('pointermove', e => this.onMove(e));
     el.addEventListener('pointerup', e => this.onUp(e));
-    el.addEventListener('pointercancel', () => this.cancelDrag());
+    const cancel = (e: PointerEvent) => { if (e.pointerId === this.pointerId) this.cancelDrag(); };
+    el.addEventListener('pointercancel', cancel);
+    el.addEventListener('lostpointercapture', cancel);
     el.addEventListener('pointerleave', () => {
       this.pointerOnCanvas = false;
       this.hoverId = undefined;
@@ -665,6 +699,7 @@ export class DocView {
   }
 
   cancelDrag() {
+    this.releasePointer();
     this.cancelCanvasPick();
     this.commitText();
     const st = this.store, bg = this.drag.background;
@@ -680,11 +715,18 @@ export class DocView {
     this.invalidate();
   }
 
+  private releasePointer() {
+    const id = this.pointerId;
+    this.pointerId = undefined;
+    if (id !== undefined && this.overlay.hasPointerCapture(id)) this.overlay.releasePointerCapture(id);
+  }
+
   private onDown(e: PointerEvent) {
-    if (this.agentLocked) return;
+    if (this.agentLocked || this.pointerGestureActive || !e.isPrimary) return;
     if (e.button !== 0 || this.dragCompleting) return;
     this.finishParameterEdit();
     this.overlay.setPointerCapture(e.pointerId);
+    this.pointerId = e.pointerId;
     this.app.focusDoc(this);
     this.commitText();
     const p = this.toPage(e), shift = e.shiftKey;
@@ -694,6 +736,7 @@ export class DocView {
     const tool = this.tool;
     if ((tool === 'move' || tool === 'rotate' || tool === 'scale' || tool === 'text') && this.downLabel(p)) return;
     if (tool === 'move' || tool === 'rotate' || tool === 'scale') return this.downSelect(p, shift);
+    if (this.store.protectedReason && tool !== 'info') return;
     if (tool === 'point') return; // 在松开时放置
     if (tool === 'segment' || tool === 'ray' || tool === 'line' || tool === 'circle') {
       if (this.pendingFirst !== undefined && !this.store.get(this.pendingFirst)) this.pendingFirst = undefined;   // 起点已被撤消或删除
@@ -749,15 +792,15 @@ export class DocView {
     if (hits.length) {
       const id = hits[0], was = this.sel.includes(id);
       // 点与点以外的路径相交处：当场产生交点
-      if (classOf(st.get(id)!) !== 'point') {
-        const created = this.intersectionAt(p, hits.filter(i => classOf(st.get(i)!) !== 'point' && st.results.get(i)?.shape?.k !== 'poly'));
+      if (!st.protectedReason && classOf(st.get(id)!, st.page) !== 'point') {
+        const created = this.intersectionAt(p, hits.filter(i => classOf(st.get(i)!, st.page) !== 'point' && st.results.get(i)?.shape?.k !== 'poly'));
         if (created !== undefined) { this.setSel([...this.sel, created]); this.drag = { ...this.drag, mode: 'none' }; return; }
       }
       this.drag.mode = 'object'; this.drag.down = { id, wasSelected: was };
       if (!was) this.setSel([...this.sel, id]);
       this.drag.base = new Map(); this.drag.basePathPoints = new Map();
-      const cls = classOf(st.get(id)!);
-      if ((this.tool === 'rotate' || this.tool === 'scale') && !(cls !== 'image' && BOXY.has(cls))) this.beginTransform(p);
+      const cls = classOf(st.get(id)!, st.page);
+      if (!st.protectedReason && (this.tool === 'rotate' || this.tool === 'scale') && !(cls !== 'image' && BOXY.has(cls))) this.beginTransform(p);
       return;
     }
     this.drag.mode = 'box'; this.drag.rect = normRect(p, p);
@@ -774,9 +817,12 @@ export class DocView {
         const trial = { k: 'inter' as const, a, b, branch };
         let found: Id | undefined;
         st.run('构造交点', () => {
-          const o = st.add(trial);
+          const o = st.add(trial, { labelShown: false });
           const s = st.results.get(o.id)?.shape;
-          if (s?.k === 'pt' && G.dist(s.p, p) <= 12) found = o.id;
+          if (s?.k === 'pt' && G.dist(s.p, p) <= 12) {
+            if (st.doc.settings.autoLabelPoints) st.showLabel(o.id, true);
+            found = o.id;
+          }
           else { st.page.objects.pop(); st.page.nextId--; st.recompute(); }
         });
         if (found !== undefined) return found;
@@ -786,6 +832,7 @@ export class DocView {
   }
 
   private onMove(e: PointerEvent) {
+    if (!e.isPrimary || (this.pointerGestureActive && e.pointerId !== this.pointerId)) return;
     const p = this.toPage(e);
     this.pointer = p;
     this.pointerOnCanvas = true;
@@ -797,7 +844,7 @@ export class DocView {
     d.moved = true;
     switch (d.mode) {
       case 'box': d.rect = normRect(d.start, p); this.previewBox(d.rect, e.shiftKey); break;
-      case 'object': this.dragObjects(p); break;
+      case 'object': if (!this.store.protectedReason) this.dragObjects(p); break;
       case 'construct': this.invalidate(); break;
       case 'stroke': d.stroke!.push(p); this.invalidate(); break;
       case 'text-box': d.rect = normRect(d.start, p); this.invalidate(); break;
@@ -840,7 +887,7 @@ export class DocView {
     if (id == null) return;
     const obj = this.store.get(id);
     if (!obj) return;
-    const name = classOf(obj) === 'point' ? '点' : typeName(obj);
+    const name = classOf(obj, this.store.page) === 'point' ? '点' : typeName(obj, this.store.page);
     const selected = this.sel.includes(id);
     const target = selected && this.sel.length > 1 ? '已选对象' : name;
     return `拖动可移动${target}，单击可${selected ? '取消选择' : '选择'}此${name}`;
@@ -866,7 +913,7 @@ export class DocView {
       const clicked = st.get(d.down.id)!;
       if (this.tool === 'move' && !d.down.wasSelected && !d.shift) this.setSel([clicked.id]);
       // 坐标系的单位点：拖动改变单位长度
-      const sys = classOf(clicked) === 'point' ? st.page.objects.find(o => o.def.k === 'sys' && (o.def.unitX === clicked.id || o.def.unitY === clicked.id)) : undefined;
+      const sys = classOf(clicked, st.page) === 'point' ? st.page.objects.find(o => o.def.k === 'sys' && (o.def.unitX === clicked.id || o.def.unitY === clicked.id)) : undefined;
       if (sys) { st.begin('移动点'); d.unit = { sys: sys.id, point: clicked.id }; dragSysUnit(st, sys, clicked.id, p); st.recompute(); return; }
       // 按在文字型对象上：只移动选中的文字型对象本身；按在几何对象上：只移动几何对象（选中的度量值不把它度量的点一起带走）
       const selected = (this.sel.includes(d.down.id) ? this.sel : [d.down.id]).map(id => st.get(id)).filter((o): o is Obj => !!o);
@@ -879,7 +926,7 @@ export class DocView {
       const target = selected.filter(o => !isBoxy(o)).map(o => o.id);
       const r = movableRoots(st, target);
       // 在点上拖动：只动它；路径点沿路径滑动
-      if (classOf(clicked) === 'point' && target.length <= 1) {
+      if (classOf(clicked, st.page) === 'point' && target.length <= 1) {
         const pr = movableRoots(st, [d.down.id]);
         r.free = pr.free; r.path = pr.path;
         if (clicked.def.k !== 'free' && clicked.def.k !== 'onpath') { r.free = new Set(); r.path = new Set(); }
@@ -896,7 +943,7 @@ export class DocView {
     const dx = p.x - d.start.x, dy = p.y - d.start.y;
     // 先合并自由点的变更，再把路径点投影到更新后的路径。
     if (d.base!.size) {
-      const snap = d.base!.size === 1 && classOf(st.get(d.down.id)!) === 'point';
+      const snap = d.base!.size === 1 && classOf(st.get(d.down.id)!, st.page) === 'point';
       const positions = new Map<Id, Pt>();
       for (const [id, b] of d.base!) {
         const at = { x: b.x + dx, y: b.y + dy };
@@ -922,7 +969,10 @@ export class DocView {
     }
     st.recompute([...d.boxes!.keys()]);
   }
-  private dragName(o: Obj): string { const c = classOf(o); return c === 'point' ? '移动点' : `平移${typeName(o)}`; }
+  private dragName(o: Obj): string {
+    const page = this.store.page;
+    return classOf(o, page) === 'point' ? '移动点' : `平移${typeName(o, page)}`;
+  }
 
   // ---- 旋转 / 缩放工具 ----
   private transformDrag(p: Pt) {
@@ -1066,10 +1116,10 @@ export class DocView {
   }
 
   private onUp(e: PointerEvent) {
-    if (this.agentLocked || e.button !== 0 || this.dragCompleting) return;
+    if (this.agentLocked || e.pointerId !== this.pointerId || e.button !== 0 || this.dragCompleting) return;
     const d = this.drag, p = this.toPage(e), st = this.store;
     this.pointer = p;
-    try { this.overlay.releasePointerCapture(e.pointerId); } catch { /* 已释放 */ }
+    this.releasePointer();
     if (d.mode === 'label' && d.label) {
       const { object, offset } = d.label;
       if (offset && d.moved && st.inTransaction) st.commit();
@@ -1092,7 +1142,7 @@ export class DocView {
       if ((tool === 'rotate' || tool === 'scale') && d.mode === 'transform' && !d.moved) { this.finishSelectClick(d, e); }
       else if (d.mode === 'object') {
         const pressed = d.down && !d.moved ? st.get(d.down.id) : undefined;
-        const editor = pressed?.def.k === 'param' && tool === 'move' && !d.shift ? parameterEditors.get(pressed) : undefined;
+        const editor = !st.protectedReason && pressed?.def.k === 'param' && tool === 'move' && !d.shift ? parameterEditors.get(pressed) : undefined;
         if (d.moved && st.inTransaction) st.commit();
         else if (editor && pressed && inBox(d.start, editor.bounds) && inBox(p, editor.bounds)) this.beginParameterEdit(pressed, editor, p.x);
         else if (pressed?.def.k === 'button') this.app.pressButton(this, pressed);     // 三种箭头均可执行按钮
@@ -1111,6 +1161,7 @@ export class DocView {
       return;
     }
     this.drag = { ...d, mode: 'none' };
+    if (st.protectedReason) return;
     if (tool === 'point') { this.placePoint(p); return; }
     if (tool === 'custom') { this.customClick(p); return; }
     if (d.mode === 'construct' && d.first) { this.finishConstruct(d, p); return; }
@@ -1136,7 +1187,7 @@ export class DocView {
   private onDouble(e: MouseEvent) {
     if (this.agentLocked) return;
     if (e.button !== 0) return;
-    if (this.tool.startsWith('poly')) { this.finishPoly(); return; }
+    if (this.tool.startsWith('poly')) { if (!this.store.protectedReason) this.finishPoly(); return; }
     if (!['move', 'rotate', 'scale', 'text'].includes(this.tool)) return;
     const p = this.toPage(e);
     const label = this.labelAt(p);
@@ -1155,7 +1206,7 @@ export class DocView {
       return;
     }
     const o = st.get(hit)!;
-    const cls = classOf(o);
+    const cls = classOf(o, st.page);
     if (cls === 'point') { this.markCenter(hit); return; }
     if (cls === 'straight') { this.markMirror(hit); return; }
     if (st.protectedReason) return;
@@ -1234,7 +1285,7 @@ export class DocView {
   /** 显式匹配选中的对象；每个前提必须有唯一候选，歧义时不执行。 */
   matchSelectedToolInputs() {
     const tool = this.app.customTool, st = this.store;
-    if (!tool) return;
+    if (!tool || st.protectedReason) return;
     const picks: Id[] = [];
     for (const input of tool.inputs) {
       const candidates = this.sel.filter(id => !picks.includes(id)).filter(id => {
@@ -1588,7 +1639,7 @@ export class DocView {
 
   stepParameters(ids: Id[], direction: number): boolean {
     const st = this.store;
-    if (st.inTransaction) return false;
+    if (st.inTransaction || st.protectedReason) return false;
     const prefs = pageDisplay(st.doc, st.page, this.fallbackDisplay);
     const targets = ids.flatMap(id => {
       const o = st.get(id);
@@ -1634,16 +1685,17 @@ export class DocView {
       if (o?.def.k === 'button') { if (!e.repeat) this.app.pressButton(this, o); return true; }
     }
     const direction = stepDirection(e);
-    if (direction) return this.stepParameters(this.sel, direction) || this.app.adjustSelectedSampling(direction);
+    if (direction && !this.store.protectedReason) return this.stepParameters(this.sel, direction) || this.app.adjustSelectedSampling(direction);
     return false;
   }
   /** Tab 改选同类对象。按住 Shift 时保留原有选择并跳过已选项。 */
   private tabSelect(add: boolean) {
     const objs = this.store.page.objects.filter(o => !o.hidden && !o.unselectable);
     const selected = this.store.get(this.sel[this.sel.length - 1]);
-    const cls = selected ? classOf(selected) : 'point';
-    if (this.sel.some(id => { const o = this.store.get(id); return o && classOf(o) !== cls; })) return;
-    const similar = objs.filter(o => classOf(o) === cls);
+    const page = this.store.page;
+    const cls = selected ? classOf(selected, page) : 'point';
+    if (this.sel.some(id => { const o = this.store.get(id); return o && classOf(o, page) !== cls; })) return;
+    const similar = objs.filter(o => classOf(o, page) === cls);
     const pool = selected || similar.length ? similar : objs;
     const n = pool.length;
     const idx = selected ? pool.indexOf(selected) : -1;

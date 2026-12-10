@@ -25,5 +25,33 @@ for (const dpr of [1, 1.5, 2]) {
       expect(await sel(300, 304)).toBe(1);
       expect(await sel(300, 307)).toBe(0);
     });
+    test('线段工具终点只吸附到 10 个物理像素内的已有点', async ({ page }) => {
+      await page.goto('/'); await page.waitForFunction(() => !!window.__app);
+      const origin = await page.evaluate(d => {
+        const app = window.__app, v = app.active;
+        v.store.run('准备两个吸附对象', () => {
+          v.store.add({ k: 'free', x: 300 / d, y: 180 / d });
+          v.store.add({ k: 'free', x: 300 / d, y: 320 / d });
+        });
+        app.setTool('segment');
+        const r = v.canvas.getBoundingClientRect();
+        return { x: r.left, y: r.top };
+      }, dpr);
+      const drag = async (endX: number, y: number) => {
+        await page.mouse.move(origin.x + 100 / dpr, origin.y + y / dpr);
+        await page.mouse.down();
+        await page.mouse.move(origin.x + endX / dpr, origin.y + y / dpr, { steps: 3 });
+        await page.mouse.up();
+      };
+      await drag(309, 180);
+      await drag(312, 320);
+      const ends = await page.evaluate(() => {
+        const st = window.__app.active.store;
+        return st.page.objects.filter((o: any) => o.def.k === 'seg').map((o: any) => ({ id: o.def.b, point: st.get(o.def.b).def }));
+      });
+      expect(ends[0].id).toBe(1);
+      expect(ends[1].id).not.toBe(2);
+      expect(ends[1].point.x * dpr).toBeCloseTo(312, 0);
+    });
   });
 }

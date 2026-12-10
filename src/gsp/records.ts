@@ -24,3 +24,46 @@ export function readRecords(bytes: Uint8Array): RecordRead {
   if (off !== bytes.length) warnings.push(`末尾多出 ${bytes.length - off} 字节`);
   return { records, warnings, complete: off === bytes.length };
 }
+
+/** 记录长度正确仍可能在完整记录后截断，或被拼成缺页、缺对象的文件。 */
+export function checkGspStructure(records: readonly RecordEntry[], toolBody = false): void {
+  const invalid = () => new Error('文件结构不完整：课件页、工具或对象的记录缺失');
+  const signature = records[0];
+  if ((!toolBody && (signature?.tag !== 900 || signature.data.length < 6)) || records.at(-1)?.tag !== 901) throw invalid();
+  let section: 1000 | 1002 | undefined;
+  let expectedObjects = 0, objects = 0, pages = 0, tools = 0, inObject = false;
+  for (const r of records) {
+    switch (r.tag) {
+      case 1000:
+      case 1002:
+        if (section || r.data.length < 28) throw invalid();
+        section = r.tag;
+        if (section === 1000) pages++;
+        else tools++;
+        expectedObjects = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength).getUint32(24, true);
+        objects = 0;
+        break;
+      case 2000:
+        if (!section || inObject || r.data.length < 12) throw invalid();
+        inObject = true;
+        objects++;
+        break;
+      case 2007:
+        if (!inObject) throw invalid();
+        inObject = false;
+        break;
+      case 1001:
+      case 1003:
+        if (r.tag - 1 !== section || inObject || (!toolBody && objects !== expectedObjects)) throw invalid();
+        section = undefined;
+        break;
+      case 901:
+        if (section || r !== records.at(-1)) throw invalid();
+        break;
+    }
+  }
+  if (!toolBody) {
+    const view = new DataView(signature.data.buffer, signature.data.byteOffset, signature.data.byteLength);
+    if (view.getUint16(2, true) !== pages || view.getUint16(4, true) !== tools) throw invalid();
+  }
+}

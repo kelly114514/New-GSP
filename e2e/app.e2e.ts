@@ -112,6 +112,30 @@ test('多页参数选项按当前页显示并保存精度与字体样式', async
   expect(state.dirty).toBe(true);
 });
 
+test('来源课件的参数选项读取实际背景并只修改当前页', async ({ page }) => {
+  await page.evaluate(async () => {
+    const { decodeGsp, encodeGsp } = await import('/src/gsp/codec.ts');
+    const app = window.__app, view = app.active, st = view.store;
+    st.page.background = '#123456';
+    st.addPage(false);
+    st.page.background = '#334455';
+    const opened = decodeGsp(encodeGsp(st.doc));
+    st.replaceDoc(opened.doc, opened.source);
+    app.refresh();
+    void app.exec(36896);
+  });
+  const dialog = page.locator('.dlg').last();
+  await dialog.getByRole('button', { name: '颜色', exact: true }).click();
+  const background = dialog.locator('.pref-colors input[type=color]').nth(2);
+  await expect(background).toHaveValue('#334455');
+  await background.fill('#abc123');
+  await dialog.locator('button.primary').click();
+  await expect.poll(() => page.evaluate(() => {
+    const view = window.__app.active;
+    return { colors: view.store.doc.pages.map((p: any) => p.background), color: view.box.style.background, dirty: view.store.dirty };
+  })).toEqual({ colors: ['#123456', '#abc123'], color: 'rgb(171, 193, 35)', dirty: true });
+});
+
 test('原版多页修改当前页参数时，其他页继续继承数学标签默认值', async ({ page }) => {
   await page.evaluate(() => {
     const app = window.__app, view = app.active, st = view.store;
@@ -402,12 +426,12 @@ test('保存再打开：新建图形保存成 .gsp 并读回', async ({ page }) 
   expect(kinds).toEqual(['free', 'free', 'seg']);
 });
 
-test('保存完整性：显示设置转存 .ngsp 后完整保留（点的标签偏移已能写入 .gsp，不再需要转存）', async ({ page }) => {
+test('保存完整性：选区颜色触发 .ngsp 转存，背景及标签偏移也能读回', async ({ page }) => {
   await points(page, [[200, 200]]);
   await page.evaluate(() => {
     const st = window.__app.active.store;
     st.run('修改显示', () => {
-      st.doc.settings.display = { angleUnit: 'deg', anglePrec: 4, distUnit: 'cm', distPrec: 3, otherPrec: 5, background: '#ffff00', selected: '#d000d0', mathItalic: true };
+      st.doc.settings.display = { angleUnit: 'deg', anglePrec: 4, distUnit: 'cm', distPrec: 3, otherPrec: 5, background: '#ffff00', selected: '#112233', mathItalic: true };
       Object.assign(st.page.objects[0], { label: 'A', labelShown: true, labelDx: 80, labelDy: 60 });
     });
   });
@@ -420,14 +444,14 @@ test('保存完整性：显示设置转存 .ngsp 后完整保留（点的标签�
   expect(file.suggestedFilename()).toMatch(/\.ngsp$/);
   const bytes = (await import('node:fs')).readFileSync((await file.path())!);
   const saved = JSON.parse(bytes.toString().slice('NGSP1\n'.length));
-  expect(saved.settings.display.background).toBe('#ffff00');
+  expect(saved.settings.display).toMatchObject({ background: '#ffff00', selected: '#112233' });
   expect(saved.pages[0].objects[0]).toMatchObject({ labelDx: 80, labelDy: 60 });
   expect(await page.evaluate(() => window.__app.active.store.dirty)).toBe(false);
 });
 
 test('保存完整性：取消转存保留未保存状态和原来源', async ({ page }) => {
   await points(page, [[200, 200]]);
-  await page.evaluate(() => { const st = window.__app.active.store; st.run('改显示', () => { st.doc.settings.display = { angleUnit: 'deg', anglePrec: 4, distUnit: 'cm', distPrec: 3, otherPrec: 5, background: '#ffff00', selected: '#d000d0', mathItalic: true }; }); });
+  await page.evaluate(() => { const st = window.__app.active.store; st.run('改显示', () => { st.doc.settings.display = { ...st.doc.settings.display, selected: '#112233' }; }); });
   const before = await page.evaluate(() => JSON.stringify(window.__app.active.store.doc));
   await page.keyboard.press('Control+s');
   const dialog = page.getByRole('dialog').last();

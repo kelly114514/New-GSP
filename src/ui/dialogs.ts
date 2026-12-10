@@ -64,6 +64,7 @@ const HELP: Record<string, string> = {
 
 export class Dialogs {
   open = false;
+  private activePopup?: { owner: Element | null; close: () => void };
   constructor(private app: App) {}
 
   /** 通用模态框：帮助、取消、确定从左到右。ok 按钮调用 gather；取消返回 undefined。背景不变灰。 */
@@ -77,7 +78,11 @@ export class Dialogs {
       const box = h('div', { class: extra.className ?? 'dlg', role: 'dialog', tabIndex: -1, style: extra.width ? `width:${extra.width}px` : '' }, h('div', { class: 'dlg-title' }, title), h('div', { class: 'dlg-body' }, body), err, h('div', { class: 'dlg-btns' }, !extra.noHelp && help, !extra.noCancel && cancel, ok));
       const back = h('div', { class: 'dlg-back' }, box);
       const stopPick = extra.canvasPick?.view.bindDialogPick(back, extra.canvasPick);
-      const finish = (v: T | undefined) => { document.removeEventListener('keydown', onKey, true); back.remove(); stopPick?.(); this.open = !!document.querySelector('.dlg-back'); extra.onClose?.(); resolve(v); };
+      const finish = (v: T | undefined) => {
+        if (this.activePopup?.owner === back) this.activePopup.close();
+        document.removeEventListener('keydown', onKey, true);
+        back.remove(); stopPick?.(); this.open = !!document.querySelector('.dlg-back'); extra.onClose?.(); resolve(v);
+      };
       const commit = () => { if (ok.disabled) return; const r = gather(); if ('error' in r) { err.textContent = r.error; return; } finish(r.ok); };
       const topmost = () => [...document.querySelectorAll('.dlg-back')].pop() === back;
       const onKey = (e: KeyboardEvent) => {
@@ -115,18 +120,24 @@ export class Dialogs {
 
   /** 弹出一个小菜单（参数选项之外的“增加页”“父对象”等按钮用）。 */
   private popup(anchor: HTMLElement, items: { label: string; disabled?: boolean; run?: () => void }[]) {
-    document.querySelector('.popup-menu')?.remove();
+    this.activePopup?.close();
     const m = h('div', { class: 'popup-menu' });
+    const close = () => {
+      document.removeEventListener('pointerdown', outside, true);
+      m.remove();
+      this.activePopup = undefined;
+    };
+    const outside = (e: PointerEvent) => { if (!m.contains(e.target as Node)) close(); };
+    this.activePopup = { owner: anchor.closest('.dlg-back'), close };
     for (const it of items) {
       const row = h('div', { class: it.disabled ? 'pi disabled' : 'pi' }, it.label);
-      if (!it.disabled) row.onclick = () => { m.remove(); it.run?.(); };
+      if (!it.disabled) row.onclick = () => { close(); it.run?.(); };
       m.append(row);
     }
     const r = anchor.getBoundingClientRect();
     m.style.left = `${r.left}px`; m.style.top = `${r.bottom}px`;
     document.body.append(m);
-    const off = (e: Event) => { if (!m.contains(e.target as Node)) { m.remove(); document.removeEventListener('pointerdown', off, true); } };
-    window.setTimeout(() => document.addEventListener('pointerdown', off, true), 0);
+    document.addEventListener('pointerdown', outside, true);
   }
 
   /** 在事务里试做一次变换，把结果记成预览，然后撤回。 */
@@ -646,7 +657,8 @@ export class Dialogs {
   private pathName(v: DocView, o: Obj): string {
     if (o.label) return o.label;
     const ps = parentsOf(o.def).map(id => v.store.get(id)?.label).filter(Boolean);
-    return ps.length >= 2 ? `${typeName(o)} ${ps.slice(0, 2).join('')}` : typeName(o);
+    const name = typeName(o, v.store.page);
+    return ps.length >= 2 ? `${name} ${ps.slice(0, 2).join('')}` : name;
   }
   async plotOnPath(v: DocView, s: Sel) {
     const st = v.store, path = s.paths[0];
@@ -661,7 +673,7 @@ export class Dialogs {
     const body = h('div', {},
       h('div', { class: 'row' }, '在', path ? h('span', { class: 'tgt' }, this.pathName(v, path)) : axisSel, '上绘制点，值为', val),
       bounded && h('div', { class: 'dlg-sub' }, '取值范围 [0.0 .. 1.0]'));
-    const r = await this.modal(path ? `在${typeName(path)}上绘制点` : '在轴上绘制点', body, () => this.guard(() => this.parseNum(val.value, '值')), '绘制(T)', { help: '绘制点' });
+    const r = await this.modal(path ? `在${typeName(path, v.store.page)}上绘制点` : '在轴上绘制点', body, () => this.guard(() => this.parseNum(val.value, '值')), '绘制(T)', { help: '绘制点' });
     if (r === undefined) return;
     let made: Obj | undefined;
     st.run('绘制点', () => {
@@ -994,25 +1006,30 @@ export class Dialogs {
     const textStyles = v.store.page.display?.textStyles ?? v.store.doc.settings.display?.textStyles ?? cur.textStyles;
     const next: DisplayPrefs = { ...cur, ...(textStyles ? { textStyles } : {}), angleUnit: angU.value as DisplayPrefs['angleUnit'], anglePrec: Number(angP.value), distUnit: disU.value as DisplayPrefs['distUnit'], distPrec: Number(disP.value), otherPrec: Number(othP.value), background: cBack.value, selected: cSel.value, mathItalic: ital.checked };
     delete next.fromFile;
+    const changedBackground = next.background !== cur.background;
+    const changedOtherDisplay = JSON.stringify({ ...cur, fromFile: undefined }) !== JSON.stringify({ ...next, background: cur.background });
     if (scopeNew) s.display = { ...next };
-    else if (JSON.stringify({ ...cur, fromFile: undefined }) !== JSON.stringify(next)) {
+    else if (changedBackground || changedOtherDisplay) {
       v.store.run('参数选项', () => {
         const page = v.store.page, original = v.store.doc.settings.display;
+        if (changedBackground) page.background = next.background;
+        if (!changedOtherDisplay) return;
+        const shared = { ...next, background: original?.background ?? v.fallbackDisplay.background };
         if (page.display) {
-          v.store.doc.settings.display = { ...next, angleUnit: original?.angleUnit ?? next.angleUnit, anglePrec: original?.anglePrec ?? next.anglePrec,
+          v.store.doc.settings.display = { ...shared, angleUnit: original?.angleUnit ?? next.angleUnit, anglePrec: original?.anglePrec ?? next.anglePrec,
             distPrec: original?.distPrec ?? next.distPrec, otherPrec: original?.otherPrec ?? next.otherPrec,
             mathItalic: original?.mathItalic ?? next.mathItalic, textStyles: original?.textStyles,
             ...(original?.fromFile ? { fromFile: true } : {}) };
           page.display = { ...page.display, angleUnit: next.angleUnit, anglePrec: next.anglePrec, distPrec: next.distPrec, otherPrec: next.otherPrec,
             mathItalic: next.mathItalic, textStyles: next.textStyles ?? {} };
-        } else v.store.doc.settings.display = next;
+        } else v.store.doc.settings.display = shared;
       });
     }
     // 使用新颜色时自动更新：现有对象里还是旧默认颜色的，跟着换
     const old = { ...c }, nc = { ...c, point: cPoint.value, line: cLine.value, circle: cCircle.value, plot: cPlot.value, locus: cLocus.value, interior: cInt.value, randomInterior: rnd.checked, autoUpdate: autoUp.checked, fade: fade.checked, fadeTime: Number(fadeT.value) };
     if (autoUp.checked) {
       const pairs: [string, string, string][] = [['point', old.point, nc.point], ['straight', old.line, nc.line], ['circle', old.circle, nc.circle], ['arc', old.circle, nc.circle], ['plot', old.plot, nc.plot], ['locus', old.locus, nc.locus], ['interior', old.interior, nc.interior]];
-      const changes = v.store.page.objects.flatMap(o => { const m = pairs.find(([cls, a, b]) => a !== b && classOf(o) === cls && o.style.color === a); return m ? [[o.id, m[2]] as const] : []; });
+      const changes = v.store.page.objects.flatMap(o => { const m = pairs.find(([cls, a, b]) => a !== b && classOf(o, v.store.page) === cls && o.style.color === a); return m ? [[o.id, m[2]] as const] : []; });
       if (changes.length) v.store.run('参数选项', () => { for (const [id, col] of changes) v.store.setStyle([id], { color: col }); });
     }
     Object.assign(s, { colors: nc, power: power.value, polygonBorders: borders.checked, doubleClickDeselect: dbl.checked, autoLabel: autoLabel.checked, autoLabelMeasured: autoMeasured.checked, textbarOnEdit: bar.checked, paramEdit: pEdit.checked, funcSymbol: fSym.checked, polyOpacity: r.opacity, marker: { color: pen.value, thick: thick.checked }, infoDescribe: info.value });
@@ -1076,7 +1093,7 @@ export class Dialogs {
       del.disabled = doc().pages.length <= 1;
       tabsChk.disabled = doc().pages.length <= 1;
     };
-    const after = () => { v.sel = []; fill(); this.app.refresh(); };
+    const after = () => { v.syncPageState(); fill(); this.app.refresh(); };
     const addBtn = h('button', { type: 'button' }, '增加页(A) ▾');
     addBtn.onclick = () => this.popup(addBtn, [{ label: '空白页面', run: () => { st.addPage(false); after(); } }, { label: '复制：', disabled: true }, ...doc().pages.map((p, i) => ({ label: `　${i + 1}：${p.name}`, run: () => { st.addPage(true, i); after(); } }))]);
     del.onclick = () => { if (doc().pages.length > 1) { st.removePage(cur()); after(); } };

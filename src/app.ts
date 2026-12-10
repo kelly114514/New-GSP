@@ -3,7 +3,7 @@ import { classOf, createSystem, findSys, setGridStyle } from './core/construct';
 import { buttonSize } from './core/button';
 import { copyObjects, pasteObjects, type CopiedObjects } from './core/copy-objects';
 import { formatQ, parseExpr, ParseError, usesX, type Expr } from './core/expr';
-import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, deletionOrder, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type Doc, type FontSpec, type Id, type Obj, type Page } from './core/model';
+import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, deletionOrder, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type Doc, type FontSpec, type Id, type Obj } from './core/model';
 import type { Pt } from './core/geom';
 import { Store } from './core/store';
 import { initialPlotDomain, projectOnPath, tableCellOf, type Shape } from './core/engine';
@@ -82,8 +82,11 @@ export class App {
   private sysImage = false;
   private readonly saves = new WeakMap<DocView, Promise<boolean>>();
   private readonly fileVersions = new WeakMap<DocView, FileVersion>();
-  private readonly savingPaths = new Map<string, DocView>();
+  private readonly savingPaths = new Map<string, Promise<void>>();
+  private readonly recoverySnapshots = new WeakSet<DocView>();
+  private closing?: DocView;
   private quitting = false;
+  private discardingRecovery = false;
   private counter = 0;
   private ctxMenu = new ContextMenu(this);
   private flash?: number;
@@ -120,7 +123,7 @@ export class App {
     window.addEventListener('paste', e => {
       const file = [...(e.clipboardData?.files ?? [])].find(x => x.type.startsWith('image/'));
       const view = this.active;
-      if (!file || view.textEdit || view.agentLocked) return;
+      if (!file || this.dlg.open || this.printPreviewOpen || view.textEdit || view.agentLocked || view.store.protectedReason) return;
       const page = view.store.page, targets = analyse(view).images;
       e.preventDefault();
       void file.arrayBuffer().then(buf => {
@@ -161,19 +164,34 @@ export class App {
   /** 选择工具文件夹：读出里面的工具文件；桌面版可以顺便复制到新版自己的工具文件夹。按住 Shift 选“忽略工具文件夹”。 */
   async chooseToolFolder(ignore = false) {
     if (ignore) { this.toolGroups = []; this.customTool = undefined; delete this.settings.toolFolder; this.saveSettings(); this.setTool('move'); return; }
-    let path = await desktop.pickFolder(), files = path ? await desktop.readToolFolder(path) : await desktop.pickBrowserFolder();
+    let path: string | undefined, files;
+    try {
+      path = await desktop.pickFolder();
+      files = desktop.native ? path && await desktop.readToolFolder(path) : await desktop.pickBrowserFolder();
+    } catch (e) {
+      await this.dlg.message(`无法读取工具文件夹：${String(e)}`);
+      return;
+    }
     if (!files) return;
-    const groups = this.parseToolFiles(files);
+    let groups = this.parseToolFiles(files);
     if (!groups.length) { await this.dlg.message('这个文件夹里没有找到带自定义工具的画板文件。'); return; }
     const total = groups.reduce((n, g) => n + g.tools.length, 0);
+    let copyError: string | undefined;
     if (path && await this.dlg.confirm(`找到 ${groups.length} 个工具文件、${total} 个工具。要把它们复制到新版自己的工具文件夹吗？复制后不再依赖原来的文件夹。`)) {
-      const r = await desktop.importToolFolder(path);
-      if (r) path = r.path;
+      try {
+        const dest = await desktop.importToolFolder(path, groups.map(g => g.file));
+        const imported = this.parseToolFiles(await desktop.readToolFolder(dest));
+        if (!groups.every(group => imported.some(file => file.file === group.file))) throw new Error('部分工具复制后无法读回');
+        groups = imported;
+        path = dest;
+      } catch (e) { copyError = String(e); }
     }
     this.toolGroups = groups;
     if (path) this.settings.toolFolder = path;
     this.saveSettings();
-    await this.dlg.message(`已载入 ${groups.length} 个工具文件、${total} 个工具，在自定义工具菜单里选用。`);
+    const loaded = groups.reduce((n, g) => n + g.tools.length, 0);
+    await this.dlg.message(copyError ? `工具复制失败，已从所选文件夹载入 ${loaded} 个工具。\n${copyError}` :
+      `已载入 ${groups.length} 个工具文件、${loaded} 个工具，在自定义工具菜单里选用。`);
   }
   private parseToolFiles(files: { name: string; bytes: Uint8Array }[]): ToolGroup[] {
     return files.flatMap(f => { try { const g = loadToolFile(f.name, f.bytes); return g ? [g] : []; } catch { return []; } });
@@ -213,6 +231,7 @@ export class App {
 
   addView(store: Store, path?: string, recoveryId?: string, activate = true): DocView {
     const v = new DocView(this, store, recoveryId);
+    if (recoveryId) this.recoverySnapshots.add(v);
     v.path = path;
     v.tool = this.toolbox.current;
     this.docs.push(v);
@@ -240,6 +259,16 @@ export class App {
     return this.docs.find(view => this.fileVersions.get(view)?.identity === identity);
   }
 
+  private trackSavePath(identity: string): () => void {
+    let complete!: () => void;
+    const done = new Promise<void>(resolve => { complete = resolve; });
+    this.savingPaths.set(identity, done);
+    return () => {
+      this.savingPaths.delete(identity);
+      complete();
+    };
+  }
+
   openFile(path?: string): Promise<void>;
   openFile(path: string, agent: true): Promise<DocView | undefined>;
   async openFile(path?: string, agent = false): Promise<DocView | void> {
@@ -251,7 +280,9 @@ export class App {
         if (existing) { if (!agent) this.focusDoc(existing); return existing; }
         const writing = this.savingPaths.get(identity);
         if (!writing) break;
-        await this.saves.get(writing);
+        await writing;
+        const saved = this.viewForFile(identity);
+        if (saved) { if (!agent) this.focusDoc(saved); return saved; }
         f = await desktop.openFile(f.path);
       }
       if (!f) return;
@@ -284,7 +315,7 @@ export class App {
   }
   addRecent(p: string) { this.settings.recent = [p, ...this.settings.recent.filter(x => x !== p)].slice(0, 8); this.saveSettings(); buildMenus(this); }
 
-  agentBusy(v: DocView) { return v.interactionBusy || v.store.inTransaction || v.backgroundDragging || v.dragCompleting || this.dlg.open || this.saves.has(v) || this.quitting; }
+  agentBusy(v: DocView) { return v.interactionBusy || v.store.inTransaction || v.backgroundDragging || v.dragCompleting || this.dlg.open || this.saves.has(v) || this.closing === v || this.quitting; }
 
   async save(v: DocView, saveAs: boolean): Promise<boolean> {
     if (v.agentLocked) return false;
@@ -296,14 +327,13 @@ export class App {
   }
 
   private async saveDocument(v: DocView, saveAs: boolean): Promise<boolean> {
-    let savingPath: string | undefined;
+    let finishWriting: (() => void) | undefined;
     try {
       v.finishParameterEdit();
       v.commitText();
       if (v.dragCompleting) await v.waitForDrag();
       const st = v.store;
       const doc = structuredClone(v.documentForSave());
-      const pages = st.doc.pages.slice();
       let bytes: Uint8Array, ext: 'gsp' | 'ngsp' = 'gsp', notes: string[] = [];
       let src = st.source as Source | undefined;
       if (src?.kind === 'ngsp' && v.path?.toLowerCase().endsWith('.ngsp') && !saveAs) { bytes = encodeNgsp(doc); ext = 'ngsp'; }
@@ -313,7 +343,7 @@ export class App {
         else {
           const go = await this.dlg.confirm(`${enc.reason}
 
-可以改存为“新版课件”（.ngsp）：它完整保存所有内容，只能用新版打开。要这样保存吗？`);
+可以改存为“新版课件”（.ngsp），保留当前画板和修改，原文件保持原样。新版课件只能用新版打开。要这样保存吗？`);
           if (!go) return false;
           bytes = encodeNgsp(doc); ext = 'ngsp'; src = { kind: 'ngsp' };
         }
@@ -321,38 +351,29 @@ export class App {
       const keepPath = !saveAs && v.path && v.path.toLowerCase().endsWith(`.${ext}`) ? v.path : undefined;
       const res = await desktop.saveFile(bytes, keepPath, `${doc.name}.${ext}`, ext, identity => {
         const existing = this.viewForFile(identity), writing = this.savingPaths.get(identity);
-        if ((existing && existing !== v) || (writing && writing !== v)) throw new Error('目标课件已在另一个窗口打开或正在保存，请选择其他文件');
+        if ((existing && existing !== v) || writing) throw new Error('目标课件已在另一个窗口打开或正在保存，请选择其他文件');
         const version = this.fileVersions.get(v);
         if (keepPath && version?.path === keepPath && version.identity !== identity) throw new Error('原路径已指向其他文件，请另存为其他文件');
-        savingPath = identity;
-        this.savingPaths.set(identity, v);
+        finishWriting = this.trackSavePath(identity);
         return version?.identity === identity ? version.revision : undefined;
       });
       if (!res) return false;
-      this.finishSave(v, doc, pages, src, res);
+      this.finishSave(v, doc, src, res);
       this.setStatus(`已保存 ${res.name}${st.dirty ? '，仍有未保存的修改' : ''}`);
       if (notes.length) void this.dlg.message(`已保存。注意：${notes.join('；')}。`);
       return true;
     } catch (e) { this.dlg.message(`保存失败，原文件保持不变：${e instanceof Error ? e.message : String(e)}`); return false; }
-    finally { if (savingPath) this.savingPaths.delete(savingPath); }
+    finally { finishWriting?.(); }
   }
 
-  private finishSave(v: DocView, doc: Doc, pages: Page[], source: Source | undefined, res: SavedFile) {
+  private finishSave(v: DocView, doc: Doc, source: Source | undefined, res: SavedFile) {
     const st = v.store;
     v.path = res.path;
     if (res.version) this.fileVersions.set(v, res.version); else this.fileVersions.delete(v);
-    for (const [index, page] of pages.entries()) {
-      if (!st.doc.pages.includes(page)) continue;
-      const existing = new Set(page.objects.map(obj => obj.id));
-      const ids = doc.pages[index].savedSelection?.filter(id => existing.has(id));
-      if (ids?.length) page.savedSelection = ids;
-      else delete page.savedSelection;
-    }
     st.doc.name = doc.name = res.name.replace(/\.n?gsp$/i, '');
     st.source = source;
     st.markSaved(doc);
     if (res.path) this.addRecent(res.path);
-    if (!st.dirty) void desktop.deleteRecovery(v.rid).catch(() => undefined);
   }
 
   async saveAgentDocument(v: DocView, alternate: string | undefined, overwrite: boolean, expected: string | undefined) {
@@ -361,7 +382,7 @@ export class App {
     if (!path) return reject('path_required', '新建课件需要另存路径');
     if (!/\.n?gsp$/i.test(path)) return reject('invalid_params', '课件路径必须以 .gsp 或 .ngsp 结尾');
     const version = this.fileVersions.get(v), st = v.store;
-    const doc = structuredClone(v.documentForSave()), pages = st.doc.pages.slice();
+    const doc = structuredClone(v.documentForSave());
     let bytes: Uint8Array, source: Source;
     if (/\.ngsp$/i.test(path)) { bytes = encodeNgsp(doc); source = { kind: 'ngsp' }; }
     else {
@@ -374,16 +395,16 @@ export class App {
     if (!alternate && version?.identity !== identity) return reject('file_conflict', '原路径已指向其他课件，请另存');
     const existing = this.viewForFile(identity), writing = this.savingPaths.get(identity);
     if ((existing && existing !== v) || writing) return reject('file_conflict', '目标课件已在另一个窗口打开或正在保存');
-    this.savingPaths.set(identity, v);
+    const finishWriting = this.trackSavePath(identity);
     try {
       const checkRevision = expected ?? (version?.identity === identity ? version.revision : undefined);
       const res = await desktop.saveAgentFile(bytes, path, identity, checkRevision, !!alternate && !overwrite);
-      this.finishSave(v, doc, pages, source, res);
+      this.finishSave(v, doc, source, res);
       return { ok: true as const, path: res.path, revision: res.version?.revision, dirty: st.dirty };
     } catch (e) {
       if (e && typeof e === 'object' && 'code' in e && 'message' in e) return reject(String(e.code), String(e.message));
       return reject('save_failed', String(e));
-    } finally { this.savingPaths.delete(identity); }
+    } finally { finishWriting(); }
   }
   /** 关闭前询问是否保存；返回 false 表示用户取消。 */
   async confirmClose(v: DocView): Promise<boolean> {
@@ -398,9 +419,11 @@ export class App {
     return true;
   }
   async closeDocument(v: DocView) {
-    if (v.agentLocked) return;
-    if (!(await this.confirmClose(v))) return;
-    this.removeDocument(v);
+    if (v.agentLocked || this.closing || this.quitting || !this.docs.includes(v)) return;
+    this.closing = v;
+    try {
+      if (await this.confirmClose(v) && !v.agentLocked && this.docs.includes(v)) this.removeDocument(v);
+    } finally { this.closing = undefined; }
   }
   removeDocument(v: DocView) {
     const wasActive = this.active === v;
@@ -414,24 +437,31 @@ export class App {
     else if (wasActive) this.focusDoc(this.docs[this.docs.length - 1]);
   }
   async quit(): Promise<boolean> {
+    if (this.quitting || this.closing) return false;
     if (this.docs.some(v => v.agentLocked)) { this.flashStatus('请先接管正在由 Agent 编辑的课件'); return false; }
-    for (const v of [...this.docs]) { this.focusDoc(v); if (!(await this.confirmClose(v))) return false; }
-    this.anim.stopAll();
     this.quitting = true;
     try {
+      for (const v of [...this.docs]) { this.focusDoc(v); if (!(await this.confirmClose(v))) return false; }
+      this.anim.stopAll();
+      this.discardingRecovery = true;
       await Promise.all(this.docs.map(v => desktop.deleteRecovery(v.rid).catch(() => undefined)));
       await desktop.exit();
       return true;
-    } finally { this.quitting = false; }
+    } finally { this.discardingRecovery = this.quitting = false; }
   }
   checkpointRecovery() {
-    if (this.quitting) return;
+    if (this.discardingRecovery) return;
     for (const v of this.docs) if (v.store.dirty) {
+      this.recoverySnapshots.add(v);
       void desktop.writeRecovery(v.rid, v.store.recoveryJson()).catch(() => undefined);
     }
   }
+  clearCleanRecovery(v: DocView) {
+    if (!v.store.dirty && this.recoverySnapshots.delete(v)) void desktop.deleteRecovery(v.rid).catch(() => undefined);
+  }
   printPreview(v: DocView) { printDocument(v, true); }
   print(v: DocView) { printDocument(v, false); }
+  get printPreviewOpen() { return !!document.getElementById('printpreview'); }
 
   // ---------- 选择 / 编辑 ----------
   setTool(t: ToolId) {
@@ -467,7 +497,7 @@ export class App {
   selectAll(v: DocView) {
     const st = v.store;
     const filt: Partial<Record<ToolId, (o: Obj) => boolean>> = {
-      point: o => classOf(o) === 'point', circle: o => classOf(o) === 'circle', segment: o => o.def.k === 'seg', ray: o => o.def.k === 'ray', line: o => o.def.k === 'line',
+      point: o => classOf(o, st.page) === 'point', circle: o => classOf(o, st.page) === 'circle', segment: o => o.def.k === 'seg', ray: o => o.def.k === 'ray', line: o => o.def.k === 'line',
       'poly-fill': o => o.def.k === 'poly', 'poly-both': o => o.def.k === 'poly', 'poly-edges': o => o.def.k === 'poly', text: o => o.def.k === 'text', marker: o => o.def.k === 'stroke',
     };
     const f = filt[v.tool];
@@ -501,7 +531,7 @@ export class App {
     await this.clipboardWrite;
     const image = await desktop.readClipboardImage();
     this.sysImage = !!image;
-    if (v.agentLocked || !this.docs.includes(v) || st.page !== page) return;
+    if (v.agentLocked || st.protectedReason || st.inTransaction || v.pointerGestureActive || !this.docs.includes(v) || st.page !== page) return;
     if (image) { await this.pasteImage(v, image.data, image.mime, targets); return; }
     if (!data) return;
     const made = st.run('粘贴', () => pasteObjects(st, v.rid, data));
@@ -509,10 +539,10 @@ export class App {
   }
   /** 粘贴图片：统一转成 PNG（原版文件里图片只有 PNG 一种存法），按原始像素大小放在画板左上角（原版默认位置约 (14, 9)）。 */
   async pasteImage(v: DocView, data: string, mime: string, targets = analyse(v).images) {
-    if (v.agentLocked) return;
+    if (v.agentLocked || v.store.protectedReason) return;
     const st = v.store, page = st.page;
     const png = await toPng(data, mime);
-    if (v.agentLocked || !this.docs.includes(v) || st.page !== page) return;
+    if (v.agentLocked || st.protectedReason || st.inTransaction || v.pointerGestureActive || !this.docs.includes(v) || st.page !== page) return;
     if (targets.length) {
       const liveTargets = targets.filter(o => st.get(o.id) === o);
       const roots = new Set(liveTargets.map(o => imageSource(st, o)?.id).filter((id): id is Id => id !== undefined));
@@ -916,8 +946,8 @@ export class App {
   }
   describe(v: DocView, id: Id): string {
     const st = v.store, o = st.get(id)!;
-    const nm = (i: Id) => { const x = st.get(i); return x ? (x.label ?? `${typeName(x)}#${this.ordinal(v, x)}`) : '?'; };
-    const head = `${typeName(o)} #${this.ordinal(v, o)}`;
+    const nm = (i: Id) => { const x = st.get(i); return x ? (x.label ?? `${typeName(x, st.page)}#${this.ordinal(v, x)}`) : '?'; };
+    const head = `${typeName(o, st.page)} #${this.ordinal(v, o)}`;
     const d = o.def;
     switch (d.k) {
       case 'free': return `${head}\n独立的点`;
@@ -934,15 +964,16 @@ export class App {
     const mode = this.settings.infoDescribe, st = v.store;
     const base = this.describe(v, id);
     if (mode === 'parents') return base;
-    const kids = childrenOf(st.page, id).map(o => o.label ?? `${typeName(o)} #${this.ordinal(v, o)}`);
+    const kids = childrenOf(st.page, id).map(o => o.label ?? `${typeName(o, st.page)} #${this.ordinal(v, o)}`);
     const kidLine = kids.length ? `子对象：${kids.join('、')}` : '没有子对象';
     return mode === 'children' ? `${base.split('\n')[0]}\n${kidLine}` : `${base}\n${kidLine}`;
   }
   /** 对象的序号（属性对话框标题用）。 */
   ordinalOf(v: DocView, o: Obj): number { return this.ordinal(v, o); }
   private ordinal(v: DocView, o: Obj): number {
-    const point = classOf(o) === 'point';
-    return v.store.page.objects.filter(x => point ? classOf(x) === 'point' : typeName(x) === typeName(o)).indexOf(o) + 1;
+    const page = v.store.page;
+    const point = classOf(o, page) === 'point', type = typeName(o, page);
+    return page.objects.filter(x => point ? classOf(x, page) === 'point' : typeName(x, page) === type).indexOf(o) + 1;
   }
 
   // ---------- 状态与刷新 ----------
@@ -968,7 +999,7 @@ export class App {
   refresh() {
     this.docs.forEach(d => d.store.syncAngleUnit(d.fallbackDisplay.angleUnit));
     if (this.active) applyDisplay(pageDisplay(this.active.store.doc, this.active.store.page, this.active.fallbackDisplay));
-    this.textbar.inert = !!this.active?.agentLocked;
+    this.textbar.inert = !!(this.active?.agentLocked || this.active?.store.protectedReason);
     buildMenus(this, true);
     this.refreshTextbar();
     this.refreshPageBar();
@@ -1003,7 +1034,7 @@ export class App {
     if (e.isComposing || v.textEdit?.composing) return;
     const target = e.target as HTMLElement | null;
     const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
-    if (this.dlg.open || v.dragCompleting || (v.backgroundDragging && e.key !== 'Escape')) return;
+    if (this.dlg.open || this.printPreviewOpen || v.dragCompleting || ((v.pointerGestureActive || v.backgroundDragging) && e.key !== 'Escape')) return;
     if (v.canvasPickHint) {
       if (e.key === 'Escape') {
         e.preventDefault();

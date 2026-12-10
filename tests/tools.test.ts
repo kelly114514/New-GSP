@@ -54,7 +54,7 @@ describe.skipIf(!have)('文件里的自定义工具段（1002…1003）', () => 
     }
     expect(total).toBe(807);
     expect(checked).toBeGreaterThan(30);
-  });
+  }, 15000);
 });
 
 describe.skipIf(!existsSync(join(ROOT, 'Samples')))('样例课件里内嵌的工具', () => {

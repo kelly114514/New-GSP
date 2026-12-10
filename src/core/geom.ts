@@ -52,20 +52,40 @@ export function intersectStraights(a: Straight, b: Straight): Pt | undefined {
   return pointAt(a, t);
 }
 
-/** 直线型对象与圆的交点，按参数 t 从小到大排序（线段方向为 a→b）。 */
 /** 直线（整条）与圆的交点，按参数 t 从小到大排序，不按射线/线段范围过滤。 */
 export function intersectLineCircleRaw(s: Straight, c: Circ): { t: number; p: Pt }[] {
-  const d = sub(s.b, s.a), f = sub(s.a, c.c), A = dot(d, d);
-  if (A < EPS) return [];
-  const distanceSquared = dot(f, f), radiusSquared = c.r * c.r;
-  const B = 2 * dot(f, d), C = distanceSquared - radiusSquared, disc = B * B - 4 * A * C;
-  // 垂足接近 a 时 B 接近零，C 却是两个大数之差。按相减前的量级留出舍入余量。
-  const roundoff = 32 * Number.EPSILON * A * Math.max(distanceSquared, radiusSquared);
-  const tol = Math.max(1e-9 * Math.max(1, B * B), roundoff);
-  if (disc < -tol) return [];
-  const sq = Math.sqrt(Math.max(0, disc));
-  const ts = disc <= tol ? [-B / (2 * A)] : [(-B - sq) / (2 * A), (-B + sq) / (2 * A)];
-  return ts.map(t => ({ t, p: pointAt(s, t) }));
+  const d = sub(s.b, s.a), length = len(d);
+  if (length < Math.sqrt(EPS) || !Number.isFinite(length) || !Number.isFinite(c.r) || c.r < 0) return [];
+  const direction = { x: d.x / length, y: d.y / length }, normal = { x: -direction.y, y: direction.x };
+  const fromCenter = sub(s.a, c.c), offset = dot(fromCenter, normal), distance = Math.abs(offset);
+  // 使用垂足到圆心的距离分辨交点。直线起点沿线移远时，二次判别式会损失有效位数。
+  const roundoff = 32 * Number.EPSILON * Math.max(c.r, Math.abs(fromCenter.x * normal.x), Math.abs(fromCenter.y * normal.y));
+  // 旧课件的切线经多层构造后可能偏离极小距离。舍入容差按页面像素限制，避免远处定义点吞掉两个真实交点。
+  const tolerance = Math.max(EPS, Math.min(Math.sqrt(Number.EPSILON), roundoff));
+  const gap = c.r - distance;
+  if (!Number.isFinite(gap) || gap < -tolerance) return [];
+  const foot = add(c.c, mul(normal, offset)), along = -dot(fromCenter, direction);
+  const halfChord = gap <= tolerance ? 0 : Math.sqrt(gap) * Math.sqrt(c.r + distance);
+  const offsets = halfChord === 0 ? [0] : [-halfChord, halfChord];
+  const stable = offsets.map(delta => ({ t: (along + delta) / length, p: add(foot, mul(direction, delta)) }));
+
+  // 精确相等、取整等旧课件的判断对浮点末位敏感。二次式与稳定解一致时，保留原有坐标算法。
+  const A = dot(d, d), B = 2 * dot(fromCenter, d);
+  const distanceSquared = dot(fromCenter, fromCenter), radiusSquared = c.r * c.r;
+  const disc = B * B - 4 * A * (distanceSquared - radiusSquared);
+  const quadraticTolerance = Math.max(1e-9 * Math.max(1, B * B), 32 * Number.EPSILON * A * Math.max(distanceSquared, radiusSquared));
+  if (!Number.isFinite(disc) || disc < -quadraticTolerance) return stable;
+  if (disc <= quadraticTolerance) {
+    // 有些旧课件用极小圆在直线端点产生一个重合点。保留该读数，同时按页面距离限制合并范围。
+    const atCenter = dist(s.a, c.c) <= EPS || dist(s.b, c.c) <= EPS;
+    const t = -B / (2 * A), p = pointAt(s, t);
+    if ((halfChord === 0 || atCenter && halfChord < 0.01) && dist(foot, p) <= EPS) return [{ t, p }];
+  } else if (stable.length === 2) {
+    const discriminantRoot = Math.sqrt(disc);
+    const quadratic = [(-B - discriminantRoot) / (2 * A), (-B + discriminantRoot) / (2 * A)].map(t => ({ t, p: pointAt(s, t) }));
+    if (quadratic.every(({ p }, i) => dist(p, stable[i].p) <= EPS)) return quadratic;
+  }
+  return stable;
 }
 
 export function intersectStraightCircle(s: Straight, c: Circ): Pt[] {
@@ -85,11 +105,23 @@ export function intersectCircles(c1: Circ, c2: Circ): Pt[] {
 }
 
 export function circleThrough3(a: Pt, b: Pt, c: Pt): Circ | undefined {
-  const d = 2 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+  const ab = sub(b, a), ac = sub(c, a);
+  const d = 2 * cross(ab, ac);
   if (Math.abs(d) < 1e-9) return undefined;
-  const aa = a.x * a.x + a.y * a.y, bb = b.x * b.x + b.y * b.y, cc = c.x * c.x + c.y * c.y;
-  const center = { x: (aa * (b.y - c.y) + bb * (c.y - a.y) + cc * (a.y - b.y)) / d, y: (aa * (c.x - b.x) + bb * (a.x - c.x) + cc * (b.x - a.x)) / d };
-  return { c: center, r: dist(a, center) };
+  const bb = dot(ab, ab), cc = dot(ac, ac);
+  const offset = { x: (bb * ac.y - cc * ab.y) / d, y: (cc * ab.x - bb * ac.x) / d };
+  const center = add(a, offset), radius = len(offset);
+
+  // 普通尺度保留旧求值的最后一位，避免改变依赖弧的近共线构造。平移造成有效位损失时使用相对坐标的解。
+  const determinant = 2 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+  const aa = dot(a, a), ba = dot(b, b), ca = dot(c, c);
+  const legacyCenter = {
+    x: (aa * (b.y - c.y) + ba * (c.y - a.y) + ca * (a.y - b.y)) / determinant,
+    y: (aa * (c.x - b.x) + ba * (a.x - c.x) + ca * (b.x - a.x)) / determinant,
+  };
+  const legacyRadius = dist(a, legacyCenter);
+  if (dist(legacyCenter, center) <= EPS && Math.abs(legacyRadius - radius) <= EPS) return { c: legacyCenter, r: legacyRadius };
+  return { c: center, r: radius };
 }
 
 /** 屏幕坐标（y 向下）下，逆时针（视觉上）的数学角，范围 (-π, π]。 */
@@ -99,6 +131,13 @@ export const normAngle = (a: number) => { a %= TAU; return a < 0 ? a + TAU : a; 
 
 /** 逆时针从 a0 转到 a1 的弧度，范围 [0, 2π)。 */
 export const sweep = (a0: number, a1: number) => normAngle(a1 - a0);
+
+/** 仅检查方向角。圆周距离由调用者检查。 */
+export function arcIncludesDirection(arc: { c: Pt; a0: number; sweep: number }, p: Pt): boolean {
+  const angle = angleOf(arc.c, p);
+  const offset = arc.sweep < 0 ? sweep(angle, arc.a0) : sweep(arc.a0, angle);
+  return offset <= Math.abs(arc.sweep) + EPS || offset >= TAU - EPS;
+}
 
 export function rotatePt(p: Pt, center: Pt, ang: number): Pt {
   // 视觉逆时针 ang（y 向下，所以角度符号取反）
@@ -127,7 +166,7 @@ export function inPolygon(p: Pt, poly: Pt[]): boolean {
 
 export function polygonArea(poly: Pt[]): number {
   let s = 0;
-  for (let i = 0; i < poly.length; i++) s += cross(poly[i], poly[(i + 1) % poly.length]);
+  for (let i = 1; i + 1 < poly.length; i++) s += cross(sub(poly[i], poly[0]), sub(poly[i + 1], poly[0]));
   return Math.abs(s) / 2;
 }
 
@@ -137,18 +176,25 @@ export function polygonPerimeter(poly: Pt[]): number {
   return s;
 }
 
+/** 线段、射线或直线是否与轴对齐矩形相交。 */
+export function straightHitsRect(a: Pt, b: Pt, r: { x0: number; y0: number; x1: number; y1: number }, ext: Extent): boolean {
+  let t0 = ext === 'line' ? -Infinity : 0, t1 = ext === 'segment' ? 1 : Infinity;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
+  for (const [p, q] of [[-dx, a.x - r.x0], [dx, r.x1 - a.x], [-dy, a.y - r.y0], [dy, r.y1 - a.y]] as const) {
+    if (p === 0) { if (q < 0) return false; continue; }
+    const t = q / p;
+    if (p < 0) t0 = Math.max(t0, t);
+    else t1 = Math.min(t1, t);
+    if (t0 > t1) return false;
+  }
+  return true;
+}
+
 /** 线段 a-b 是否与轴对齐矩形相交（含完全在内）。 */
 export function segmentHitsRect(a: Pt, b: Pt, r: { x0: number; y0: number; x1: number; y1: number }): boolean {
   const inside = (p: Pt) => p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1;
-  if (inside(a) || inside(b)) return true;
-  let t0 = 0, t1 = 1;
-  const dx = b.x - a.x, dy = b.y - a.y;
-  for (const [p, q] of [[-dx, a.x - r.x0], [dx, r.x1 - a.x], [-dy, a.y - r.y0], [dy, r.y1 - a.y]] as const) {
-    if (Math.abs(p) < 1e-12) { if (q < 0) return false; continue; }
-    const t = q / p;
-    if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; }
-  }
-  return true;
+  return inside(a) || inside(b) || straightHitsRect(a, b, r, 'segment');
 }
 
 /** 圆周是否与矩形相交。 */

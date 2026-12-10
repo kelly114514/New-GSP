@@ -20,6 +20,28 @@ export const hitRadii = (p: Power) => { const r = R[p], k = 1 / view.zoom; retur
 
 export interface Rect { x0: number; y0: number; x1: number; y1: number }
 export const normRect = (a: Pt, b: Pt): Rect => ({ x0: Math.min(a.x, b.x), y0: Math.min(a.y, b.y), x1: Math.max(a.x, b.x), y1: Math.max(a.y, b.y) });
+const inRect = (p: Pt, r: Rect) => p.x >= r.x0 && p.x <= r.x1 && p.y >= r.y0 && p.y <= r.y1;
+const rectCenter = (r: Rect) => ({ x: (r.x0 + r.x1) / 2, y: (r.y0 + r.y1) / 2 });
+
+type RoundArc = Extract<Shape, { k: 'arc' | 'sector' }>;
+const arcPoint = (s: RoundArc, angle: number): Pt => ({ x: s.c.x + s.r * Math.cos(angle), y: s.c.y - s.r * Math.sin(angle) });
+
+/** 弧与框相交时，弧端点在框内，或弧与框的一条边相交。 */
+function arcHitsRect(s: RoundArc, r: Rect, from: Pt, to: Pt): boolean {
+  if (inRect(from, r) || inRect(to, r)) return true;
+  if (!G.circleHitsRect({ c: s.c, r: s.r }, r)) return false;
+  for (const [vertical, edge] of [[true, r.x0], [true, r.x1], [false, r.y0], [false, r.y1]] as const) {
+    const fixed = vertical ? s.c.x : s.c.y, along = vertical ? s.c.y : s.c.x;
+    const distance = Math.abs(edge - fixed);
+    if (distance > s.r) continue;
+    const half = Math.sqrt(s.r - distance) * Math.sqrt(s.r + distance);
+    for (const x of [along - half, along + half]) {
+      const p = vertical ? { x: edge, y: x } : { x, y: edge };
+      if (inRect(p, r) && G.arcIncludesDirection(s, p)) return true;
+    }
+  }
+  return false;
+}
 
 // 画过的表格使用实际排版尺寸，避免分数表头增高后命中范围仍按纯文本估算。
 export const tableSizes = new WeakMap<Shape, { w: number; h: number }>();
@@ -53,9 +75,8 @@ function distTo(shape: Shape, p: Pt, rad: (typeof R)['low']): number | undefined
     case 'line': { const d = G.distToStraight(shape.s, p); return d <= rad.line ? d : undefined; }
     case 'circle': { const d = G.dist(shape.c.c, p) - shape.c.r; return d >= 0 ? (d <= rad.circleOut ? d : undefined) : -d <= rad.circleIn ? -d : undefined; }
     case 'arc': {
-      const ang = G.angleOf(shape.c, p), inside = (shape.sweep < 0 ? G.sweep(ang, shape.a0) : G.sweep(shape.a0, ang)) <= Math.abs(shape.sweep);
       const d = Math.abs(G.dist(shape.c, p) - shape.r);
-      if (inside) return d <= rad.circleOut ? d : undefined;
+      if (G.arcIncludesDirection(shape, p)) return d <= rad.circleOut ? d : undefined;
       const e = Math.min(G.dist(p, shape.from), G.dist(p, shape.to));
       return e <= rad.line ? e : undefined;
     }
@@ -75,8 +96,10 @@ function insideRegion(shape: Shape, p: Pt): boolean {
     case 'sector': {
       const d = G.dist(shape.c, p);
       if (d > shape.r) return false;
-      const angle = G.angleOf(shape.c, p);
-      return (shape.sweep < 0 ? G.sweep(angle, shape.a0) : G.sweep(shape.a0, angle)) <= Math.abs(shape.sweep);
+      if (!shape.segment) return d === 0 || G.arcIncludesDirection(shape, p);
+      // 弓形占弦朝向弧中点的一侧。这也适用于超过半圆的弓形。
+      const middle = shape.a0 + shape.sweep / 2, offset = G.sub(p, shape.c);
+      return offset.x * Math.cos(middle) - offset.y * Math.sin(middle) >= shape.r * Math.cos(shape.sweep / 2) - G.EPS;
     }
     default: return false;
   }
@@ -89,7 +112,7 @@ export function hitAll(page: Page, results: Results, p: Pt, power: Power, opts: 
   const pts: { id: Id; d: number }[] = [], paths: { id: Id; d: number }[] = [], regions: Id[] = [], boxes: Id[] = [];
   for (const o of page.objects) {
     if (o.hidden || o.unselectable || opts.skip?.has(o.id)) continue;
-    if (opts.classes && !opts.classes.includes(classOf(o))) continue;
+    if (opts.classes && !opts.classes.includes(classOf(o, page))) continue;
     const r = results.get(o.id);
     if (!r?.shape || r.status !== 'ok') continue;
     const s = images?.get(o.id)?.shape ?? r.shape;
@@ -138,29 +161,22 @@ export function shapeHitsRect(o: Obj, s: Shape, rect: Rect): boolean {
   {
     let hit = false;
     switch (s.k) {
-      case 'pt': hit = s.p.x >= rect.x0 && s.p.x <= rect.x1 && s.p.y >= rect.y0 && s.p.y <= rect.y1; break;
-      case 'line': {
-        const { a, b, ext } = s.s;
-        const d = G.sub(b, a), far = 1e5, l = G.len(d) || 1;
-        const aa = ext === 'line' ? G.add(a, G.mul(d, -far / l)) : a, bb = ext === 'segment' ? b : G.add(a, G.mul(d, far / l));
-        hit = G.segmentHitsRect(aa, bb, rect); break;
-      }
+      case 'pt': hit = inRect(s.p, rect); break;
+      case 'line': hit = G.straightHitsRect(s.s.a, s.s.b, rect, s.s.ext); break;
       case 'circle': hit = G.circleHitsRect(s.c, rect); break;
-      case 'arc': {
-        if (!G.circleHitsRect({ c: s.c, r: s.r }, rect)) break;
-        const n = Math.max(24, Math.ceil(Math.abs(s.sweep) * 24));
-        for (let i = 0; i < n && !hit; i++) {
-          const a1 = s.a0 + (s.sweep * i) / n, a2 = s.a0 + (s.sweep * (i + 1)) / n;
-          hit = G.segmentHitsRect({ x: s.c.x + s.r * Math.cos(a1), y: s.c.y - s.r * Math.sin(a1) }, { x: s.c.x + s.r * Math.cos(a2), y: s.c.y - s.r * Math.sin(a2) }, rect);
-        }
-        break;
-      }
+      case 'arc': hit = arcHitsRect(s, rect, s.from, s.to); break;
       case 'poly': {
-        const c = { x: (rect.x0 + rect.x1) / 2, y: (rect.y0 + rect.y1) / 2 };
-        hit = G.inPolygon(c, s.pts) || s.pts.some(q => q.x >= rect.x0 && q.x <= rect.x1 && q.y >= rect.y0 && q.y <= rect.y1) || s.pts.some((q, i) => G.segmentHitsRect(q, s.pts[(i + 1) % s.pts.length], rect));
+        hit = G.inPolygon(rectCenter(rect), s.pts) || s.pts.some((q, i) => G.segmentHitsRect(q, s.pts[(i + 1) % s.pts.length], rect));
         break;
       }
-      case 'disk': case 'sector': hit = G.circleHitsRect({ c: s.c, r: s.r }, rect) || (rect.x0 <= s.c.x && s.c.x <= rect.x1 && rect.y0 <= s.c.y && s.c.y <= rect.y1) || (G.dist(s.c, { x: (rect.x0 + rect.x1) / 2, y: (rect.y0 + rect.y1) / 2 }) <= s.r); break;
+      case 'disk': hit = G.circleHitsRect({ c: s.c, r: s.r }, rect) || insideRegion(s, rectCenter(rect)); break;
+      case 'sector': {
+        const from = arcPoint(s, s.a0), to = arcPoint(s, s.a0 + s.sweep);
+        hit = insideRegion(s, rectCenter(rect)) || arcHitsRect(s, rect, from, to) || (s.segment
+          ? G.segmentHitsRect(from, to, rect)
+          : G.segmentHitsRect(from, s.c, rect) || G.segmentHitsRect(s.c, to, rect));
+        break;
+      }
       case 'paths': hit = s.paths.some(pa => pa.some((q, i) => i + 1 < pa.length && G.segmentHitsRect(q, pa[i + 1], rect))); break;
       default: { const b = boxOf(o, s); hit = !!b && !(b.x1 < rect.x0 || b.x0 > rect.x1 || b.y1 < rect.y0 || b.y0 > rect.y1); }
     }
@@ -171,7 +187,7 @@ export function shapeHitsRect(o: Obj, s: Shape, rect: Rect): boolean {
 export function nearestPointId(page: Page, results: Results, p: Pt, radius: number, skip?: Set<Id>): Id | undefined {
   let best: Id | undefined, bd = radius + 1e-9;
   for (const o of page.objects) {
-    if (o.hidden || skip?.has(o.id) || classOf(o) !== 'point') continue;
+    if (o.hidden || o.unselectable || skip?.has(o.id) || classOf(o, page) !== 'point') continue;
     const s = results.get(o.id)?.shape;
     if (s?.k !== 'pt') continue;
     const d = G.dist(s.p, p);

@@ -1,5 +1,5 @@
 {
- "generated": "2026-11-12T04:49:57.678Z",
+ "generated": "2026-12-09T16:15:03.498Z",
  "summary": {
   "files": 1431,
   "structureOk": 1431,
@@ -8,14 +8,14 @@
   "readOnlyProtected": 0,
   "objects": 344576,
   "objectsUnderstood": 344576,
-  "objectsEvaluated": 316667,
+  "objectsEvaluated": 316110,
   "evaluationStatus": {
-   "ok": 316667,
-   "undefined": 27909,
+   "ok": 316110,
+   "undefined": 28466,
    "missing": 0,
    "unsupported": 0
   },
-  "anchoredPositionsChecked": 2838,
+  "anchoredPositionsChecked": 2802,
   "note": "“结构读取成功”只表示读到文件末尾；“完整课件兼容”这个历史字段只表示所有对象已有读取器、允许编辑；保存另受完整性保护，不代表原版互读认证。未能理解的文件按只读保护，仍可查看并逐字节原样另存。"
  },
  "topMissing": [],
@@ -4003,10 +4003,10 @@
    "objects": 1143,
    "known": 1143,
    "unknown": 0,
-   "evaluated": 289,
+   "evaluated": 286,
    "evaluationStatus": {
-    "ok": 289,
-    "undefined": 854,
+    "ok": 286,
+    "undefined": 857,
     "missing": 0,
     "unsupported": 0
    },
@@ -5411,10 +5411,10 @@
    "objects": 322,
    "known": 322,
    "unknown": 0,
-   "evaluated": 322,
+   "evaluated": 263,
    "evaluationStatus": {
-    "ok": 322,
-    "undefined": 0,
+    "ok": 263,
+    "undefined": 59,
     "missing": 0,
     "unsupported": 0
    },
@@ -8711,10 +8711,10 @@
    "objects": 818,
    "known": 818,
    "unknown": 0,
-   "evaluated": 818,
+   "evaluated": 742,
    "evaluationStatus": {
-    "ok": 818,
-    "undefined": 0,
+    "ok": 742,
+    "undefined": 76,
     "missing": 0,
     "unsupported": 0
    },
@@ -8797,10 +8797,10 @@
    "objects": 125,
    "known": 125,
    "unknown": 0,
-   "evaluated": 125,
+   "evaluated": 113,
    "evaluationStatus": {
-    "ok": 125,
-    "undefined": 0,
+    "ok": 113,
+    "undefined": 12,
     "missing": 0,
     "unsupported": 0
    },
@@ -9422,10 +9422,10 @@
    "objects": 26,
    "known": 26,
    "unknown": 0,
-   "evaluated": 26,
+   "evaluated": 20,
    "evaluationStatus": {
-    "ok": 26,
-    "undefined": 0,
+    "ok": 20,
+    "undefined": 6,
     "missing": 0,
     "unsupported": 0
    },
@@ -9489,10 +9489,10 @@
    "objects": 475,
    "known": 475,
    "unknown": 0,
-   "evaluated": 371,
+   "evaluated": 369,
    "evaluationStatus": {
-    "ok": 371,
-    "undefined": 104,
+    "ok": 369,
+    "undefined": 106,
     "missing": 0,
     "unsupported": 0
    },
@@ -10011,10 +10011,10 @@
    "objects": 326,
    "known": 326,
    "unknown": 0,
-   "evaluated": 326,
+   "evaluated": 324,
    "evaluationStatus": {
-    "ok": 326,
-    "undefined": 0,
+    "ok": 324,
+    "undefined": 2,
     "missing": 0,
     "unsupported": 0
    },
@@ -10191,10 +10191,10 @@
    "objects": 863,
    "known": 863,
    "unknown": 0,
-   "evaluated": 675,
+   "evaluated": 674,
    "evaluationStatus": {
-    "ok": 675,
-    "undefined": 188,
+    "ok": 674,
+    "undefined": 189,
     "missing": 0,
     "unsupported": 0
    },
@@ -15314,10 +15314,10 @@
    "objects": 192,
    "known": 192,
    "unknown": 0,
-   "evaluated": 192,
+   "evaluated": 188,
    "evaluationStatus": {
-    "ok": 192,
-    "undefined": 0,
+    "ok": 188,
+    "undefined": 4,
     "missing": 0,
     "unsupported": 0
    },
@@ -16342,10 +16342,10 @@
    "objects": 83,
    "known": 83,
    "unknown": 0,
-   "evaluated": 83,
+   "evaluated": 59,
    "evaluationStatus": {
-    "ok": 83,
-    "undefined": 0,
+    "ok": 59,
+    "undefined": 24,
     "missing": 0,
     "unsupported": 0
    },
@@ -18171,10 +18171,10 @@
    "objects": 507,
    "known": 507,
    "unknown": 0,
-   "evaluated": 507,
+   "evaluated": 503,
    "evaluationStatus": {
-    "ok": 507,
-    "undefined": 0,
+    "ok": 503,
+    "undefined": 4,
     "missing": 0,
     "unsupported": 0
    },
@@ -23259,10 +23259,10 @@
    "objects": 51,
    "known": 51,
    "unknown": 0,
-   "evaluated": 51,
+   "evaluated": 49,
    "evaluationStatus": {
-    "ok": 51,
-    "undefined": 0,
+    "ok": 49,
+    "undefined": 2,
     "missing": 0,
     "unsupported": 0
    },
@@ -23561,10 +23561,10 @@
    "objects": 194,
    "known": 194,
    "unknown": 0,
-   "evaluated": 194,
+   "evaluated": 145,
    "evaluationStatus": {
-    "ok": 194,
-    "undefined": 0,
+    "ok": 145,
+    "undefined": 49,
     "missing": 0,
     "unsupported": 0
    },
@@ -29105,10 +29105,10 @@
    "objects": 41,
    "known": 41,
    "unknown": 0,
-   "evaluated": 41,
+   "evaluated": 39,
    "evaluationStatus": {
-    "ok": 41,
-    "undefined": 0,
+    "ok": 39,
+    "undefined": 2,
     "missing": 0,
     "unsupported": 0
    },
@@ -29759,10 +29759,10 @@
    "objects": 33,
    "known": 33,
    "unknown": 0,
-   "evaluated": 33,
+   "evaluated": 32,
    "evaluationStatus": {
-    "ok": 33,
-    "undefined": 0,
+    "ok": 32,
+    "undefined": 1,
     "missing": 0,
     "unsupported": 0
    },
@@ -31519,10 +31519,10 @@
    "objects": 213,
    "known": 213,
    "unknown": 0,
-   "evaluated": 213,
+   "evaluated": 205,
    "evaluationStatus": {
-    "ok": 213,
-    "undefined": 0,
+    "ok": 205,
+    "undefined": 8,
     "missing": 0,
     "unsupported": 0
    },
@@ -31585,10 +31585,10 @@
    "objects": 155,
    "known": 155,
    "unknown": 0,
-   "evaluated": 155,
+   "evaluated": 87,
    "evaluationStatus": {
-    "ok": 155,
-    "undefined": 0,
+    "ok": 87,
+    "undefined": 68,
     "missing": 0,
     "unsupported": 0
    },
@@ -33685,10 +33685,10 @@
    "objects": 521,
    "known": 521,
    "unknown": 0,
-   "evaluated": 521,
+   "evaluated": 491,
    "evaluationStatus": {
-    "ok": 521,
-    "undefined": 0,
+    "ok": 491,
+    "undefined": 30,
     "missing": 0,
     "unsupported": 0
    },
@@ -36040,10 +36040,10 @@
    "objects": 1450,
    "known": 1450,
    "unknown": 0,
-   "evaluated": 1442,
+   "evaluated": 1359,
    "evaluationStatus": {
-    "ok": 1442,
-    "undefined": 8,
+    "ok": 1359,
+    "undefined": 91,
     "missing": 0,
     "unsupported": 0
    },
@@ -36073,10 +36073,10 @@
    "objects": 294,
    "known": 294,
    "unknown": 0,
-   "evaluated": 294,
+   "evaluated": 270,
    "evaluationStatus": {
-    "ok": 294,
-    "undefined": 0,
+    "ok": 270,
+    "undefined": 24,
     "missing": 0,
     "unsupported": 0
    },
@@ -36138,10 +36138,10 @@
    "objects": 89,
    "known": 89,
    "unknown": 0,
-   "evaluated": 89,
+   "evaluated": 78,
    "evaluationStatus": {
-    "ok": 89,
-    "undefined": 0,
+    "ok": 78,
+    "undefined": 11,
     "missing": 0,
     "unsupported": 0
    },
@@ -36394,10 +36394,10 @@
    "objects": 566,
    "known": 566,
    "unknown": 0,
-   "evaluated": 566,
+   "evaluated": 558,
    "evaluationStatus": {
-    "ok": 566,
-    "undefined": 0,
+    "ok": 558,
+    "undefined": 8,
     "missing": 0,
     "unsupported": 0
    },
@@ -36421,10 +36421,10 @@
    "objects": 899,
    "known": 899,
    "unknown": 0,
-   "evaluated": 896,
+   "evaluated": 818,
    "evaluationStatus": {
-    "ok": 896,
-    "undefined": 3,
+    "ok": 818,
+    "undefined": 81,
     "missing": 0,
     "unsupported": 0
    },

@@ -4,10 +4,11 @@ import type { Expr } from './expr';
 
 export type Id = number;
 export interface TableTextCell { text: string; markup: string }
-export type TableCell = number | [number, number] | TableTextCell | 'undefined' | 'positive-infinity' | 'negative-infinity';
+export type TableCell = number | [number, number] | TableTextCell | 'undefined' | 'positive-infinity' | 'negative-infinity' | 'unrecognized';
 
 export function formatTableCell(value: TableCell, format: (v: number) => string): string {
   if (value === 'undefined') return '未定义';
+  if (value === 'unrecognized') return '无法解析';
   if (value === 'positive-infinity') return '∞';
   if (value === 'negative-infinity') return '−∞';
   if (Array.isArray(value)) return `(${format(value[0])}, ${format(value[1])})`;
@@ -229,7 +230,7 @@ export const DEFAULT_DISPLAY: DisplayPrefs = { angleUnit: 'deg', anglePrec: 2, d
 export function pageDisplay(doc: Doc, page: Page, fallback: DisplayPrefs = DEFAULT_DISPLAY): DisplayPrefs {
   const source = doc.settings.display;
   // 原版文本样式表记录的是标签字体的斜体，不能据此推断程序的“数学标签用斜体”选项；该选项在页设置 10005（有记录时按文件）。
-  return { ...DEFAULT_DISPLAY, ...fallback, ...source, ...(source?.fromFile && !source.mathItalicKnown ? { mathItalic: fallback.mathItalic } : {}), ...page.display };
+  return { ...DEFAULT_DISPLAY, ...fallback, ...source, ...(source?.fromFile && !source.mathItalicKnown ? { mathItalic: fallback.mathItalic } : {}), ...page.display, ...(page.background !== undefined ? { background: page.background } : {}) };
 }
 
 /** 文档内嵌的自定义工具：文件里的 1002…1003 记录原样保存（base64），要用时再解析；序号都是工具内部的 1 起序号。 */
@@ -366,16 +367,31 @@ import { exprRefs } from './expr';
 
 export function childrenOf(p: Page, id: Id): Obj[] { return p.objects.filter(o => parentsOf(o.def).includes(id)); }
 
+function childrenByParent(page: Page): Map<Id, Id[]> {
+  const children = new Map<Id, Id[]>();
+  for (const o of page.objects) for (const parent of parentsOf(o.def)) {
+    const list = children.get(parent);
+    if (list) list.push(o.id);
+    else children.set(parent, [o.id]);
+  }
+  return children;
+}
+
 /** 原版删除对象再撤消时的排列（第四十轮实测）：先放选中的对象（按选择顺序），再对每个选中对象先序遍历其后代，子对象按页面逆序访问，已出现的不重复。 */
 export function deletionOrder(p: Page, ids: Iterable<Id>): Id[] {
   const starts = [...new Set(ids)], out: Id[] = [...starts], seen = new Set<Id>(starts);
-  const visit = (id: Id) => {
-    for (const child of childrenOf(p, id).reverse()) {
-      if (seen.has(child.id)) continue;
-      seen.add(child.id); out.push(child.id); visit(child.id);
+  if (!starts.length) return out;
+  const children = childrenByParent(p);
+  for (const id of starts) {
+    const pending = [...(children.get(id) ?? [])];
+    while (pending.length) {
+      const child = pending.pop()!;
+      if (seen.has(child)) continue;
+      seen.add(child);
+      out.push(child);
+      for (const next of children.get(child) ?? []) pending.push(next);
     }
-  };
-  for (const id of starts) visit(id);
+  }
   return out;
 }
 
@@ -383,14 +399,7 @@ export function deletionOrder(p: Page, ids: Iterable<Id>): Id[] {
 export function descendants(p: Page, ids: Iterable<Id>): Set<Id> {
   const seen = new Set(ids), out = new Set<Id>();
   if (!seen.size) return out;
-  const children = new Map<Id, Id[]>();
-  for (const o of p.objects) {
-    for (const parent of parentsOf(o.def)) {
-      const list = children.get(parent);
-      if (list) list.push(o.id);
-      else children.set(parent, [o.id]);
-    }
-  }
+  const children = childrenByParent(p);
   const queue = [...seen];
   for (let i = 0; i < queue.length; i++) {
     for (const child of children.get(queue[i]) ?? []) {
@@ -404,10 +413,22 @@ export function descendants(p: Page, ids: Iterable<Id>): Set<Id> {
 }
 
 export function ancestors(p: Page, ids: Iterable<Id>): Set<Id> {
-  const want = new Set<Id>(), out = new Set<Id>();
+  const out = new Set<Id>();
   const map = new Map(p.objects.map(o => [o.id, o]));
-  const visit = (id: Id) => { for (const par of parentsOf(map.get(id)?.def ?? { k: 'unknown', note: '' })) if (!out.has(par)) { out.add(par); visit(par); } };
-  for (const id of ids) { want.add(id); visit(id); }
+  const parents = (id: Id) => {
+    const object = map.get(id);
+    return object ? parentsOf(object.def) : [];
+  };
+  for (const id of ids) {
+    const pending = parents(id).reverse();
+    while (pending.length) {
+      const parent = pending.pop()!;
+      if (out.has(parent)) continue;
+      out.add(parent);
+      const refs = parents(parent);
+      for (let i = refs.length - 1; i >= 0; i--) pending.push(refs[i]);
+    }
+  }
   return out;
 }
 

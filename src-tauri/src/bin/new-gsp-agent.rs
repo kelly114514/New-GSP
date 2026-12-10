@@ -253,8 +253,7 @@ fn write_json(output: &mut impl Write, value: &Value) -> io::Result<()> {
     output.flush()
 }
 
-async fn mcp() -> io::Result<()> {
-    let (mut input, mut output) = (io::stdin().lock(), io::stdout().lock());
+async fn mcp(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     let mut initialized = false;
     loop {
         let mut line = Vec::new();
@@ -270,7 +269,9 @@ async fn mcp() -> io::Result<()> {
                 &mut output,
                 &rpc_error(Value::Null, -32700, "消息超出大小限制"),
             )?;
-            input.skip_until(b'\n')?;
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
             continue;
         }
         let reply = match serde_json::from_slice(&line) {
@@ -329,7 +330,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if matches!(args.as_slice(), [arg] if arg == "mcp") {
-        return match runtime.block_on(mcp()) {
+        return match runtime.block_on(mcp(io::stdin().lock(), io::stdout().lock())) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
@@ -339,5 +340,25 @@ fn main() -> ExitCode {
         Ok(()) if response["ok"] == true => ExitCode::SUCCESS,
         Ok(()) if response.get("result").is_some() => ExitCode::from(2),
         _ => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_mcp_line_does_not_consume_the_next_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for length in [wire::REQUEST_BYTES, wire::REQUEST_BYTES + 5] {
+            let mut input = vec![b' '; length];
+            input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}\n");
+            let mut output = Vec::new();
+            runtime.block_on(mcp(input.as_slice(), &mut output)).unwrap();
+            let mut replies = output.lines().map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+            assert_eq!(replies.next().unwrap()["error"]["code"], -32700);
+            assert_eq!(replies.next().unwrap(), json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+            assert!(replies.next().is_none());
+        }
     }
 }

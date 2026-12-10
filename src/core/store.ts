@@ -2,9 +2,14 @@
 import { historyName } from './history-names';
 import { retargetPageLink } from './button';
 import { evaluatePage, type EvalCtx, type Results } from './engine';
-import { byId, defaultStyle, emptyPage, isArcDef, isCircleDef, isStraightDef, newDoc, page as curPage, parentsOf, descendants, type Def, type Doc, type Id, type LabelFamily, type Obj, type Page, type Style } from './model';
+import { baseGeometryDef, byId, defaultStyle, emptyPage, isArcDef, isCircleDef, isStraightDef, newDoc, page as curPage, parentsOf, descendants, type Def, type Doc, type FontSpec, type Id, type LabelFamily, type Obj, type Page, type Style } from './model';
 
 interface Snapshot { json: string; pages: number[] }
+/** 选区是保存时记录的视图状态，不属于文档编辑。 */
+function editableJson(doc: Doc): string {
+  if (!doc.pages.some(page => page.savedSelection !== undefined)) return JSON.stringify(doc);
+  return JSON.stringify({ ...doc, pages: doc.pages.map(({ savedSelection: _selection, ...page }) => page) });
+}
 /** 撤消栈条目。selBefore 是命令开始时的选择；undoSel / redoSel 为空时分别回到该选择和命令结束时的选择。 */
 interface HistoryEntry {
   name: string; before: Snapshot; after: Snapshot; seq: number;
@@ -13,7 +18,10 @@ interface HistoryEntry {
   restoreOrder?: Id[];
 }
 /** 不进入撤消栈、但要在撤消其他操作后保留的对象外观改动（点型、线型、标签、追踪）。 */
-interface AttrPatch { seq: number; page: number; objs: Map<Id, Partial<Pick<Obj, 'style' | 'label' | 'labelShown' | 'trace' | 'font'>> & { textFont?: { font: unknown; runs?: { font?: unknown }[] } }>; labelCounter?: number; labelCounters?: Page['labelCounters'] }
+type ObjAttrPatch = Partial<Pick<Obj, 'label' | 'labelShown' | 'trace' | 'font'>> & {
+  style?: Partial<Style>; textFont?: { font: FontSpec; runs?: FontSpec[] };
+};
+interface AttrPatch { seq: number; page: number; objs: Map<Id, ObjAttrPatch>; labelCounter?: number; labelCounters?: Page['labelCounters'] }
 
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const LINE_LETTERS = 'jklmnopqrstuvwxyzabcdefghi';
@@ -32,23 +40,28 @@ function labelFamily(def: Def): LabelFamily | undefined {
   if (def.k === 'locus') return 'locus';
 }
 
-const attrKey = (o: Obj) => JSON.stringify([o.style, o.label, o.labelShown, o.trace, o.font, o.def.k === 'text' ? [o.def.font, o.def.runs?.map(r => r.font)] : undefined]);
-const attrFields = (o: Obj): AttrPatch['objs'] extends Map<Id, infer V> ? V : never => ({
-  style: structuredClone(o.style), label: o.label, labelShown: o.labelShown, trace: o.trace, font: structuredClone(o.font),
-  textFont: o.def.k === 'text' ? structuredClone({ font: o.def.font, runs: o.def.runs?.map(r => ({ font: r.font })) }) : undefined,
-});
+const attrFields = (o: Obj) => ({ label: o.label, labelShown: o.labelShown, trace: o.trace, font: o.font });
+const textFont = (o?: Obj) => o?.def.k === 'text' ? { font: o.def.font, runs: o.def.runs?.map(r => r.font) } : undefined;
 
-function byId0(doc: Doc, pageIndex: number): Map<Id, Obj> { return new Map((doc.pages[pageIndex]?.objects ?? []).map(o => [o.id, o] as const)); }
+function changedFields<T extends object>(before: T | undefined, after: T): Partial<T> {
+  if (!before) return structuredClone(after);
+  const patch: Partial<T> = {};
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)]) as Set<keyof T>) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) patch[key] = structuredClone(after[key]);
+  }
+  return patch;
+}
 
 export class Store {
   doc: Doc;
   results: Results = new Map();
   ctx: EvalCtx = {};
+  private evaluatedPage?: Page;
   private defaultAngleUnit: NonNullable<EvalCtx['angleUnit']> = 'deg';
   dirty = false;                  // 相对上次保存是否有改动
   private undo: HistoryEntry[] = [];
   private redo: HistoryEntry[] = [];
-  private tx?: { name: string; before: Snapshot; page: number; selBefore: Id[]; undoSel?: Id[]; redoSel?: Id[]; restoreOrder?: Id[]; history: boolean; attrs: Map<Id, string> };
+  private tx?: { name: string; before: Snapshot; page: number; selBefore: Id[]; undoSel?: Id[]; redoSel?: Id[]; restoreOrder?: Id[]; history: boolean; objects: Set<Id> };
   private seq = 0;
   revision = 0;
   private patches: AttrPatch[] = [];
@@ -68,7 +81,7 @@ export class Store {
   constructor(doc: Doc = newDoc(), { unsaved = false } = {}) {
     this.doc = doc;
     this.dirty = unsaved;
-    if (!unsaved) this.savedJson = JSON.stringify(doc);
+    if (!unsaved) this.savedJson = editableJson(doc);
     this.recompute();
   }
 
@@ -85,25 +98,39 @@ export class Store {
     return key;
   }
   pageNumber(key: number): number { return this.doc.pages.findIndex(page => this.pageKey(page) === key) + 1; }
-  private snapshot(): Snapshot { return { json: JSON.stringify(this.doc), pages: this.doc.pages.map(page => this.pageKey(page)) }; }
+  private historyJson(): string { return JSON.stringify({ ...this.doc, name: '' }); }
+  private snapshot(): Snapshot { return { json: this.historyJson(), pages: this.doc.pages.map(page => this.pageKey(page)) }; }
   private restoreSnapshot(snapshot: Snapshot): Doc {
     const doc = JSON.parse(snapshot.json) as Doc;
+    // 文件名由打开或保存决定，独立于几何操作的历史。
+    doc.name = this.doc.name;
     doc.pages.forEach((page, i) => this.pageKeys.set(page, snapshot.pages[i]));
     return doc;
   }
-  recoveryJson(): string { return this.tx?.before.json ?? JSON.stringify(this.doc); }
+  private committedDocument(): Doc {
+    return this.tx ? { ...JSON.parse(this.tx.before.json) as Doc, name: this.doc.name } : this.doc;
+  }
+  recoveryJson(): string { return JSON.stringify(this.committedDocument()); }
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   private emit() { for (const f of this.listeners) f(); }
 
   fullEvalMs = 0;
   recompute(changed?: Iterable<Id>) {
-    const angleUnit = this.page.display?.angleUnit ?? this.doc.settings.display?.angleUnit ?? this.defaultAngleUnit;
+    const page = this.page;
+    if (page !== this.evaluatedPage) {
+      // 运动值和增量求值缓存只属于实际求值的那份页面，编号在其他页面会重复。
+      const { tOverride: _t, valOverride: _v, posOverride: _p, ...ctx } = this.ctx;
+      this.ctx = ctx;
+      this.evaluatedPage = page;
+      changed = undefined;
+    }
+    const angleUnit = page.display?.angleUnit ?? this.doc.settings.display?.angleUnit ?? this.defaultAngleUnit;
     if (this.ctx.angleUnit !== angleUnit) {
       this.ctx = { ...this.ctx, angleUnit };
       changed = undefined;
     }
     const start = performance.now();
-    this.results = evaluatePage(this.page, changed, changed ? this.results : undefined, this.ctx);
+    this.results = evaluatePage(page, changed, changed ? this.results : undefined, this.ctx);
     if (!changed) this.fullEvalMs = performance.now() - start;
   }
 
@@ -131,7 +158,7 @@ export class Store {
   /** 开始一次可撤消的操作；拖动期间连续调用 update，结束时 commit。 */
   begin(name: string, options: { history?: boolean } = {}) {
     if (this.protectedReason) throw new Error(`${this.protectedReason}，已按只读打开，不能修改`);
-    if (!this.tx) this.tx = { name, before: this.snapshot(), page: this.pageKey(this.page), selBefore: this.selection().slice(), history: options.history !== false, attrs: new Map(this.page.objects.map(o => [o.id, attrKey(o)] as const)) };
+    if (!this.tx) this.tx = { name, before: this.snapshot(), page: this.pageKey(this.page), selBefore: this.selection().slice(), history: options.history !== false, objects: new Set(this.page.objects.map(o => o.id)) };
   }
   /** 在事务内声明撤消后的选择、重做后的选择（默认选中重做后新出现的对象）和重新出现对象的排列。 */
   setUndoInfo(info: { undoSel?: Id[]; redoSel?: Id[]; restoreOrder?: Id[] }) { if (this.tx) Object.assign(this.tx, info); }
@@ -145,16 +172,16 @@ export class Store {
       if (tx.history) {
         // 原版撤消新建的对象后，选中它们的父对象（按创建的逆序，每个对象按父对象顺序），没有新对象时回到命令开始时的选择
         const samePage = this.pageKey(this.page) === tx.page;
-        const created = samePage ? this.page.objects.filter(o => !tx.attrs.has(o.id)) : [], fromParents: Id[] = [];
-        for (const o of created.slice().reverse()) for (const parent of parentsOf(o.def)) if (tx.attrs.has(parent) && !fromParents.includes(parent) && this.get(parent)?.def.k !== 'sys') fromParents.push(parent);
+        const created = samePage ? this.page.objects.filter(o => !tx.objects.has(o.id)) : [], fromParents: Id[] = [];
+        for (const o of created.slice().reverse()) for (const parent of parentsOf(o.def)) if (tx.objects.has(parent) && !fromParents.includes(parent) && this.get(parent)?.def.k !== 'sys') fromParents.push(parent);
         const entry: HistoryEntry = { name: name ?? historyName(tx.name, created, id => this.get(id)) ?? tx.name, before: tx.before, after, seq: this.seq, selBefore: tx.selBefore,
           undoSel: tx.undoSel ?? (fromParents.length ? fromParents : tx.selBefore), redoSel: tx.redoSel, restoreOrder: tx.restoreOrder };
         // 只有构造和度量命令顺带改外观（作弧时变虚的圆、度量时显示的标签），撤消时要保留；颜色、标签、属性等本身就是外观的命令仍整体撤消
-        if (samePage && /^(构造|度量)/.test(tx.name)) this.recordAttrPatch(tx.attrs);
+        if (samePage && /^(构造|度量)/.test(tx.name)) this.recordAttrPatch(tx.before);
         this.undo.push(entry);
         if (this.undo.length > 200) this.undo.shift();
         this.redo = [];
-      } else this.recordPatch(tx.before);
+      } else this.recordAttrPatch(tx.before);
       this.markDirty();
     }
     this.tx = undefined;
@@ -162,25 +189,24 @@ export class Store {
   }
   /** 原版的撤消只回退对象的存在、定义和显示隐藏，不回退外观（点型、线型、颜色、标签、追踪、字体）：
    *  命令顺带改变的外观（度量时显示的标签、作弧时变虚的圆）撤消后依然保留。 */
-  private recordAttrPatch(before: Map<Id, string>) {
-    const objs: AttrPatch['objs'] = new Map();
-    for (const o of this.page.objects) {
-      const old = before.get(o.id);
-      if (old !== undefined && old !== attrKey(o)) objs.set(o.id, attrFields(o));
-    }
-    if (!objs.size) return;
-    this.patches.push({ seq: this.seq, page: this.pageKey(this.page), objs, labelCounter: this.page.labelCounter, labelCounters: structuredClone(this.page.labelCounters) });
-  }
-  private recordPatch(snapshot: Snapshot) {
+  private recordAttrPatch(snapshot: Snapshot) {
     const key = this.pageKey(this.page);
-    const before = JSON.parse(snapshot.json) as Doc, was = byId0(before, snapshot.pages.indexOf(key));
+    const before = (JSON.parse(snapshot.json) as Doc).pages[snapshot.pages.indexOf(key)];
+    if (!before) return;
+    const was = new Map(before.objects.map(o => [o.id, o] as const));
     const objs: AttrPatch['objs'] = new Map();
     for (const o of this.page.objects) {
       const old = was.get(o.id);
-      if (!old || attrKey(old) !== attrKey(o)) objs.set(o.id, attrFields(o));
+      if (!old) continue;
+      const patch: ObjAttrPatch = changedFields(attrFields(old), attrFields(o));
+      const style = changedFields(old.style, o.style);
+      if (Object.keys(style).length) patch.style = style;
+      const font = textFont(o);
+      if (font && JSON.stringify(font) !== JSON.stringify(textFont(old))) patch.textFont = structuredClone(font);
+      if (Object.keys(patch).length) objs.set(o.id, patch);
     }
-    const patch: AttrPatch = { seq: this.seq, page: key, objs, labelCounter: this.page.labelCounter, labelCounters: structuredClone(this.page.labelCounters) };
-    this.patches.push(patch);
+    if (!objs.size) return;
+    this.patches.push({ seq: this.seq, page: key, objs, labelCounter: this.page.labelCounter, labelCounters: structuredClone(this.page.labelCounters) });
     if (this.patches.length > 400) this.patches.shift();
   }
   /** 可传入事务开始时在同一视图和动画状态下的完整结果。 */
@@ -188,9 +214,9 @@ export class Store {
     const tx = this.tx;
     if (!tx) return;
     this.tx = undefined;
-    const changed = JSON.stringify(this.doc) !== tx.before.json || this.doc.pages.some((page, i) => this.pageKey(page) !== tx.before.pages[i]);
+    const changed = this.historyJson() !== tx.before.json || this.doc.pages.some((page, i) => this.pageKey(page) !== tx.before.pages[i]);
     if (changed) this.doc = this.restoreSnapshot(tx.before);
-    if (originalResults) this.results = originalResults;
+    if (originalResults) { this.evaluatedPage = this.page; this.results = originalResults; }
     else if (changed) this.recompute();
     this.emit();
   }
@@ -212,10 +238,23 @@ export class Store {
     this.redo.push(e); this.restore(e.before, e, e.restoreOrder);
     return e.undoSel ?? e.selBefore;
   }
-  doRedo(): Id[] | undefined {
-    const e = this.redo.pop(); if (!e) return;
-    this.undo.push(e); this.restore(e.after, e);
-    return e.redoSel;
+  doRedo(all = false): Id[] | undefined {
+    const beforePages = this.doc.pages;
+    let entry = this.redo.pop();
+    if (!entry) return;
+    while (true) {
+      this.undo.push(entry);
+      this.restore(entry.after, entry);
+      const next = all ? this.redo.pop() : undefined;
+      if (!next) break;
+      entry = next;
+    }
+    if (entry.redoSel) return entry.redoSel;
+    const key = this.pageKey(this.page);
+    const before = beforePages.find(page => this.pageKey(page) === key);
+    const ids = new Set(before?.objects.map(o => o.id));
+    const created = this.page.objects.filter(o => !ids.has(o.id)).map(o => o.id);
+    return created.length ? created : undefined;
   }
   private restore(snapshot: Snapshot, entry: HistoryEntry, order?: Id[]) {
     this.revision++;
@@ -234,10 +273,12 @@ export class Store {
       const target = pages.get(patch.page); if (!target) continue;
       for (const o of target.objects) {
         const next = patch.objs.get(o.id); if (!next) continue;
-        o.style = structuredClone(next.style!); o.trace = next.trace; o.font = structuredClone(next.font); o.label = next.label; o.labelShown = next.labelShown!;
-        if (next.textFont && o.def.k === 'text') {
-          const runs = o.def.runs, saved = next.textFont.runs;
-          o.def = { ...o.def, font: structuredClone(next.textFont.font) as typeof o.def.font, ...(runs && saved && runs.length === saved.length ? { runs: runs.map((r, i) => ({ ...r, font: structuredClone(saved[i].font) as typeof r.font })) } : {}) };
+        const { style, textFont, ...attrs } = next;
+        Object.assign(o, structuredClone(attrs));
+        if (style) o.style = { ...o.style, ...style };
+        if (textFont && o.def.k === 'text') {
+          const runs = o.def.runs, saved = textFont.runs;
+          o.def = { ...o.def, font: structuredClone(textFont.font), ...(runs && saved && runs.length === saved.length ? { runs: runs.map((r, i) => ({ ...r, font: structuredClone(saved[i]) })) } : {}) };
         }
       }
       if (patch.labelCounter !== undefined && patch.labelCounter > (target.labelCounter ?? 0)) target.labelCounter = patch.labelCounter;
@@ -247,8 +288,14 @@ export class Store {
     this.markDirty();
     this.emit();
   }
-  private markDirty() { this.dirty = JSON.stringify(this.doc) !== this.savedJson; }
-  markSaved(doc = this.doc) { this.revision++; this.savedJson = JSON.stringify(doc); this.markDirty(); this.emit(); }
+  private markDirty(doc = this.doc) { this.dirty = editableJson(doc) !== this.savedJson; }
+  markSaved(doc = this.doc) {
+    this.revision++;
+    this.savedJson = editableJson(doc);
+    // 文件选择器返回时，可能已经开始了下一次尚未提交的拖动。
+    this.markDirty(this.committedDocument());
+    this.emit();
+  }
   resetHistory() { this.undo = []; this.redo = []; this.patches = []; }
 
   // ---------- 对象操作（须在事务内调用） ----------
@@ -264,12 +311,12 @@ export class Store {
     return obj;
   }
 
-  private isPoint(o: Obj) { return ['free', 'onpath', 'mid', 'inter', 'translate', 'rotate', 'dilate', 'reflect', 'plotxy', 'plotfix', 'axispt', 'pointval', 'combine', 'iterpt'].includes(o.def.k); }
+  private isPoint(o: Obj) { return ['free', 'onpath', 'mid', 'inter', 'translate', 'rotate', 'dilate', 'reflect', 'plotxy', 'plotfix', 'axispt', 'pointval', 'combine', 'iterpt'].includes(baseGeometryDef(this.page, o.def).k); }
 
   update(id: Id, def: Def, recompute = true) {
     const o = this.get(id); if (!o) return;
     o.def = def;
-    this.ctx.tOverride?.delete(id); this.ctx.valOverride?.delete(id);
+    this.ctx.tOverride?.delete(id); this.ctx.valOverride?.delete(id); this.ctx.posOverride?.delete(id);
     if (recompute) this.recompute([id]);
   }
   /** 拖动用：改自由点坐标；同时移动多个点时传 recompute=false，全部改完再统一 recompute。 */
@@ -291,7 +338,7 @@ export class Store {
   defaultLabel(o: Obj): string | undefined {
     if (this.isPoint(o)) return labelFor(this.page.labelCounter++);
     if (o.def.k === 'param') return o.def.name;
-    const family = labelFamily(o.def);
+    const family = labelFamily(baseGeometryDef(this.page, o.def));
     if (!family) return;
     const counters = this.page.labelCounters ??= {};
     const n = counters[family] ?? 0;
@@ -345,11 +392,7 @@ export class Store {
   }
   switchPage(i: number) {
     if (i < 0 || i >= this.doc.pages.length) return;
-    if (i !== this.doc.current) {
-      this.revision++;
-      const { tOverride: _t, valOverride: _v, posOverride: _p, ...view } = this.ctx;
-      this.ctx = view;
-    }
+    if (i !== this.doc.current) this.revision++;
     this.doc.current = i;
     this.recompute();
     this.emit();
@@ -357,7 +400,7 @@ export class Store {
   replaceDoc(doc: Doc, source?: unknown) {
     this.revision++;
     this.doc = doc; this.source = source; this.undo = []; this.redo = []; this.patches = []; this.tx = undefined;
-    this.savedJson = JSON.stringify(doc); this.dirty = false;
+    this.savedJson = editableJson(doc); this.dirty = false;
     this.recompute(); this.emit();
   }
 }

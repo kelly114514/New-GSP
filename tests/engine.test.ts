@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import * as G from '../src/core/geom';
 import { Store } from '../src/core/store';
-import { createSystem, constructIntersections, constructLines, dilateBy, reflectBy, rotateBy, translateBy } from '../src/core/construct';
-import { evaluatePage, evaluateTargets, pathPointAt, projectToPath, type Shape } from '../src/core/engine';
-import { evalExpr, formatQ, parseExpr, q } from '../src/core/expr';
-import { hitAll, hitRect } from '../src/core/hit';
+import { classOf, createSystem, constructInterior, constructIntersections, constructLines, dilateBy, intersectionCount, reflectBy, rotateBy, translateBy } from '../src/core/construct';
+import { evaluateExpression, evaluatePage, evaluateTargets, pathPointAt, projectToPath, type Shape } from '../src/core/engine';
+import { cmToPx, evalExpr, formatQ, parseExpr, q } from '../src/core/expr';
+import { hitAll, hitRect, nearestPointId } from '../src/core/hit';
 import { labelFor } from '../src/core/store';
 import type { Id } from '../src/core/model';
 
@@ -80,6 +80,18 @@ describe('几何数学', () => {
     expect(partial.has(locus.id)).toBe(true);
     expect(partial.has(unrelated.id)).toBe(false);
   });
+
+  it('隐藏轨迹新增依赖对象后立即采样，与整页重算一致', () => {
+    const st = new Store();
+    const a = free(st, 20, 40), b = free(st, 220, 40);
+    const segment = st.add({ k: 'seg', a, b }).id;
+    const driver = st.add({ k: 'onpath', path: segment, t: 0.3 }).id;
+    const locus = st.add({ k: 'locus', driver, out: driver, samples: 20 }, { hidden: true }).id;
+    expect(st.results.get(locus)?.shape).toBeUndefined();
+    const anchor = st.add({ k: 'onpath', path: locus, t: 0.5 }).id;
+    expect(pointAt(st, anchor)).toEqual({ x: 120, y: 40 });
+    expect(st.results.get(anchor)).toEqual(evaluatePage(st.page).get(anchor));
+  });
   it('退化线段：两端重合时平行线、垂线、角平分线无定义而不是崩溃', () => {
     const st = new Store();
     st.run('x', () => {
@@ -114,6 +126,39 @@ describe('几何数学', () => {
     expect(G.dist(tangent[0], a)).toBeLessThan(1e-10);
     expect(G.intersectStraightCircle(line, { c, r: r - 1e-6 })).toHaveLength(0);
     expect(G.intersectStraightCircle(line, { c, r: r + 1e-6 })).toHaveLength(2);
+  });
+
+  it('旧课件中的切线经多层构造产生微小舍入后仍相切', () => {
+    // 《初中数学积件库》第 22 页对象 330/331 的线段和圆。
+    const line: G.Straight = { a: { x: 591, y: 475 }, b: { x: 604, y: 220 }, ext: 'segment' };
+    const circle = { c: { x: 519.0400665929639, y: 399.83958485471805 }, r: 75.69334116320185 };
+    const hits = G.intersectStraightCircle(line, circle);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].x).toBeCloseTo(594.6352355655554, 9);
+    expect(hits[0].y).toBeCloseTo(403.6934562141051, 9);
+    expect(G.intersectStraightCircle(line, { ...circle, r: circle.r - 1e-6 })).toHaveLength(0);
+  });
+
+  it('旧课件用极小圆在直线端点生成的交点保持在端点', () => {
+    // 《圆柱 圆锥 圆台的形成》第 2 页用该点的路径参数计算整周旋转。
+    const a = { x: 39, y: 104 }, b = { x: 262, y: 105 };
+    const hits = G.intersectStraightCircle({ a, b, ext: 'segment' }, { c: b, r: cmToPx(0.0001) });
+    expect(hits).toEqual([b]);
+  });
+
+  it('直线的定义点远离圆时仍能区分相交、相切和相离', () => {
+    const line = (y: number): G.Straight => ({ a: { x: 1e8, y }, b: { x: 1e8 + 10, y }, ext: 'line' });
+    const circle = { c: { x: 0, y: 0 }, r: 5 };
+    expect(G.intersectStraightCircle(line(4), circle)).toEqual([{ x: -3, y: 4 }, { x: 3, y: 4 }]);
+    expect(G.intersectStraightCircle(line(5), circle)).toEqual([{ x: 0, y: 5 }]);
+    expect(G.intersectStraightCircle(line(6), circle)).toEqual([]);
+    expect(G.intersectStraightCircle({ ...line(4), ext: 'ray' }, circle)).toEqual([]);
+  });
+
+  it('远离页面原点的三点圆和多边形面积保持平移不变', () => {
+    const a = { x: 1e9, y: 1e9 }, b = G.add(a, { x: 4, y: 0 }), c = G.add(a, { x: 0, y: 4 });
+    expect(G.circleThrough3(a, b, c)).toEqual({ c: G.add(a, { x: 2, y: 2 }), r: Math.hypot(2, 2) });
+    expect(G.polygonArea([a, b, c])).toBe(8);
   });
 
   it('线圆两个已有交点相切时汇合，新建切点只创建一个', () => {
@@ -152,6 +197,26 @@ describe('几何数学', () => {
     expect(pointAt(st, 7).x).toBeCloseTo(50); expect(pointAt(st, 8).x).toBeCloseTo(150);
     const p = G.intersectCircles({ c: { x: 100, y: 100 }, r: 60 }, { c: { x: 200, y: 100 }, r: 60 });
     expect(p[0].y).toBeLessThan(p[1].y);     // 水平排列的两圆：0 号在上（屏幕 y 小）
+  });
+
+  it('纵轴的多级派生线在撤消删除后的重排中保持交点分支', () => {
+    const st = new Store();
+    const sys = createSystem(st, { x: 200, y: 200 });
+    if (sys.def.k !== 'sys') throw Error('坐标系无定义');
+    const { axisY, origin } = sys.def;
+    const parallel = st.add({ k: 'parallel', pt: origin, line: axisY }).id;
+    const next = st.add({ k: 'parallel', pt: origin, line: parallel }).id;
+    const diameter = free(st, 250, 200);
+    const circle = st.add({ k: 'circle', c: origin, p: diameter }).id;
+    const hit = st.add({ k: 'inter', a: next, b: circle, branch: 0 }).id;
+    expect(pointAt(st, hit)).toEqual({ x: 200, y: 150 });
+    st.run('删除对象', () => {
+      st.remove([parallel]);
+      st.setUndoInfo({ restoreOrder: [hit, next, parallel] });
+    });
+    st.doUndo();
+    expect(st.page.objects.map(o => o.id).slice(-3)).toEqual([hit, next, parallel]);
+    expect(pointAt(st, hit)).toEqual({ x: 200, y: 150 });
   });
 
   it('旋转方向：逆时针 90° 把右边的点转到上方；缩放负比例穿过中心', () => {
@@ -378,8 +443,24 @@ describe('表达式与单位', () => {
   it('语法错误给出可读的信息', () => {
     for (const t of ['1+', '(1+2', '*3', 'foo(2)']) expect(() => parse(t)).toThrow();
   });
+
+  it('可粘贴使用数学负号的表达式', () => {
+    const expr = parseExpr('−2^2 + (−3)', { resolve: () => undefined });
+    expect(evalExpr(expr, { ref: () => undefined })?.v).toBe(-7);
+  });
   it('单位参与运算', () => {
     expect(evalExpr({ t: 'bin', op: '+', a: { t: 'num', v: 1, u: 'distance' }, b: { t: 'num', v: 2 } }, { ref: () => undefined })).toEqual(q(3, 'distance'));
+  });
+  it('弧度页面的用户函数调用保留带单位的角度实参', () => {
+    const st = new Store();
+    const identity = st.add({ k: 'func', name: 'f', param: 'x', expr: parse('x') }).id;
+    const sine = st.add({ k: 'func', name: 'g', param: 'x', expr: { t: 'fn', name: 'sin', a: { t: 'call', func: identity, a: { t: 'x' } } } }).id;
+    const angle = parse('30°');
+    const result = (func: Id, unit: 'deg' | 'rad') => evaluateExpression(st.page, st.results, { t: 'call', func, a: angle }, unit);
+    for (const unit of ['deg', 'rad'] as const) {
+      expect(result(identity, unit)).toEqual({ v: expect.closeTo(30, 10), u: 'angle' });
+      expect(result(sine, unit)?.v).toBeCloseTo(0.5, 10);
+    }
   });
 });
 
@@ -398,6 +479,23 @@ describe('函数图像', () => {
     expect(pointAt(st, end).y).toBeCloseTo(300 - 2 * 96 / 2.54);
   });
 
+  it('在侧向和极坐标函数图像上按值绘点使用函数自变量', () => {
+    const st = new Store();
+    const sys = createSystem(st, { x: 400, y: 300 }).id;
+    const forms = [
+      { form: 'x=f(y)', arg: 2, value: 3, x: 3, y: 2 },
+      { form: 'r=f(t)', arg: 90, value: 2, x: 0, y: 2 },
+      { form: 't=f(r)', arg: 3, value: 90, x: 0, y: 3 },
+    ] as const;
+    for (const { form, arg, value, x, y } of forms) {
+      const func = st.add({ k: 'func', name: 'f', param: 'x', form, expr: { t: 'num', v: value } }).id;
+      const plot = st.add({ k: 'plot', func, sys, lo: 0, hi: 5, samples: 100 }).id;
+      const point = pointAt(st, st.add({ k: 'pointval', path: plot, fixed: arg }).id);
+      expect(point.x).toBeCloseTo(400 + x * 96 / 2.54);
+      expect(point.y).toBeCloseTo(300 - y * 96 / 2.54);
+    }
+  });
+
   it('1/x 在 0 处断开，不画出错误连线；大范围采样随视图更新', () => {
     const st = new Store();
     st.ctx = { view: { x0: 0, y0: 0, x1: 800, y1: 600 } };
@@ -410,6 +508,39 @@ describe('函数图像', () => {
     expect(plot.paths.length).toBeGreaterThanOrEqual(2);
     // 渐近线两侧的分支不能连在一起：每条路径要么全在横轴上方，要么全在下方
     for (const path of plot.paths) expect(new Set(path.map(pt => Math.sign(pt.y - 300))).size).toBe(1);
+  });
+
+  it('固定定义域的函数图像在窗口外仍可求交', () => {
+    const st = new Store();
+    st.setView({ x0: 0, y0: 0, x1: 800, y1: 600 });
+    const sys = createSystem(st, { x: 0, y: 0 }).id;
+    const func = st.add({ k: 'func', name: 'f', param: 'x', expr: { t: 'x' } }).id;
+    const plot = st.add({ k: 'plot', func, sys, lo: -200, hi: 200, samples: 5001 }).id;
+    const x = cmToPx(100);
+    const line = st.add({ k: 'line', a: free(st, x, 20), b: free(st, x, 40) }).id;
+    const point = st.add({ k: 'inter', a: plot, b: line, branch: 0 }).id;
+    expect(pointAt(st, point).y).toBeCloseTo(-x);
+    st.setView({ x0: x - 400, y0: -x - 300, x1: x + 400, y1: -x + 300 });
+    expect(pointAt(st, point).y).toBeCloseTo(-x);
+  });
+
+  it('在参数曲线上按值绘点直接使用指定参数，不受曲线采样数影响', () => {
+    const st = new Store(), sys = createSystem(st, { x: 0, y: 0 }).id;
+    const fx = st.add({ k: 'func', name: 'f', param: 't', expr: { t: 'x' } }).id;
+    const fy = st.add({ k: 'func', name: 'g', param: 't', expr: parseExpr('t^2', { variable: 't', resolve: () => undefined }) }).id;
+    const path = st.add({ k: 'pcurve', sys, fx, fy, polar: false, lo: 0, hi: 2, samples: 2 }).id;
+    const pt = st.add({ k: 'pointval', path, fixed: 0.25 }).id;
+    expect(pointAt(st, pt).x).toBeCloseTo(cmToPx(0.5));
+    expect(pointAt(st, pt).y).toBeCloseTo(-cmToPx(0.25));
+  });
+
+  it('密集的两条不相交函数图像保持无交点', () => {
+    const st = new Store(), sys = createSystem(st, { x: 0, y: 0 }).id;
+    const f = (name: string, source: string) => st.add({ k: 'func', name, param: 'x', expr: parseExpr(source, { resolve: () => undefined }) }).id;
+    const plot = (func: Id) => st.add({ k: 'plot', sys, func, lo: 0, hi: 100, samples: 40_001 }).id;
+    const a = plot(f('f', 'x')), b = plot(f('g', 'x + 1'));
+    const point = st.add({ k: 'inter', a, b, branch: 0 }).id;
+    expect(st.results.get(point)?.status).toBe('undefined');
   });
 });
 
@@ -426,6 +557,53 @@ describe('作图与变换命令', () => {
       const c1 = st.add({ k: 'circle', c: a, p: b }).id, c2 = st.add({ k: 'circle', c, p: d }).id;
       expect(constructIntersections(st, c1, c2).length).toBe(2);
     });
+  });
+
+  it('试算无效求交分支不会跳过自动点标签或产生撤消记录', () => {
+    const st = new Store();
+    const a = free(st, 0, 0), b = free(st, 100, 0), c = free(st, 50, -50), d = free(st, 50, 50);
+    const line = st.add({ k: 'line', a, b }).id, cross = st.add({ k: 'line', a: c, b: d }).id;
+    const parallel = st.add({ k: 'parallel', pt: d, line }).id;
+    st.doc.settings.autoLabelPoints = true;
+    st.run('构造交点', () => expect(constructIntersections(st, line, parallel)).toEqual([]));
+    expect(st.page.labelCounter).toBe(0);
+    expect(st.canUndo).toBe(false);
+    st.run('构造交点', () => expect(constructIntersections(st, line, cross).map(o => o.label)).toEqual(['A']));
+    expect(st.get(free(st, 250, 250))?.label).toBe('B');
+  });
+
+  it('只有交点落在弧的实际范围内时才可构造', () => {
+    const st = new Store();
+    const c = free(st, 200, 200), a = free(st, 300, 200), b = free(st, 200, 100);
+    const arc = st.add({ k: 'arc-center', c, a, b }).id;
+    const left = st.add({ k: 'line', a: free(st, 150, 0), b: free(st, 150, 400) }).id;
+    const right = st.add({ k: 'line', a: free(st, 250, 0), b: free(st, 250, 400) }).id;
+    expect(intersectionCount(st, arc, left)).toBe(0);
+    expect(intersectionCount(st, arc, right)).toBe(1);
+    expect(st.run('构造交点', () => constructIntersections(st, arc, right))).toHaveLength(1);
+  });
+
+  it('圆弓的周长由弧与弦构成', () => {
+    const st = new Store();
+    const c = free(st, 200, 200), a = free(st, 300, 200), b = free(st, 200, 100);
+    const arc = st.add({ k: 'arc-center', c, a, b }).id;
+    const segment = st.add({ k: 'arc-int', arc, mode: 'segment' }).id;
+    const measure = st.add({ k: 'measure', m: 'perimeter', refs: [segment] }).id;
+    const s = st.results.get(measure)?.shape;
+    expect(s?.k === 'num' && s.q.v).toBeCloseTo(100 * (Math.PI / 2 + Math.SQRT2) / cmToPx(1));
+  });
+
+  it('圆心弧及其变换像都能构造扇形，按弧筛选时也能命中像', () => {
+    const st = new Store();
+    const c = free(st, 200, 200), a = free(st, 300, 200), b = free(st, 200, 100);
+    const arc = st.add({ k: 'arc-center', c, a, b });
+    const image = st.add({ k: 'translate', src: arc.id, by: { mode: 'rect', dx: 5, dy: 0 } });
+    const pt = pathPointAt(st.results.get(image.id)?.shape, 0.5)!;
+    expect(hitAll(st.page, st.results, pt, 'low', { classes: ['arc'] })).toEqual([image.id]);
+    expect(constructInterior(st, [arc, image]).map(o => o.def)).toEqual([
+      { k: 'arc-int', arc: arc.id, mode: 'sector' }, { k: 'arc-int', arc: image.id, mode: 'sector' },
+    ]);
+    expect(classOf(image, st.page)).toBe('arc');
   });
   it('变换整个线段：生成像点和像线段，并随原图联动', () => {
     const st = new Store();
@@ -485,6 +663,37 @@ describe('命中与框选', () => {
     st.run('x', () => { const a = free(st, 100, 100), b = free(st, 300, 100); st.add({ k: 'seg', a, b }); });
     expect(hitRect(st.page, st.results, { x0: 190, y0: 90, x1: 210, y1: 110 })).toEqual([3]);
     expect(hitRect(st.page, st.results, { x0: 190, y0: 120, x1: 210, y1: 140 })).toEqual([]);
+  });
+
+  it('框选按直线和射线的实际延伸范围计算', () => {
+    const st = new Store();
+    const a = free(st, 200_000, 100), b = free(st, 199_999, 100);
+    const line = st.add({ k: 'line', a, b }).id;
+    const ray = st.add({ k: 'ray', a, b }).id;
+    st.add({ k: 'ray', a: b, b: a });
+    st.add({ k: 'seg', a, b });
+    expect(hitRect(st.page, st.results, { x0: 190, y0: 90, x1: 210, y1: 110 })).toEqual([line, ray]);
+  });
+
+  it('绘图工具吸附遵守对象的不可选择属性', () => {
+    const st = new Store();
+    const selectable = free(st, 102, 100);
+    st.add({ k: 'free', x: 100, y: 100 }, { unselectable: true });
+    expect(nearestPointId(st.page, st.results, { x: 100, y: 100 }, 10)).toBe(selectable);
+  });
+
+  it('圆弓按弦划分内外，弧和扇形只在实际覆盖的位置参与框选', () => {
+    const st = new Store();
+    const a = free(st, 300, 200), b = free(st, 200 + Math.sqrt(5000), 200 - Math.sqrt(5000)), c = free(st, 200, 100);
+    const arc = st.add({ k: 'arc3', a, b, c }).id;
+    const sector = st.add({ k: 'arc-int', arc, mode: 'sector' }).id;
+    const segment = st.add({ k: 'arc-int', arc, mode: 'segment' }).id;
+    expect(hitAll(st.page, st.results, { x: 220, y: 180 }, 'low')).toEqual([sector]);
+    expect(hitAll(st.page, st.results, { x: 260, y: 140 }, 'low')).toEqual([segment, sector]);
+    expect(hitRect(st.page, st.results, { x0: 140, y0: 230, x1: 150, y1: 240 })).toEqual([]);
+    expect(hitRect(st.page, st.results, { x0: 249, y0: 149, x1: 251, y1: 151 })).toEqual([sector, segment]);
+    const { x, y } = pathPointAt(st.results.get(arc)?.shape, 0.013)!;
+    expect(hitRect(st.page, st.results, { x0: x - 0.0001, y0: y - 0.0001, x1: x + 0.0001, y1: y + 0.0001 })).toEqual([arc, sector, segment]);
   });
 });
 

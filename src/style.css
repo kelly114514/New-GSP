@@ -150,7 +150,7 @@ html, body { height: 100%; margin: 0; overflow: hidden; font: 13px 'Segoe UI', '
 .swatches .sw { width: 24px; height: 24px; min-width: 0 !important; padding: 0 !important; }
 /* 打印 */
 #printroot { display: none; }
-#printpreview { position: fixed; inset: 0; background: #777; z-index: 300; display: flex; flex-direction: column; }
+#printpreview { position: fixed; inset: 0; margin: 0; padding: 0; border: 0; width: 100%; height: 100%; max-width: none; max-height: none; background: #777; display: flex; flex-direction: column; }
 .pvbar { padding: 6px; background: #eee; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .pvscale { display: inline-flex; align-items: center; gap: 2px; }
 .pvscroll { flex: 1; min-height: 0; overflow: auto; }

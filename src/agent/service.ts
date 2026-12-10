@@ -1,6 +1,6 @@
 import type { App } from '../app';
 import type { DocView } from '../ui/docview';
-import { classOf, marksUsable } from '../core/construct';
+import { classOf } from '../core/construct';
 import { pageDisplay, parentsOf, type Obj, type Page } from '../core/model';
 import { dist } from '../core/geom';
 import { hitAll, shapeHitsRect } from '../core/hit';
@@ -49,6 +49,7 @@ export class AgentService {
 
   async dispatch(method: string, parameters: unknown): Promise<unknown> {
     try {
+      this.leases.expire();
       const result = reply(await this.run(method, dict(parameters)));
       if (method !== 'screenshot' && bytes(result) > textBudget) throw new AgentError('response_budget', '结果太大，请缩小查询范围');
       return result;
@@ -79,7 +80,7 @@ export class AgentService {
   private object(view: DocView, page: Page, obj: Obj, selected?: ReadonlySet<number>) {
     const result = page === view.store.page ? view.store.results.get(obj.id) : undefined;
     const value = shapeSummary(result?.shape);
-    return { ref: this.reference(obj), id: obj.id, kind: obj.def.k, class: classOf(obj), label: obj.label?.slice(0, 256),
+    return { ref: this.reference(obj), id: obj.id, kind: obj.def.k, class: classOf(obj, page), label: obj.label?.slice(0, 256),
       hidden: !!obj.hidden, selected: page === view.store.page && (selected ? selected.has(obj.id) : view.sel.includes(obj.id)), status: result?.status, value };
   }
 
@@ -90,25 +91,35 @@ export class AgentService {
     return obj;
   }
 
-  private executeGroup(view: DocView, group: Group, aliases: Map<string, string>, lease: unknown): GroupOutcome | Promise<GroupOutcome> {
+  private async executeGroup(view: DocView, group: Group, aliases: Map<string, string>, lease: unknown): Promise<GroupOutcome> {
+    if (group.page === undefined) return this.executeOnPage(view, group, aliases, lease);
+    const store = view.store, previous = store.pageKey(store.page);
+    const index = store.pageNumber(group.page) - 1;
+    if (index < 0) throw new AgentError('page_not_found', '执行组所指定的页面已删除');
+    view.switchPage(index, true);
+    try { return await this.executeOnPage(view, group, aliases, lease); }
+    catch (error) {
+      view.switchPage(store.pageNumber(previous) - 1, true);
+      throw error;
+    }
+  }
+
+  private executeOnPage(view: DocView, group: Group, aliases: Map<string, string>, lease: unknown): GroupOutcome | Promise<GroupOutcome> {
     const store = view.store;
     const currentReference = (input: unknown) => {
       const key = string(input, '对象引用', 120);
       const ref = key.startsWith('$') ? aliases.get(key.slice(1)) : key;
       return this.readReference(store.page, ref);
     };
-    if (group.page !== undefined) {
-      const index = store.pageNumber(group.page) - 1;
-      if (index < 0) throw new AgentError('page_not_found', '执行组所指定的页面已删除');
-      view.switchPage(index, true);
-    }
     if (group.steps.length === 1) {
       const { tool, args: raw } = group.steps[0];
       const args = dict(raw ?? {}, 'args');
       if (tool === 'save') {
         const path = args.path === undefined ? undefined : string(args.path, 'path', 32767);
         const revision = args.expectedRevision === undefined ? undefined : string(args.expectedRevision, 'expectedRevision', 64);
-        return this.app.saveAgentDocument(view, path, args.overwrite === true, revision).then(result => {
+        return this.app.saveAgentDocument(view, path, args.overwrite === true, revision).catch(error => {
+          throw new AgentError('save_failed', failure(error).error.message);
+        }).then(result => {
           if (!result.ok) throw new AgentError(result.code, result.message, { step: 1, ...(result.code === 'format_requires_ngsp' ? { format: 'ngsp' } : {}) });
           return { affected: 1, saved: { path: result.path, revision: result.revision, dirty: result.dirty } };
         });
@@ -145,21 +156,7 @@ export class AgentService {
           view.invalidate();
         }
         else if (tool === 'mark') {
-          const kind = choice(args.kind, 'kind', ['center', 'mirror', 'vector', 'angle', 'ratio', 'distance', 'system'] as const);
-          const ids = targets(args.objects, 'objects', currentReference), [a, b, c] = ids;
-          const candidate = { ...view.marks };
-          if (kind === 'system') {
-            if (ids.length !== 1 || store.get(a)?.def.k !== 'sys') throw new AgentError('invalid_geometry', '应引用一个坐标系');
-            store.markCoordinateSystem(a);
-          } else {
-            if (kind === 'center' || kind === 'mirror' || kind === 'distance') candidate[kind] = a;
-            if (kind === 'vector' && ids.length === 2) candidate.vector = [a, b];
-            if (kind === 'angle') candidate.angle = ids.length === 3 ? [a, b, c] : { m: a };
-            if (kind === 'ratio') candidate.ratio = ids.length === 3 ? { pts: [a, b, c] } : ids.length === 2 ? { segs: [a, b] } : { m: a };
-            if (!marksUsable(store, candidate)[kind]) throw new AgentError('invalid_geometry', '不能用所给对象建立标记');
-            view.marks = candidate;
-            view.invalidate();
-          }
+          this.mark(view, args, currentReference);
         } else {
           const st = view.store, settings = pageDisplay(st.doc, st.page, view.fallbackDisplay);
           this.transaction(view, group.label, () => {
@@ -177,10 +174,10 @@ export class AgentService {
         return { affected: 1 };
       }
       if (tool === 'undo' || tool === 'redo') {
+        if (store.protectedReason) throw new AgentError('read_only', store.protectedReason);
         if (!(tool === 'undo' ? store.canUndo : store.canRedo)) throw new AgentError('history_empty', '没有可执行的撤销或重做');
-        const before = new Set(store.page.objects.map(object => object.id));
         const result = tool === 'undo' ? store.doUndo() : store.doRedo();
-        view.setSel(result ?? store.page.objects.filter(object => !before.has(object.id)).map(object => object.id));
+        view.setSel(result ?? view.sel);
         return { affected: 1 };
       }
       if (tool === 'page_select' || tool === 'page_create' || tool === 'page_rename' || tool === 'page_delete') {
@@ -253,8 +250,39 @@ export class AgentService {
     return { affected };
   }
 
+  private mark(view: DocView, args: Parameters, resolve: (reference: unknown) => Obj) {
+    const kind = choice(args.kind, 'kind', ['center', 'mirror', 'vector', 'angle', 'ratio', 'distance', 'system'] as const);
+    const ids = targets(args.objects, 'objects', resolve), [a, b, c] = ids;
+    const shapes = ids.map(id => view.store.results.get(id)?.shape), [first] = shapes;
+    const points = shapes.every(shape => shape?.k === 'pt');
+    const segments = shapes.every(shape => shape?.k === 'line' && shape.s.ext === 'segment');
+    const numeric = first?.k === 'num' && Number.isFinite(first.q.v) ? first.q : undefined;
+    const marks = view.marks;
+    if (kind === 'center' && ids.length === 1 && points) marks.center = a;
+    else if (kind === 'mirror' && ids.length === 1 && first?.k === 'line') marks.mirror = a;
+    else if (kind === 'vector' && ids.length === 2 && points) {
+      marks.vector = [a, b];
+      marks.translationMode = 'vector';
+    } else if (kind === 'angle' && ids.length === 3 && points) marks.angle = [a, b, c];
+    else if (kind === 'angle' && ids.length === 1 && numeric?.u === 'angle') marks.angle = { m: a };
+    else if (kind === 'ratio' && ids.length === 3 && points) marks.ratio = { pts: [a, b, c] };
+    else if (kind === 'ratio' && ids.length === 2 && segments) marks.ratio = { segs: [a, b] };
+    else if (kind === 'ratio' && ids.length === 1 && numeric?.u === 'none') marks.ratio = { m: a };
+    else if (kind === 'distance' && ids.length === 1 && numeric?.u === 'distance') {
+      marks.distance = a;
+      delete marks.rectDistances;
+    } else if (kind === 'system' && ids.length === 1 && first?.k === 'sys') {
+      const system = view.store.get(a)?.def;
+      if (system?.k !== 'sys') throw new AgentError('invalid_geometry', '应引用一个坐标系');
+      view.store.markCoordinateSystem(a);
+      marks.center = system.origin;
+    } else throw new AgentError('invalid_geometry', '对象数量、类型或单位不符合标记要求');
+    view.invalidate();
+  }
+
   private transaction(view: DocView, label: string, edit: () => void) {
     const store = view.store, previous = store.doc;
+    if (store.protectedReason) throw new AgentError('read_only', store.protectedReason);
     const toolsBefore = previous.tools?.slice() ?? [];
     const references = new Map<number, Map<number, string>>();
     for (const page of previous.pages) {
@@ -328,7 +356,9 @@ export class AgentService {
     if (method === 'open') {
       const path = string(params.path, 'path', 32767);
       this.opening++;
-      return this.app.openFile(path, true).then(view => {
+      return this.app.openFile(path, true).catch(error => {
+        throw new AgentError('open_failed', failure(error).error.message);
+      }).then(view => {
         if (!view) throw new AgentError('open_failed', '无法打开该课件');
         return { document: view.agentId, path: view.path };
       }).finally(() => { this.opening--; });

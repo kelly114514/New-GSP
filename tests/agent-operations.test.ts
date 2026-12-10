@@ -21,7 +21,7 @@ function geometry() {
   run('point', { x: 200, y: 100 }, 'B');
   run('point', { x: 100, y: 180 }, 'C');
   run('seg', { a: 'A', b: 'B' }, 'AB');
-  return { store, run };
+  return { store, run, objects };
 }
 
 describe('Agent 几何命令', () => {
@@ -32,6 +32,47 @@ describe('Agent 几何命令', () => {
     expect(store.results.get(p.id)?.shape).toEqual({ k: 'pt', p: { x: 150, y: 100 } });
     run('move_point', { point: 'B', x: 240, y: 120 });
     expect(store.results.get(p.id)?.shape).toEqual({ k: 'pt', p: { x: 170, y: 110 } });
+  });
+
+  it('移动已有路径点时保留原有的像素距离及周长比例表示', () => {
+    const { run, store } = geometry();
+    const line = run('line', { a: 'A', b: 'B' }, 'line');
+    const linePoint = run('point_on_path', { path: 'line', x: 130, y: 111 }, 'P');
+    store.update(linePoint.id, { k: 'onpath', path: line.id, abs: true, t: 30 });
+    run('move_point', { point: 'P', x: 150, y: 70 });
+    run('move_point', { point: 'B', x: 300, y: 100 });
+    expect(linePoint.def).toEqual({ k: 'onpath', path: line.id, abs: true, t: 50 });
+    expect(store.results.get(linePoint.id)?.shape).toEqual({ k: 'pt', p: { x: 150, y: 100 } });
+
+    const polygon = run('interior', { objects: ['A', 'B', 'C'] }, 'poly');
+    const boundaryPoint = run('point_on_path', { path: 'poly', x: 150, y: 99 }, 'Q');
+    store.update(boundaryPoint.id, { k: 'onpath', path: polygon.id, t: 0 });
+    run('move_point', { point: 'Q', x: 180, y: 100 });
+    expect(boundaryPoint.def).not.toHaveProperty('edge');
+    expect(store.results.get(boundaryPoint.id)?.shape).toEqual({ k: 'pt', p: { x: 180, y: 100 } });
+  });
+
+  it('按原象类别移动读入的线段变换象', () => {
+    const { run, store } = geometry();
+    const segment = run('seg', { a: 'A', b: 'B' });
+    const image = run('point', { x: 0, y: 0 }, 'image');
+    store.update(image.id, { k: 'translate', src: segment.id, by: { mode: 'rect', dx: 0, dy: 0, dxPx: 20, dyPx: 0 } });
+    run('move_geometry', { mode: 'move', objects: ['image'], dx: 15, dy: 20 });
+    expect(store.results.get(image.id)?.shape).toEqual({ k: 'line', s: { a: { x: 135, y: 120 }, b: { x: 235, y: 120 }, ext: 'segment' } });
+  });
+
+  it('不从线段变换象的迭代生成末层点', () => {
+    const { run, store, objects } = geometry();
+    const segment = run('seg', { a: 'A', b: 'B' });
+    const image = run('point', { x: 0, y: 0 });
+    store.update(image.id, { k: 'translate', src: segment.id, by: { mode: 'rect', dx: 0, dy: 0, dxPx: 20, dyPx: 0 } });
+    run('translate', { objects: ['A'], dx: 10, dy: 0 }, 'next');
+    run('iterate', { pre: ['A'], maps: [['next']], depth: 3 });
+    const iterationImage = store.page.objects.find(o => o.def.k === 'iterimg' && o.def.src === image.id)!;
+    expect(iterationImage).toBeDefined();
+    objects.set('iteratedLine', iterationImage);
+
+    expect(() => run('last_iteration_point', { image: 'iteratedLine' })).toThrow('应引用点型迭代象');
   });
 
   it('引用角度参数旋转并在参数改变后重算', () => {

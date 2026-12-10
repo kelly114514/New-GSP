@@ -259,21 +259,39 @@ try {
   const protectedDoc = call('open', { path: protectedFile }).document;
   const protectedRef = call('objects', { document: protectedDoc }).items[0].ref;
   const protectedLease = call('acquire', { document: protectedDoc }).lease;
+  const shifted = call('execute', { document: protectedDoc, lease: protectedLease, id: '来源课件标签移位', groups: [
+    { steps: [{ tool: 'label', args: { object: protectedRef, dx: 80 } }] }, { steps: [{ tool: 'save' }] },
+  ] });
+  assert.equal(shifted.state, 'succeeded');
+  const stableBytes = readFileSync(protectedFile);
+  assert(stableBytes.subarray(-20, -8).equals(metadata));
+  assert.equal(decodeFile(stableBytes, protectedFile).doc.pages[0].objects[0].labelDx, 80);
   const protectedJob = { document: protectedDoc, lease: protectedLease, id: '源信息保护' };
   const denied = stopped('execute', { ...protectedJob, groups: [
-    { steps: [{ tool: 'label', args: { object: protectedRef, dx: 80 } }] }, { steps: [{ tool: 'save' }] },
+    { steps: [{ tool: 'label', args: { object: protectedRef, label: '改写名称' } }] }, { steps: [{ tool: 'save' }] },
   ] });
   assert.equal(denied.state, 'paused', JSON.stringify(denied));
   assert.equal(denied.error.code, 'format_requires_ngsp');
-  assert(readFileSync(protectedFile).equals(protectedBytes));
+  assert(readFileSync(protectedFile).equals(stableBytes));
   const fallback = join(dir, '保留编辑.ngsp');
   const fallbackSave = call('resume', { ...protectedJob, resumeId: '保留编辑', groups: [{ steps: [{ tool: 'save', args: { path: fallback } }] }] });
   assert.equal(fallbackSave.state, 'succeeded');
-  assert.equal(decodeFile(readFileSync(fallback), fallback).doc.pages[0].objects[0].labelDx, 80);
+  const transferred = decodeFile(readFileSync(fallback), fallback).doc.pages[0].objects[0];
+  assert.equal(transferred.labelDx, 80);
+  assert.equal(transferred.label, '改写名称');
   assert(call('release', { document: protectedDoc, lease: protectedLease }).released);
-  console.log('通过旧格式来源保护和续跑转存 .ngsp。');
+  console.log('通过旧格式标签移位保留记录、标签改名触发来源保护和续跑转存 .ngsp。');
 
   if (process.argv.includes('--coverage')) {
+    const oversized = spawnSync(cli, ['mcp'], {
+      env, windowsHide: true, encoding: 'utf8', timeout: 6000,
+      input: ' '.repeat(1024 * 1024) + '\n{"jsonrpc":"2.0","id":4,"method":"ping"}\n',
+    });
+    assert.equal(oversized.status, 0, String(oversized.error ?? oversized.stderr));
+    const [badLine, nextLine] = oversized.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(badLine.error.code, -32700);
+    assert.deepEqual(nextLine, { jsonrpc: '2.0', id: 4, result: {} });
+
     // 两页含相同页内编号。交叉使用 MCP 与 CLI，回滚后直接以原导出别名续跑。
     const multi = (await mcpCall('gsp_execute', 'new', {})).result.document;
     const grant = { document: multi, lease: (await mcpCall('gsp_session', 'acquire', { document: multi, ttl: 300 })).result.lease };
@@ -284,11 +302,13 @@ try {
     const task = { ...grant, id: '跨页修正' };
     const initial = { ...task, exports: ['A', 'P', 'C', 'D'], groups: [
       { page: first, steps: [point(0, 0, 'A')] }, { page: second, steps: [point(42, 7, 'P')] },
+      { steps: [{ tool: 'page_select', args: { page: first } }] },
       { page: second, steps: [{ tool: 'remove', args: { objects: ['$P'] } }, point('无效', 10)] },
     ] };
     const failure = (await mcpCall('gsp_execute', 'execute', initial, true)).result;
-    assert.equal(failure.completed, 2);
+    assert.equal(failure.completed, 3);
     assert.equal(failure.error.detail.step, 2);
+    assert.equal(call('summary', { document: multi }).page, first);
     assert.deepEqual(call('job', task), failure);
     assert.deepEqual(stopped('execute', initial), failure);
     for (const [page, ref] of [[first, failure.exports.A], [second, failure.exports.P]]) {
@@ -320,6 +340,48 @@ try {
     ] });
     assert(Math.abs(call('object', { document: multi, ref: legacyRadius.exports.C }).value.r - 192) < 1e-8);
     assert.deepEqual(call('resume', retry), fixed);
+
+    const [, end] = call('objects', { document: multi, kind: 'free' }).items;
+    const mark = (objects: string[]) => [{ steps: [{ tool: 'mark', args: { kind: 'vector', objects } }] }];
+    assert.equal(call('execute', { ...grant, id: '标记向量', groups: mark([fixed.exports.A, end.ref]) }).state, 'succeeded');
+    const invalidMark = await mcpCall('gsp_execute', 'execute', { ...grant, id: '缺少向量终点', groups: mark([fixed.exports.A]) }, true);
+    assert.equal(invalidMark.error.code, 'invalid_geometry');
+    const missingPath = join(dir, '不存在的目录', '课件.ngsp');
+    assert.equal((await mcpCall('gsp_execute', 'open', { path: missingPath }, true)).error.code, 'open_failed');
+    const cannotSave = stopped('execute', { ...grant, id: '不存在的保存目录', groups: [{ steps: [{ tool: 'save', args: { path: missingPath } }] }] });
+    assert.equal(cannotSave.error.code, 'save_failed');
+
+    const pageHistory = call('execute', { ...grant, id: '跨页重做选区', groups: [
+      { page: second, steps: [point(70, 15)] },
+      { steps: [{ tool: 'undo' }] },
+      { steps: [{ tool: 'page_select', args: { page: first } }] },
+      { steps: [{ tool: 'redo' }] },
+    ] });
+    assert.equal(pageHistory.state, 'succeeded');
+    assert.equal(call('summary', { document: multi }).page, second);
+    assert.deepEqual(call('objects', { document: multi }).items.filter((item: { selected: boolean }) => item.selected)
+      .map((item: { value: object }) => item.value), [{ x: 70, y: 15 }]);
+
+    const pathDoc = new Store(newDoc('定长路径点'));
+    const from = pathDoc.add({ k: 'free', x: 0, y: 0 });
+    const to = pathDoc.add({ k: 'free', x: 100, y: 0 });
+    const path = pathDoc.add({ k: 'line', a: from.id, b: to.id });
+    const slider = pathDoc.add({ k: 'onpath', path: path.id, abs: true, t: 30 });
+    const pathFile = join(dir, '定长路径点.ngsp');
+    writeFileSync(pathFile, encodeNgsp(pathDoc.doc));
+    const pathID = call('open', { path: pathFile }).document;
+    const pathLease = call('acquire', { document: pathID }).lease;
+    const sliderRef = call('objects', { document: pathID, id: slider.id }).items[0].ref;
+    const toRef = call('objects', { document: pathID, id: to.id }).items[0].ref;
+    assert.equal(call('execute', { document: pathID, lease: pathLease, id: '重新投影已有路径点', groups: [
+      { steps: [{ tool: 'move_point', args: { point: sliderRef, x: 50, y: 20 } }, { tool: 'move_point', args: { point: toRef, x: 200, y: 0 } }] },
+      { steps: [{ tool: 'save' }] },
+    ] }).state, 'succeeded');
+    const pathReading = new Store(decodeFile(readFileSync(pathFile), pathFile).doc);
+    assert.deepEqual(pathReading.get(slider.id)?.def, { k: 'onpath', path: path.id, abs: true, t: 50 });
+    assert.deepEqual(pathReading.results.get(slider.id)?.shape, { k: 'pt', p: { x: 50, y: 0 } });
+    assert(call('release', { document: pathID, lease: pathLease }).released);
+    console.log('通过 MCP 超长行后的下一次请求、跨页失败回滚与重做选区、标记与开存错误码、定长路径点写回和读回。');
 
     const otherDoc = call('new').document;
     const otherGrant = { document: otherDoc, lease: call('acquire', { document: otherDoc, ttl: 300 }).lease };

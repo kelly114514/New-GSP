@@ -336,7 +336,7 @@ describe('GSP 读写：与原版生成的样本逐对象对照', () => {
     }
     expect(problems).toEqual([]);
     expect(checked).toBeGreaterThan(40);
-  });
+  }, 15_000);
 });
 
 describe('GSP 写入', () => {

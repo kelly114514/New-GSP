@@ -343,7 +343,9 @@ export class Animator {
     this.resolveMoveTargets();
     for (const m of [...this.moves]) {
       if (this.paused && !m.view.agentLocked) continue;
-      const st = m.view.store; m.elapsed += elapsed(m.view);
+      const st = m.view.store;
+      if (st.inTransaction) continue;
+      m.elapsed += elapsed(m.view);
       st.ctx.posOverride ??= new Map();
       const u = m.dur === 0 ? 1 : Math.min(1, m.elapsed / m.dur);
       // 原版点移动的夹具从首个可见步进一直匀速。数值目标的插值仍需定标。
@@ -355,6 +357,8 @@ export class Animator {
       mark(m.view, m.id);
       if (u >= 1) {
         this.moves = this.moves.filter(x => x !== m);
+        // 只读课件也可演示移动。保留运行时位置和参数，不改写原图定义。
+        if (st.protectedReason) continue;
         st.ctx.posOverride.delete(m.id);
         st.run('移动点', () => {
           const o = st.get(m.id);

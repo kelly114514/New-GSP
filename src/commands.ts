@@ -42,25 +42,16 @@ export interface Sel {
 export function analyse(view: DocView, selection: readonly Id[] = view.sel): Sel {
   const st = view.store;
   const objs = selection.map(id => st.get(id)).filter((o): o is Obj => !!o);
-  const objectClass = (o: Obj) => {
-    const shape = st.results.get(o.id)?.shape;
-    if (shape?.k === 'box' && shape.image) return 'image';
-    if (['translate', 'rotate', 'dilate', 'reflect', 'colorize'].includes(o.def.k)) {
-      if (shape?.k === 'pt') return 'point';
-      if (shape?.k === 'line') return 'straight';
-      if (shape?.k === 'circle') return 'circle';
-      if (shape?.k === 'arc') return 'arc';
-      if (shape?.k === 'poly' || shape?.k === 'disk' || shape?.k === 'sector') return 'interior';
-    }
-    return classOf(o);
-  };
+  const classes = new Map(objs.map(o => [o, classOf(o, st.page)]));
+  const defs = new Map(objs.map(o => [o, baseGeometryDef(st.page, o.def)]));
+  const objectClass = (o: Obj) => classes.get(o)!;
   const by = (c: string) => objs.filter(o => objectClass(o) === c);
-  const types = new Set(objs.map(typeName));
+  const types = new Set(objs.map(o => typeName(o, st.page)));
   const num = objs.filter(o => o.def.k === 'measure' || o.def.k === 'param' || o.def.k === 'calc');
   return {
     objs, n: objs.length, pts: by('point'), straights: by('straight'), circles: by('circle'), arcs: by('arc'), interiors: by('interior'),
-    segs: objs.filter(o => o.def.k === 'seg'), measures: by('measure'), geo: objs.filter(o => ['point', 'straight', 'circle', 'arc', 'interior', 'locus', 'plot', 'stroke'].includes(objectClass(o))),
-    paths: objs.filter(o => isPathDef(o.def)), locus: objs.filter(o => o.def.k === 'locus'), tables: by('table'), texts: by('text'), images: by('image'), buttons: by('button'), funcs: by('func'),
+    segs: objs.filter(o => defs.get(o)?.k === 'seg'), measures: by('measure'), geo: objs.filter(o => ['point', 'straight', 'circle', 'arc', 'interior', 'locus', 'plot', 'stroke'].includes(objectClass(o))),
+    paths: objs.filter(o => isPathDef(defs.get(o)!)), locus: by('locus'), tables: by('table'), texts: by('text'), images: by('image'), buttons: by('button'), funcs: by('func'),
     plots: by('plot'), syss: by('sys'), onpath: objs.filter(o => o.def.k === 'onpath'), numeric: num, sameType: types.size === 1 ? [...types][0] : undefined,
   };
 }
@@ -149,6 +140,7 @@ def(36875, { run: async c => { await c.app.quit(); } });
 def(36876, {
   name: c => (c.shift && c.view.store.canUndo ? '撤消所有' : c.view.store.undoName ? `撤消${c.view.store.undoName}` : '撤消'), enabled: c => c.view.store.canUndo && !c.view.textEdit,
   run: c => {
+    c.view.cancelDrag();
     const st = c.view.store; let sel: Id[] | undefined;
     if (c.shift) while (st.canUndo) sel = st.doUndo(); else sel = st.doUndo();
     c.view.setSel(sel ?? c.view.sel);
@@ -157,14 +149,13 @@ def(36876, {
 def(36877, {
   name: c => (c.shift && c.view.store.canRedo ? '重做所有' : c.view.store.redoName ? `重做${c.view.store.redoName}` : '重做'), enabled: c => c.view.store.canRedo && !c.view.textEdit,
   run: c => {
-    const st = c.view.store, before = new Set(st.page.objects.map(o => o.id)); let sel: Id[] | undefined;
-    if (c.shift) while (st.canRedo) sel = st.doRedo(); else sel = st.doRedo();
-    c.view.setSel(sel ?? st.page.objects.filter(o => !before.has(o.id)).map(o => o.id));
+    c.view.cancelDrag();
+    c.view.setSel(c.view.store.doRedo(c.shift) ?? []);
   },
 });
 def(36878, { enabled: (_c, s) => s.n > 0, run: c => { c.app.copy(c.view); c.app.clearSelected(c.view, '剪切'); } });
 def(36879, { enabled: (_c, s) => s.n > 0, run: c => c.app.copy(c.view) });
-def(36880, { name: c => (c.app.clipboardIsImage() ? (analyse(c.view).images.length ? '粘贴替换图片' : '粘贴图片') : '粘贴'), enabled: c => c.app.canPaste(), run: c => c.app.paste(c.view) });
+def(36880, { name: c => (c.app.clipboardIsImage() ? (analyse(c.view).images.length ? '粘贴替换图片' : '粘贴图片') : '粘贴'), enabled: c => !c.view.store.protectedReason && c.app.canPaste(), run: c => c.app.paste(c.view) });
 def(36881, { name: (_c, s) => (s.n ? `清除${s.sameType ?? '对象'}` : '清除'), enabled: (_c, s) => s.n > 0, run: c => c.app.clearSelected(c.view, '清除') });
 def(36889, {
   name: c => { const t = c.app.toolSelectAllName(c.view); return t ? `选择所有${t}` : '全选'; },
@@ -189,7 +180,7 @@ def(36891, {
   },
 });
 def(36892, {
-  name: (_c, s) => (s.interiors.length ? `剪裁图片到${typeName(s.interiors[0]).replace('内部', '')}` : '剪裁图片到多边形'),
+  name: (c, s) => (s.interiors.length ? `剪裁图片到${typeName(s.interiors[0], c.view.store.page).replace('内部', '')}` : '剪裁图片到多边形'),
   enabled: (_c, s) => s.images.length === 1 && s.interiors.some(o => o.def.k === 'poly') && s.n === 2,
   // 原版：隐藏源图片，新增方法 108 的剪裁图片（父对象 [源图片, 多边形内部]，2316 = [源宽, 源高, 剪裁宽, 剪裁高] 像素）
   run: (c, s) => {
@@ -229,10 +220,10 @@ def(36893, {
     const p = detachedPoint(s);
     if (p?.def.k === 'onpath') {
       const path = c.view.store.get(p.def.path);
-      return `从${path ? typeName(path) : '路径'}分离点`;
+      return `从${path ? typeName(path, c.view.store.page) : '路径'}分离点`;
     }
     if (s.n === 2 && s.pts.length === 2) return '合并点';
-    if (s.n === 2 && s.pts.length === 1 && s.paths.length === 1) return `合并点到${typeName(s.paths[0])}`;
+    if (s.n === 2 && s.pts.length === 1 && s.paths.length === 1) return `合并点到${typeName(s.paths[0], c.view.store.page)}`;
     if (c.shift && s.n === 1 && s.pts.length === 1 && ['rotate', 'reflect', 'dilate', 'translate'].includes(s.pts[0].def.k)) return '从定义分离点';
     return '分离/合并';
   },
@@ -298,7 +289,7 @@ def(36912, {
   enabled: c => hiddenUserObjects(c.view.store).length > 0,
   run: c => {
     const st = c.view.store;
-    const shown = hiddenUserObjects(st), ids = shown.map(o => o.id).reverse(), types = new Set(shown.map(typeName));
+    const shown = hiddenUserObjects(st), ids = shown.map(o => o.id).reverse(), types = new Set(shown.map(o => typeName(o, st.page)));
     st.run(`显示${types.size === 1 ? [...types][0] : '对象'}`, () => { st.setUndoInfo({ undoSel: [], redoSel: ids }); st.setHidden(ids, false); });
     c.view.setSel(ids);
   },
@@ -352,13 +343,13 @@ def(36923, { name: c => (c.app.toolboxVisible ? '隐藏工具箱' : '显示工�
 
 // ---------------- 构造 ----------------
 def(36924, {
-  name: (_c, s) => (s.paths.length === 1 ? `${typeName(s.paths[0])}上的点` : '对象上的点'),
-  enabled: (_c, s) => allOf(s, s.paths.filter(o => o.def.k !== 'locus' || true)) && s.n > 0,
+  name: (c, s) => (s.paths.length === 1 ? `${typeName(s.paths[0], c.view.store.page)}上的点` : '对象上的点'),
+  enabled: (_c, s) => allOf(s, s.paths),
   run: (c, s) => { const made: Id[] = []; c.view.store.run('构造点', () => { for (const o of s.paths) { const p = constructPointOnPath(c.view.store, o.id); if (p) made.push(p.id); } }); c.view.setSel(made); },
 });
 def(36925, { enabled: (_c, s) => allOf(s, s.segs), run: (c, s) => { let made: Obj[] = []; c.view.store.run('构造中点', () => { made = constructMidpoints(c.view.store, s.segs.map(o => o.id)); }); c.view.setSel(made.map(o => o.id)); } });
 def(36926, {
-  enabled: (c, s) => s.n === 2 && s.objs.every(o => ['straight', 'circle', 'arc'].includes(classOf(o))) && intersectionCount(c.view.store, s.objs[0].id, s.objs[1].id) > 0,
+  enabled: (c, s) => s.n === 2 && s.straights.length + s.circles.length + s.arcs.length === s.n && intersectionCount(c.view.store, s.objs[0].id, s.objs[1].id) > 0,
   run: (c, s) => { let made: Obj[] = []; c.view.store.run('构造交点', () => { made = constructIntersections(c.view.store, s.objs[0].id, s.objs[1].id); }); c.view.setSel(made.map(o => o.id)); },
 });
 for (const [id, kind, label] of [[36927, 'seg', '线段'], [36928, 'ray', '射线'], [36929, 'line', '直线']] as const) {
@@ -407,7 +398,7 @@ def(36935, {
 def(36936, { enabled: (_c, s) => allOf(s, s.pts) && s.n === 3, run: (c, s) => { let m: Obj | undefined; c.view.store.run('构造弧', () => { m = constructOnce(c.view.store, { k: 'arc3', a: s.pts[0].id, b: s.pts[1].id, c: s.pts[2].id }); }); if (m) c.view.setSel([m.id]); } });
 def(36937, {
   name: (_c, s) => (s.pts.length >= 3 && s.pts.length === s.n ? (s.n === 3 ? '三角形的内部' : s.n === 4 ? '四边形的内部' : '多边形的内部') : s.circles.length ? '圆内部' : s.arcs.length ? '扇形内部' : '内部'),
-  enabled: (_c, s) => (allOf(s, s.pts) && s.n >= 3) || (s.n > 0 && s.objs.every(o => ['circle', 'arc'].includes(classOf(o)))),
+  enabled: (_c, s) => (allOf(s, s.pts) && s.n >= 3) || (s.n > 0 && s.circles.length + s.arcs.length === s.n),
   run: (c, s) => { let m: Obj[] = []; c.view.store.run('构造内部', () => { m = constructInterior(c.view.store, s.objs); }); c.view.setSel(m.map(o => o.id)); },
 });
 def(36938, {
@@ -594,10 +585,10 @@ def(36954, measureCmd('distance', '距离', (_c, s) => (s.n === 2 && s.pts.lengt
 def(36955, measureCmd('perimeter', '周长', (_c, s) => allOf(s, s.interiors) && s.interiors.every(o => o.def.k === 'poly'), s => s.interiors.map(o => o.id), true));
 def(36956, measureCmd('circumference', '圆周长', (_c, s) => allOf(s, s.circles), s => s.circles.map(o => o.id), true));
 def(36957, measureCmd('angle', '角度', (_c, s) => allOf(s, s.pts) && s.n === 3, s => s.pts.map(o => o.id)));
-def(36958, measureCmd('area', '面积', (_c, s) => s.n > 0 && s.objs.every(o => classOf(o) === 'interior' || classOf(o) === 'circle'), s => s.objs.map(o => o.id), true));
+def(36958, measureCmd('area', '面积', (_c, s) => s.n > 0 && s.interiors.length + s.circles.length === s.n, s => s.objs.map(o => o.id), true));
 def(36959, measureCmd('arcangle', '弧度角', arcSel, arcRefs, false));
 def(36960, measureCmd('arclength', '弧长', arcSel, arcRefs, false));
-def(36961, measureCmd('radius', '半径', (_c, s) => s.n > 0 && s.objs.every(o => ['circle', 'arc'].includes(classOf(o))), s => s.objs.map(o => o.id), true));
+def(36961, measureCmd('radius', '半径', (_c, s) => s.n > 0 && s.circles.length + s.arcs.length === s.n, s => s.objs.map(o => o.id), true));
 def(36962, measureCmd('ratio', '比', (_c, s) => s.n === 2 && s.segs.length === 2, s => s.segs.map(o => o.id)));
 def(36963, {
   name: () => '点的值',
@@ -751,7 +742,7 @@ def(36984, {
 });
 def(36985, { checked: c => { const s = findSys(c.view.store); return !!s && s.def.k === 'sys' && !!s.def.gridPoints; }, run: c => c.app.toggleGridPoints(c.view) });
 def(36986, { enabled: c => !!findSys(c.view.store), checked: c => pageAutoSnap(c.view.store.page), run: c => c.app.toggleAutoSnap(c.view) });
-def(36987, { name: (_c, s) => (s.paths.length === 1 ? `在${typeName(s.paths[0])}上绘制点…` : '在轴上绘制点…'), run: (c, s) => c.app.dlg.plotOnPath(c.view, s) });
+def(36987, { name: (c, s) => (s.paths.length === 1 ? `在${typeName(s.paths[0], c.view.store.page)}上绘制点…` : '在轴上绘制点…'), run: (c, s) => c.app.dlg.plotOnPath(c.view, s) });
 def(36988, { name: (_c, s) => (s.n === 2 && s.numeric.length === 2 ? '绘制点(x，y)' : '绘制点…'), run: (c, s) => c.app.plotPoint(c.view, s) });
 def(36989, { enabled: (_c, s) => s.n === 1 && s.tables.length === 1 && s.tables[0].def.k === 'table', run: (c, s) => c.app.plotTable(c.view, s.tables[0]) });
 def(36990, {
@@ -804,10 +795,18 @@ def(57651, { run: c => c.app.mdi.arrange('tile') });
 def(-1, { run: c => c.app.dlg.about() });
 def(-2, { run: c => c.app.dlg.help() });
 
+// 保护来源记录时，仍可另存原件、复制、选择、播放和打印。
+const READ_ONLY_COMMANDS = new Set([
+  36864, 36865, 36869, 36870, 36873, 36874, 36875, 36879, 36889, 36890, 36891,
+  36916, 36917, 36918, 36919, 36920, 36921, 36922, 36923,
+  36939, 36940, 36942, 36943, 36944, 36979, 57650, 57651, -1, -2,
+]);
+
 export function queryCommand(id: number, ctx: Ctx): CmdState {
   const d = commands.get(id);
   if (!d) return { enabled: false };
   const s = analyse(ctx.view);
+  if (ctx.view.store.protectedReason && !READ_ONLY_COMMANDS.has(id)) return { enabled: false, name: d.name?.(ctx, s) };
   if (ctx.view.agentLocked && ![36864, 36865, 57650, 57651, -1, -2].includes(id)) return { enabled: false, name: d.name?.(ctx, s) };
   if (ctx.view.textEdit && ![32882, 32883, 32884, 32892, 32893, 36865, 36864, 36875, 36921, 36922, 36923, 57650, 57651, -1, -2].includes(id) && !(id >= 36876 && id <= 36881)) return { enabled: false, name: d.name?.(ctx, s) };
   return { enabled: d.deferred ? false : (d.enabled ? d.enabled(ctx, s) : true), name: d.name?.(ctx, s), checked: d.checked?.(ctx, s) };

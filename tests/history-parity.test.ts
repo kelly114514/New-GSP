@@ -1,6 +1,6 @@
 /** 第四十轮：撤消栈与原版一致的行为（原版对照见 docs/兼容性报告.md 第四十轮）。 */
 import { describe, expect, it } from 'vitest';
-import { deletionOrder } from '../src/core/model';
+import { ancestors, deletionOrder } from '../src/core/model';
 import { Store } from '../src/core/store';
 
 function scene() {
@@ -54,17 +54,48 @@ describe('撤消栈', () => {
     expect(sel).toEqual([c, a, circle]);
   });
 
+  it('一万多个级联对象的删除与祖先查找不超过调用栈', () => {
+    const st = new Store(), base = st.add({ k: 'free', x: 10, y: 10 }, {}, false).id;
+    const count = 12_000;
+    let last = base;
+    for (let i = 1; i < count; i++) last = st.add({ k: 'translate', src: last, by: { mode: 'rect', dx: 1, dy: 0 } }, {}, false).id;
+    const order = deletionOrder(st.page, [base]);
+    expect(order).toHaveLength(count);
+    expect(order.at(-1)).toBe(last);
+    const parentOrder = ancestors(st.page, [last]);
+    expect(parentOrder.size).toBe(count - 1);
+    expect(parentOrder.has(base)).toBe(true);
+  });
+
   it('撤消回到命令开始时的选择；重做的选择由命令声明', () => {
     const { st, a, b } = scene();
     st.selection = () => [b, a];
-    st.run('构造线段', () => st.add({ k: 'seg', a: b, b: a }));
+    const line = st.run('构造线段', () => st.add({ k: 'seg', a: b, b: a }));
+    // 只设置撤消信息、没有文档变化的操作不入栈。
     st.run('显示点', () => st.setUndoInfo({ undoSel: [], redoSel: [a] }));
     expect(st.doUndo()).toEqual([b, a]);
-    expect(st.doRedo()).toBeUndefined();
+    expect(st.doRedo()).toEqual([line.id]);
+    st.run('隐藏点', () => {
+      st.setHidden([a], true);
+      st.setUndoInfo({ undoSel: [], redoSel: [b] });
+    });
+    expect(st.doUndo()).toEqual([]);
+    expect(st.doRedo()).toEqual([b]);
   });
 });
 
 describe('外观补丁只用于构造和度量', () => {
+  it('撤消属性改动时只保留后来实际修改的外观字段', () => {
+    const { st, a } = scene();
+    const original = st.get(a)!.style.color;
+    st.run('属性', () => st.setStyle([a], { color: '#0000ee' }));
+    st.run('点型', () => st.setStyle([a], { pointSize: 4 }), { history: false });
+    st.doUndo();
+    expect(st.get(a)!.style).toMatchObject({ color: original, pointSize: 4 });
+    st.doRedo();
+    expect(st.get(a)!.style).toMatchObject({ color: '#0000ee', pointSize: 4 });
+  });
+
   it('颜色命令撤消后恢复旧颜色，仍显示在撤消栈里', () => {
     const { st, a } = scene();
     const before = st.get(a)!.style.color;
@@ -105,5 +136,27 @@ describe('外观补丁只用于构造和度量', () => {
     expect(st.doc.pages[0].objects).toHaveLength(2);
     expect(st.doc.pages[1].objects[0].style.pointSize).toBe(3);
     expect(st.doc.pages[0].objects[0].style.pointSize).not.toBe(3);
+  });
+});
+
+describe('页内运动状态', () => {
+  it('插入复制页、删除当前页和撤消不带入上一页同编号的运动状态', () => {
+    const st = new Store();
+    const point = st.add({ k: 'free', x: 20, y: 40 }).id;
+    const displayPoint = () => st.results.get(point)?.shape;
+    const move = (x: number) => {
+      st.ctx.posOverride = new Map([[point, { x, y: 40 }]]);
+      st.recompute([point]);
+      expect(displayPoint()).toEqual({ k: 'pt', p: { x, y: 40 } });
+    };
+    move(100);
+    st.run('插入复制页', () => st.addPage(true));
+    expect(displayPoint()).toEqual({ k: 'pt', p: { x: 20, y: 40 } });
+    move(150);
+    st.run('删除当前页', () => st.removePage(1));
+    expect(displayPoint()).toEqual({ k: 'pt', p: { x: 20, y: 40 } });
+    move(200);
+    st.doUndo();
+    expect(displayPoint()).toEqual({ k: 'pt', p: { x: 20, y: 40 } });
   });
 });

@@ -65,10 +65,12 @@ export const desktop = {
         p = r ?? undefined;
       }
       if (!p) return undefined;
-      if (!p.toLowerCase().endsWith(`.${ext}`)) p += `.${ext}`;
+      // 对话框只确认了用户选中的路径。补扩展名后得到的是另一个目标。
+      const createOnly = !p.toLowerCase().endsWith(`.${ext}`);
+      if (createOnly) p += `.${ext}`;
       const identity = await invoke<string>('document_identity', { path: p });
       const expectedRevision = authorize?.(identity);
-      const revision = await invoke<string>('save_gsp', { path: p, bytes: Array.from(bytes), expectedRevision });
+      const revision = await invoke<string>('save_gsp', { path: p, bytes: Array.from(bytes), identity, expectedRevision, createOnly });
       return { name: base(p), path: p, version: { identity, path: p, revision } };
     }
     type Picker = (o: object) => Promise<{ name: string; createWritable(): Promise<{ write(b: BufferSource): Promise<void>; close(): Promise<void> }> }>;
@@ -127,7 +129,12 @@ export const desktop = {
   async readToolFolder(dir: string): Promise<ToolFile[]> {
     if (!isTauri()) return [];
     const sep = dir.includes('\\') ? '\\' : '/', out: ToolFile[] = [];
-    for (const name of await invoke<string[]>('list_gsp_files', { dir })) out.push({ name, bytes: new Uint8Array(await invoke<number[]>('read_gsp', { path: `${dir.replace(/[\\/]+$/, '')}${sep}${name}` })) });
+    for (const name of await invoke<string[]>('list_gsp_files', { dir })) {
+      try {
+        const bytes = await invoke<number[]>('read_gsp', { path: `${dir.replace(/[\\/]+$/, '')}${sep}${name}` });
+        out.push({ name, bytes: new Uint8Array(bytes) });
+      } catch { /* 单个文件无法读取时，继续载入其余工具。 */ }
+    }
     return out;
   },
   /** 浏览器里选一个文件夹，读出其中的 .gsp（开发/测试用；桌面版用 pickFolder + readToolFolder）。 */
@@ -137,18 +144,15 @@ export const desktop = {
       input.type = 'file'; input.multiple = true; (input as HTMLInputElement & { webkitdirectory: boolean }).webkitdirectory = true;
       input.onchange = async () => {
         const fs = [...(input.files ?? [])].filter(f => /\.gsp$/i.test(f.name) && (f.webkitRelativePath.match(/\//g) ?? []).length <= 1).sort((a, b) => a.name.localeCompare(b.name));
-        resolve(await Promise.all(fs.map(async f => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }))));
+        const files = await Promise.allSettled(fs.map(async f => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })));
+        resolve(files.flatMap(file => file.status === 'fulfilled' ? [file.value] : []));
       };
       input.oncancel = () => resolve(undefined);
       input.click();
     });
   },
-  /** 把工具文件夹复制到应用数据目录；返回新路径和个数（桌面版）。 */
-  async importToolFolder(src: string): Promise<{ path: string; count: number } | undefined> {
-    if (!isTauri()) return undefined;
-    const [path, count] = await invoke<[string, number]>('import_tool_folder', { src });
-    return { path, count };
-  },
+  /** 把已载入的工具文件复制到应用数据目录，返回目标文件夹。 */
+  importToolFolder(src: string, names: string[]) { return invoke<string>('import_tool_folder', { src, names }); },
 
   onCloseRequested(handler: () => Promise<boolean>) {
     closeHandler = handler;

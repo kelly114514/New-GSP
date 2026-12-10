@@ -1,7 +1,7 @@
 /** 几何与数学求值：按对象创建顺序（即依赖顺序）逐个计算，支持脏节点增量重算。 */
 import * as G from './geom';
 import type { Pt, Straight, Circ } from './geom';
-import { baseGeometryDef, byId, type Def, type DisplayPrefs, type Id, type Num, type Obj, type Page, type TableCell, parentsOf, descendants } from './model';
+import { baseGeometryDef, byId, type Def, type DisplayPrefs, type FuncForm, type Id, type Num, type Obj, type Page, type TableCell, parentsOf, descendants } from './model';
 import { CM, cmToPx, derive, evalExpr, isRadianMode, q, setRadianMode, usesX, type EvalEnv, type Expr, type Q } from './expr';
 import { parameterColor } from './color';
 import { imageBox, imageCorners } from './image';
@@ -56,6 +56,7 @@ export interface EvalCtx {
 const OK = (shape: Shape): Result => ({ shape, status: 'ok' });
 const UNDEF: Result = { status: 'undefined' };
 const MISSING: Result = { status: 'missing' };
+const SKIPPED_LOCUS: Result = { status: 'ok' };
 
 export const isPt = (s?: Shape): s is Extract<Shape, { k: 'pt' }> => s?.k === 'pt';
 export const isLine = (s?: Shape): s is Extract<Shape, { k: 'line' }> => s?.k === 'line';
@@ -83,14 +84,18 @@ function evaluateScoped(page: Page, changed: Iterable<Id> | undefined, prev: Res
   locusShare = new Map();
   iterCache = { getters: new WeakMap(), plans: new WeakMap(), calculations: new WeakMap(), noFast: new WeakSet() };
   reversedAxisPaths = new Set();
+  const derivedLines = new Map<Id, Id[]>();
   for (const { id, def } of page.objects) {
     if (def.k === 'sys') reversedAxisPaths.add(def.axisY);
     else if (def.k === 'axis-line' && def.axis === 'y') reversedAxisPaths.add(id);
+    else if (def.k === 'parallel' || def.k === 'perp') {
+      const children = derivedLines.get(def.line);
+      if (children) children.push(id);
+      else derivedLines.set(def.line, [id]);
+    }
   }
-  // 派生线在原版继承参照线的路径方向。对象通常已按依赖排序。
-  for (const { id, def } of page.objects) {
-    if ((def.k === 'parallel' || def.k === 'perp') && reversedAxisPaths.has(def.line)) reversedAxisPaths.add(id);
-  }
+  // Set 会遍历新加入的派生线。撤消重排后，仍按依赖传递参照线的路径方向。
+  for (const parent of reversedAxisPaths) for (const child of derivedLines.get(parent) ?? []) reversedAxisPaths.add(child);
   const outerRad = setRadianMode(ctx.angleUnit === 'rad');
   try { return evaluatePageInner(page, changed, prev, ctx, targets); }
   finally { locusShare = outerShare; topGet = outerGet; iterCache = outerIter; reversedAxisPaths = outerAxes; setRadianMode(outerRad); }
@@ -104,7 +109,7 @@ function evaluatePageInner(page: Page, changed: Iterable<Id> | undefined, prev: 
   const visiting = new Set<Id>();
   const get = (id: Id): Result => {
     const cached = results.get(id);
-    if (cached && !dirty?.has(id)) return cached;
+    if (cached && cached !== SKIPPED_LOCUS && !dirty?.has(id)) return cached;
     const o = map.get(id);
     if (!o) return MISSING;
     if (visiting.has(id)) return UNDEF;
@@ -121,9 +126,9 @@ function evaluatePageInner(page: Page, changed: Iterable<Id> | undefined, prev: 
   // 椭圆滚动全解.gsp 第 1 页的隐藏轨迹每个样本都要做 49 层迭代，取样一次要好几秒。
   let parentIds: Set<Id> | undefined;
   for (const o of page.objects) {
-    if (o.hidden && o.def.k === 'locus' && (!dirty || dirty.has(o.id) || !results.has(o.id))) {
+    if (o.hidden && o.def.k === 'locus' && (!dirty || dirty.has(o.id) || !results.has(o.id) || results.get(o.id) === SKIPPED_LOCUS)) {
       parentIds ??= new Set(page.objects.flatMap(x => parentsMemo(x.def)));
-      if (!parentIds.has(o.id)) { results.set(o.id, { status: 'ok' }); dirty?.delete(o.id); continue; }
+      if (!parentIds.has(o.id)) { results.set(o.id, SKIPPED_LOCUS); dirty?.delete(o.id); continue; }
     }
     get(o.id);
   }
@@ -343,23 +348,34 @@ export function projectToPath(path: Shape | undefined, p: Pt): { t: number; p: P
   return undefined;
 }
 
-export function sampleFunction(f: (x: number) => number | undefined, x0: number, x1: number, n: number, toPt: (x: number, y: number) => Pt, clipY: [number, number], first = 0, lastIndex = n, stride = 1): Pt[][] {
-  const paths: Pt[][] = [];
-  let cur: Pt[] = [];
+function sampleFunction(f: (x: number) => number | undefined, x0: number, x1: number, n: number, toPt: (x: number, y: number) => Pt, clipY: [number, number], stride: number): Extract<Shape, { k: 'paths' }> {
+  const paths: Pt[][] = [], parameters: number[][] = [];
+  let cur: Pt[] = [], params: number[] = [];
   let last: number | undefined;
+  const close = () => {
+    if (cur.length > 1) { paths.push(cur); parameters.push(params); }
+    cur = []; params = [];
+  };
   const [y0, y1] = clipY;
-  for (let i = first; i <= lastIndex; i += stride) {
-    const x = x0 + ((x1 - x0) * i) / n, y = f(x);
-    if (y === undefined || !Number.isFinite(y)) { if (cur.length > 1) paths.push(cur); cur = []; last = undefined; continue; }
-    // 渐近线附近的陡变：跨过很大的 y 跳变时断开，避免错误连线
-    // 渐近线：相邻两点异号且都远超出视图高度，或跳变特别大，则断开
-    const span = Math.max(1e-9, y1 - y0);
-    if (last !== undefined && ((Math.sign(y) !== Math.sign(last) && Math.min(Math.abs(y), Math.abs(last)) > span) || Math.abs(y - last) > Math.max(40 * span, 1e6))) { if (cur.length > 1) paths.push(cur); cur = []; }
+  const span = Math.max(1e-9, y1 - y0);
+  for (let i = 0; i < n + stride; i += stride) {
+    // 降采样时也保留定义域的最后一个点。
+    const x = i >= n ? x1 : x0 + ((x1 - x0) * i) / n, y = f(x);
+    const point = y !== undefined && Number.isFinite(y) ? toPt(x, y) : undefined;
+    if (y === undefined || !point || !G.finite(point)) {
+      close();
+      last = undefined;
+      continue;
+    }
+    // 渐近线附近相邻点异号且都远超出视图，或跳变特别大时断开。
+    if (last !== undefined && ((Math.sign(y) !== Math.sign(last) && Math.min(Math.abs(y), Math.abs(last)) > span) || Math.abs(y - last) > Math.max(40 * span, 1e6))) {
+      close();
+    }
     last = y;
-    cur.push(toPt(x, y));
+    cur.push(point); params.push(x);
   }
-  if (cur.length > 1) paths.push(cur);
-  return paths;
+  close();
+  return { k: 'paths', paths, parameters };
 }
 
 /** 平移/旋转/缩放/反射共同的点映射：f 映射点，scale 是长度比例，flip 表示反向（反射）。 */
@@ -1096,11 +1112,18 @@ function evalObject(o: Obj, get: Get, page: Page, ctx: EvalCtx, results: Results
     }
     case 'pointval': {
       const pdef = byId(page, d.path)?.def, v0 = d.value !== undefined ? qOf(get, d.value) : d.fixed !== undefined ? q(d.fixed) : undefined;
-      if (pdef?.k === 'plot') {         // 函数图像上的点：值是横坐标，纵坐标由函数给出
-        const sys = sh(get, pdef.sys), y = v0 && callFunc(get, page, pdef.func, q(v0.v));
-        return sys?.k === 'sys' && v0 && y ? OK({ k: 'pt', p: fromSys(sys, v0.v, y.v) }) : UNDEF;
+      if (pdef?.k === 'plot') {
+        const sys = sh(get, pdef.sys), func = byId(page, pdef.func)?.def;
+        const value = v0 && callFunc(get, page, pdef.func, q(v0.v));
+        if (sys?.k !== 'sys' || !v0 || !value) return UNDEF;
+        const p = functionPlotPoint(sys, func?.k === 'func' ? func.form : undefined, v0.v, value.v);
+        return G.finite(p) ? OK({ k: 'pt', p }) : UNDEF;
       }
       const path = sh(get, d.path); if (!path || !v0) return UNDEF;
+      if (pdef?.k === 'pcurve') {
+        const p = evalPcurvePoint(pdef, get, page, v0.v);
+        return p ? OK({ k: 'pt', p }) : UNDEF;
+      }
       // 原版按值绘点：线段含两端，采样轨迹只含起点和末端之前的取值。
       // 点无定义时依赖它的图片也消失；鼠标投影与普通附着点仍按各自的规则限位。
       if (path.k === 'line' && path.s.ext === 'segment' && (v0.v < 0 || v0.v > 1)) return UNDEF;
@@ -1364,16 +1387,22 @@ function callFunc(get: Get, page: Page, id: Id, arg: Q, stack = new Set<Id>()): 
 
 const intersectionStraight = (s?: Shape): Straight | undefined => isLine(s) ? s.s : undefined;
 const intersectionCircle = (s?: Shape): Circ | undefined => (isCirc(s) ? s.c : s?.k === 'arc' ? { c: s.c, r: s.r } : undefined);
-const intersectionOnArc = (s: Shape | undefined, p: Pt) => {
-  if (s?.k !== 'arc') return true;
-  const angle = G.angleOf(s.c, p);
-  const offset = s.sweep < 0 ? G.sweep(angle, s.a0) : G.sweep(s.a0, angle);
-  return offset <= Math.abs(s.sweep) + 1e-9 || offset >= G.TAU - 1e-9;
-};
+const intersectionOnArc = (s: Shape | undefined, p: Pt) => s?.k !== 'arc' || G.arcIncludesDirection(s, p);
 function validIntersection(p: Pt | undefined, a: Shape | undefined, b: Shape | undefined, points: Pt[],
   straight: Straight | undefined, raw: ReturnType<typeof G.intersectLineCircleRaw> | undefined): p is Pt {
   return !!p && (!raw || !!straight && G.paramOk(straight.ext, raw[points.indexOf(p)].t)) &&
     intersectionOnArc(a, p) && intersectionOnArc(b, p);
+}
+
+function* plotSegments(shape: Extract<Shape, { k: 'paths' }>) {
+  for (const [part, path] of shape.paths.entries()) {
+    const values = shape.parameters?.[part];
+    if (!values) continue;
+    for (let i = 0; i + 1 < path.length; i++) {
+      const margin = G.EPS * Math.max(1, values[i + 1] - values[i]);
+      yield { segment: { a: path[i], b: path[i + 1], ext: 'segment' as const }, lo: values[i] - margin, hi: values[i + 1] + margin };
+    }
+  }
 }
 
 function evalIntersection(d: Extract<Def, { k: 'inter' }>, get: Get, page: Page): Result {
@@ -1387,15 +1416,18 @@ function evalIntersection(d: Extract<Def, { k: 'inter' }>, get: Get, page: Page)
     const fb = db?.k === 'plot' ? byId(page, db.func)?.def : undefined;
     if (da?.k !== 'plot' || db?.k !== 'plot' || da.sys !== db.sys ||
       fa?.k !== 'func' || fb?.k !== 'func' || (fa.form ?? 'y=f(x)') !== 'y=f(x)' || (fb.form ?? 'y=f(x)') !== 'y=f(x)') return UNDEF;
-    for (const first of a.paths) for (let i = 0; i + 1 < first.length; i++) {
-      const segment: Straight = { a: first[i], b: first[i + 1], ext: 'segment' };
+    // 同坐标系中的函数图像沿自变量递增，只比较自变量区间重合的线段。
+    const second = [...plotSegments(b)];
+    let start = 0;
+    for (const { segment, lo, hi } of plotSegments(a)) {
       const candidates: { p: Pt; t: number }[] = [];
-      for (const second of b.paths) for (let j = 0; j + 1 < second.length; j++) {
-        const p = second[j], q = second[j + 1];
+      while (start < second.length && second[start].hi < lo) start++;
+      for (let j = start; j < second.length && second[j].lo <= hi; j++) {
+        const { a: p, b: q } = second[j].segment;
         const pad = G.EPS * Math.max(1, Math.abs(segment.b.x - segment.a.x), Math.abs(segment.b.y - segment.a.y), Math.abs(q.x - p.x), Math.abs(q.y - p.y));
         if (Math.max(segment.a.x, segment.b.x) + pad < Math.min(p.x, q.x) || Math.max(p.x, q.x) + pad < Math.min(segment.a.x, segment.b.x) ||
           Math.max(segment.a.y, segment.b.y) + pad < Math.min(p.y, q.y) || Math.max(p.y, q.y) + pad < Math.min(segment.a.y, segment.b.y)) continue;
-        const hit = G.intersectStraights(segment, { a: p, b: q, ext: 'segment' });
+        const hit = G.intersectStraights(segment, second[j].segment);
         if (hit) candidates.push({ p: hit, t: G.projectParam(segment, hit) ?? 0 });
       }
       candidates.sort((x, y) => x.t - y.t);
@@ -1804,6 +1836,15 @@ export function initialPlotDomain(sys: Shape | undefined, view: EvalCtx['view'],
   return undefined;
 }
 
+function functionPlotPoint(sys: Extract<Shape, { k: 'sys' }>, form: FuncForm | undefined, input: number, value: number): Pt {
+  if (form === 'x=f(y)') return fromSys(sys, value, input);
+  if (form === 'r=f(t)' || form === 't=f(r)') {
+    const radius = form === 'r=f(t)' ? value : input, angle = (form === 'r=f(t)' ? input : value) * Math.PI / 180;
+    return fromSys(sys, radius * Math.cos(angle), radius * Math.sin(angle));
+  }
+  return fromSys(sys, input, value);
+}
+
 function evalPlot(d: Extract<Def, { k: 'plot' }>, get: Get, page: Page, ctx: EvalCtx): Result {
   const sysShape = sh(get, d.sys);
   if (sysShape?.k !== 'sys' || get(d.func).status !== 'ok') return UNDEF;
@@ -1821,8 +1862,7 @@ function evalPlot(d: Extract<Def, { k: 'plot' }>, get: Get, page: Page, ctx: Eva
     for (let i = 0; i <= m; i++) {
       const u = form === 'r=f(t)' ? (i / m) * 360 : (i / m) * far, w = value(u);
       if (w === undefined) { if (cur.length > 1) paths.push(cur); cur = []; continue; }
-      const r = form === 'r=f(t)' ? w : u, a = ((form === 'r=f(t)' ? u : w) * Math.PI) / 180;
-      cur.push(fromSys(sysShape, r * Math.cos(a), r * Math.sin(a)));
+      cur.push(functionPlotPoint(sysShape, form, u, w));
     }
     if (cur.length > 1) paths.push(cur);
     return OK({ k: 'paths', paths });
@@ -1831,23 +1871,19 @@ function evalPlot(d: Extract<Def, { k: 'plot' }>, get: Get, page: Page, ctx: Eva
   const visibleMin = Math.min(...along), visibleMax = Math.max(...along);
   const lo = d.lo ?? visibleMin, hi = d.hi ?? visibleMax;
   if (!Number.isFinite(lo) || !Number.isFinite(hi) || !Number.isFinite(intervals) || !(hi > lo)) return UNDEF;
-  const toPoint = (u: number, v: number) => sideways ? fromSys(sysShape, v, u) : fromSys(sysShape, u, v);
-  // 裁切时保留定义域上的原采样网格，并多取两个点以绘制跨越视口边缘的线段。
-  const spacing = (hi - lo) / intervals;
-  const clip = !!ctx.view && intervals > 4000 && !page.objects.some(o => o.def.k === 'onpath' && byId(page, o.def.path)?.def === d);
-  const first = clip ? Math.max(0, Math.floor((visibleMin - lo) / spacing) - 2) : 0;
-  const last = clip ? Math.min(intervals, Math.ceil((visibleMax - lo) / spacing) + 2) : intervals;
-  const stride = Math.max(1, Math.ceil((last - first) / maxEvaluations));
-  const paths = sampleFunction(value, lo, hi, intervals, toPoint, [Math.min(...across), Math.max(...across)], first, last, stride);
-  if (d.endpointMark === 0) return OK({ k: 'paths', paths });
+  const toPoint = (u: number, v: number) => functionPlotPoint(sysShape, form, u, v);
+  // 图像的样本也用于求交和构造附着点，固定定义域要保留窗口外的样本。
+  const stride = Math.max(1, Math.ceil(intervals / maxEvaluations));
+  const shape = sampleFunction(value, lo, hi, intervals, toPoint, [Math.min(...across), Math.max(...across)], stride);
+  if (d.endpointMark === 0) return OK(shape);
   const arrows: [Pt, Pt][] = [];
-  const tangent = Math.min(spacing, (hi - lo) / 100);
+  const tangent = (hi - lo) / Math.max(intervals, 100);
   for (const [end, inner] of [[d.lo, lo + tangent], [d.hi, hi - tangent]] as const) {
     if (end === undefined || end < visibleMin || end > visibleMax) continue;
     const a = value(end), b = value(inner);
     if (a !== undefined && b !== undefined && Number.isFinite(a) && Number.isFinite(b)) arrows.push([toPoint(end, a), toPoint(inner, b)]);
   }
-  return OK({ k: 'paths', paths, ...(arrows.length ? { arrows } : {}) });
+  return OK(arrows.length ? { ...shape, arrows } : shape);
 }
 
 function evalPcurvePoint(d: Extract<Def, { k: 'pcurve' }>, get: Get, page: Page, u: number): Pt | undefined {
@@ -1891,7 +1927,14 @@ function evalMeasure(d: Extract<Def, { k: 'measure' }>, get: Get, page: Page, an
       if (b) return num(cm(G.dist(a, b)), 'distance');
       const l = straightOf(get, r1); return num(l && cm(G.dist(a, G.pointAt(l, G.projectParam({ ...l, ext: 'line' }, a) ?? 0))), 'distance');
     }
-    case 'perimeter': { const s = sh(get, r0); return s?.k === 'poly' ? num(cm(G.polygonPerimeter(s.pts)), 'distance') : s?.k === 'disk' ? num(cm(G.TAU * s.r), 'distance') : s?.k === 'sector' ? num(cm(s.r * (2 + Math.abs(s.sweep))), 'distance') : UNDEF; }
+    case 'perimeter': {
+      const s = sh(get, r0);
+      if (s?.k === 'poly') return num(cm(G.polygonPerimeter(s.pts)), 'distance');
+      if (s?.k === 'disk') return num(cm(G.TAU * s.r), 'distance');
+      if (s?.k !== 'sector') return UNDEF;
+      const sweep = Math.abs(s.sweep), sides = s.segment ? 2 * Math.sin(sweep / 2) : 2;
+      return num(cm(s.r * (sides + sweep)), 'distance');
+    }
     case 'circumference': { const c = circleOf(get, r0); return num(c && cm(G.TAU * c.r), 'distance'); }
     case 'angle': {
       const a = pointOf(get, r0), v = pointOf(get, r1), b = pointOf(get, r2);

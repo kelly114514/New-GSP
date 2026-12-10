@@ -275,6 +275,41 @@ test('恢复后再次崩溃，仍能找到同一份课件', async ({ page }) => 
   await expect.poll(() => page.evaluate(k => localStorage.getItem(k), key)).toBe(null);
 });
 
+test('退出确认期间合并重复退出请求，取消后仍可正常编辑', async ({ page }) => {
+  const repeated = await page.evaluate(async () => {
+    const app = window.__app, view = app.active;
+    view.store.run('放点', () => view.store.add({ k: 'free', x: 100, y: 100 }));
+    void app.quit();
+    return app.quit();
+  });
+  expect(repeated).toBe(false);
+  await expect(page.getByRole('dialog')).toContainText('要保存');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.__app.agentBusy(window.__app.active))).toBe(false);
+  expect(await page.evaluate(() => window.__app.active.store.dirty)).toBe(true);
+});
+
+test('计时器尚未执行时到期的 Agent 租约也可重新取得', async ({ page }) => {
+  const result = await page.evaluate(async () => {
+    const { AgentService } = await import('/src/agent/service.ts');
+    const app = window.__app, document = app.active.agentId;
+    const agent = new AgentService(app, true);
+    const first = await agent.dispatch('acquire', { document, ttl: 10 }) as any;
+    const actualNow = Date.now;
+    try {
+      Date.now = () => first.result.expiresAt + 1;
+      const second = await agent.dispatch('acquire', { document, ttl: 10 }) as any;
+      const old = await agent.dispatch('renew', { document, lease: first.result.lease }) as any;
+      return { acquired: second.ok, renewedOld: old.ok, locked: app.active.agentLocked };
+    } finally {
+      Date.now = actualNow;
+      agent.leases.revokeAll();
+    }
+  });
+  expect(result).toEqual({ acquired: true, renewedOld: false, locked: true });
+});
+
 test('撤消删除后的中点随端点拖动，并随父对象清除', async ({ page }) => {
   const ids = await page.evaluate(async () => {
     const app = window.__app, view = app.active, st = view.store;
