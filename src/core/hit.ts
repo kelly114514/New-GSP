@@ -91,6 +91,7 @@ function distTo(shape: Shape, p: Pt, rad: (typeof R)['low']): number | undefined
 
 function insideRegion(shape: Shape, p: Pt): boolean {
   switch (shape.k) {
+    case 'region': return shape.cells.some(cell => G.inPolygon(p, cell));
     case 'poly': return G.inPolygon(p, shape.pts);
     case 'disk': return G.dist(shape.c, p) <= shape.r;
     case 'sector': {
@@ -121,7 +122,7 @@ export function hitAll(page: Page, results: Results, p: Pt, power: Power, opts: 
       // 每个迭代象是一个可选对象。比较最近的子图形，避免把同一 ID 反复送去求交。
       if (it.k === 'pt') pointDist = Math.min(pointDist, distTo(it, p, rad) ?? Infinity);
       else if (it.k === 'line' || it.k === 'circle' || it.k === 'arc' || it.k === 'paths') pathDist = Math.min(pathDist, distTo(it, p, rad) ?? Infinity);
-      else if (it.k === 'poly' || it.k === 'disk' || it.k === 'sector') inRegion ||= insideRegion(it, p);
+      else if (it.k === 'poly' || it.k === 'disk' || it.k === 'sector' || it.k === 'region') inRegion ||= insideRegion(it, p);
       else if (s.k === 'multi' && it.k === 'box') inBox ||= p.x >= it.at.x && p.x <= it.at.x + it.w && p.y >= it.at.y && p.y <= it.at.y + it.h;
     });
     if (pointDist < Infinity) { pts.push({ id: o.id, d: pointDist }); continue; }
@@ -169,6 +170,7 @@ export function shapeHitsRect(o: Obj, s: Shape, rect: Rect): boolean {
         hit = G.inPolygon(rectCenter(rect), s.pts) || s.pts.some((q, i) => G.segmentHitsRect(q, s.pts[(i + 1) % s.pts.length], rect));
         break;
       }
+      case 'region': hit = s.cells.some(pts => shapeHitsRect(o, { k: 'poly', pts }, rect)); break;
       case 'disk': hit = G.circleHitsRect({ c: s.c, r: s.r }, rect) || insideRegion(s, rectCenter(rect)); break;
       case 'sector': {
         const from = arcPoint(s, s.a0), to = arcPoint(s, s.a0 + s.sweep);

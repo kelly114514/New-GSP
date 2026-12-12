@@ -1,5 +1,6 @@
-import { addSegmentLike, applyCustomTransform, classOf, clipImageToPolygon, constructArcOnCircle, constructBisector, constructInterior, constructIntersections, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath, createSystem, customChain, dilateBy, dragSysUnit, findSys, isCircleRadius, reflectBy, rotateBy, setGridStyle, translateBy } from '../core/construct';
-import { evaluateExpression, initialPlotDomain, projectOnPath, tableCellOf } from '../core/engine';
+import { ANALYSIS_NAMES, mathClass, type MathDef, type Analysis } from '../core/math';
+import { addFunction, addSegmentLike, applyCustomTransform, classOf, clipImageToPolygon, constructArcOnCircle, constructBisector, constructInterior, constructIntersections, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath, createSystem, customChain, dilateBy, dragSysUnit, findSys, functionPlotSystem, isCircleRadius, reflectBy, rotateBy, setGridStyle, translateBy } from '../core/construct';
+import { functionExpression, evaluateExpression, initialPlotDomain, projectOnPath, tableCellOf } from '../core/engine';
 import { canBePreimage, constructIteration, isNumericObj } from '../core/iterate';
 import { derive, parseExpr } from '../core/expr';
 import { pageDisplay, VALUE_DISPLAYS, type AngleBy, type FontSpec, type FuncForm, type MeasureKind, type Obj, type RatioBy, type Style, type TranslateBy } from '../core/model';
@@ -49,13 +50,13 @@ function system(st: Store, ref: Resolve, value: unknown) {
   return obj;
 }
 
-function expression(a: Parameters, ref: Resolve, variable?: string) {
+function expression(a: Parameters, ref: Resolve, variable?: string, secondary = false) {
   const bindings = dict(a.bindings ?? {}, 'bindings');
   const entries = Object.entries(bindings).map(([name, value]) => [name, ref(value)] as const);
   const numbers = new Map(entries.filter(([, obj]) => isNumericObj(obj)).map(([name, obj]) => [name, obj.id]));
   const functions = new Map(entries.filter(([, obj]) => obj.def.k === 'func' || obj.def.k === 'picfunc').map(([name, obj]) => [name, obj.id]));
   if (entries.length !== numbers.size + functions.size) invalid('bindings', '只能绑定参数、度量、计算或函数');
-  return parseExpr(string(a.expression, 'expression', 1500), { names: [...numbers.keys(), ...functions.keys()], variable,
+  return parseExpr(string(a.expression, 'expression', 1500), { names: [...numbers.keys(), ...functions.keys()], variable, secondary,
     resolve: name => numbers.get(name), funcs: name => functions.get(name) });
 }
 
@@ -126,7 +127,63 @@ function font(value: unknown, base: FontSpec): FontSpec {
 const defaultFont: FontSpec = { name: 'Times New Roman', size: 16, bold: false, italic: false, underline: false, color: '#000000' };
 const measureKinds: MeasureKind[] = ['length', 'distance', 'perimeter', 'circumference', 'angle', 'markedangle', 'area', 'arcangle', 'arclength', 'radius', 'ratio', 'pointvalue', 'coords', 'abscissa', 'ordinate', 'coorddist', 'coordradius', 'coordangle', 'slope', 'equation'];
 
+const range = (lo: unknown, hi: unknown, from = 'lo', to = 'hi'): [number, number] => {
+  const a = real(lo, from), b = real(hi, to);
+  if (a >= b) invalid(to, '区间终点必须大于起点');
+  return [a, b];
+};
+const rangeFields = { lo: s.num, hi: s.num };
+const functionRef = (ref: Resolve, value: unknown) => {
+  const o = ref(value);
+  if (o.def.k !== 'func' && o.def.k !== 'picfunc') invalid('function', '请选择函数');
+  return o.id;
+};
+function mathResult(st: Store, d: MathDef): StepResult {
+  const type = mathClass(d), text = type === 'measure' || type === 'table';
+  return defined(st, [st.add({ k: 'math', math: d }, {
+    ...(text ? { at: textPosition(st, {}) } : {}),
+    ...(type === 'measure' ? { label: 'm' + st.page.nextId } : {}),
+  })]);
+}
+
 export const tools = new Map<string, ToolInfo>([
+  ['math_analyze', { name: '函数零点、极值及积分', inputSchema: s.args({
+    function: s.ref('函数'), method: s.choices(...Object.keys(ANALYSIS_NAMES)), ...rangeFields,
+  }, { other: s.ref('第二个函数'), tolerance: s.num, target: s.num, branch: s.integer }), run: (st, a, ref) => {
+    const method = choice(a.method, 'method', Object.keys(ANALYSIS_NAMES) as Analysis[]);
+    const sources = [functionRef(ref, a.function), ...(a.other === undefined ? [] : [functionRef(ref, a.other)])];
+    const tolerance = number(a.tolerance ?? 1e-8, 'tolerance', 1e-12, .01);
+    const branch = a.branch === undefined ? undefined : number(a.branch, 'branch', 1, 5000, true) - 1;
+    const target = a.target === undefined ? undefined : { t: 'num' as const, v: real(a.target, 'target') };
+    return mathResult(st, { op: 'analysis', method, sources, range: range(a.lo, a.hi), tolerance, branch, target });
+  } }],
+  ['math_curve', { name: '隐式曲线与不等式区域', inputSchema: s.args({
+    expression: s.text, xmin: s.num, xmax: s.num, ymin: s.num, ymax: s.num,
+  }, { bindings: s.bindings, region: s.bool, resolution: s.integer, system: s.ref('坐标系') }), run: (st, a, ref) => {
+    let e = expression(a, ref, 'x', true);
+    const region = a.region === true;
+    if (!region && e.t === 'relation' && e.op === '=') e = { t: 'bin', op: '-', a: e.a, b: e.b };
+    else if (region !== (e.t === 'relation')) invalid('expression', region ? '需要不等式' : '需要等式或表达式');
+    const bounds = [...range(a.xmin, a.xmax, 'xmin', 'xmax'), ...range(a.ymin, a.ymax, 'ymin', 'ymax')] as [number, number, number, number];
+    return mathResult(st, { op: region ? 'inequality' : 'implicit', expression: e, bounds, resolution: number(a.resolution ?? 100, 'resolution', 12, 220, true), sys: system(st, ref, a.system).id });
+  } }],
+  ['math_tangent', { name: '函数的切线或法线', inputSchema: s.args({ function: s.ref('函数'), at: s.numberOrRef },
+    { system: s.ref('坐标系'), normal: s.bool }), run: (st, a, ref) => {
+    const atX = typeof a.at === 'number' ? { t: 'num' as const, v: real(a.at, 'at') } : { t: 'ref' as const, id: numeric(ref, a.at, 'at') };
+    return mathResult(st, { op: a.normal === true ? 'normal' : 'tangent', source: functionRef(ref, a.function), sys: system(st, ref, a.system).id, atX });
+  } }],
+  ['math_sample', { name: '动态函数值表', inputSchema: s.args({ function: s.ref('函数'), ...rangeFields, count: s.integer }),
+    run: (st, a, ref) => mathResult(st, { op: 'sample', names: ['x', 'f(x)'],
+      expressions: [{ t: 'call', func: functionRef(ref, a.function), a: { t: 'x' } }],
+      range: range(a.lo, a.hi), count: number(a.count, 'count', 2, 5000, true) }) }],
+  ['math_scatter', { name: '动态散点与表中点', inputSchema: s.args({ table: s.ref('表格'), xColumn: s.integer, yColumn: s.integer },
+    { system: s.ref('坐标系'), row: s.integer }), run: (st, a, ref) => {
+    const source = ref(a.table).id, result = st.results.get(source)?.shape;
+    if (result?.k !== 'table' || !result.cols.length) invalid('table', '请选择含数值列的表格');
+    const xColumn = number(a.xColumn, 'xColumn', 0, result.cols.length - 1, true), yColumn = number(a.yColumn, 'yColumn', 0, result.cols.length - 1, true);
+    const row = a.row === undefined ? undefined : number(a.row, 'row', 0, result.rows.length - 1, true);
+    return mathResult(st, { op: 'scatter', source, sys: system(st, ref, a.system).id, xColumn, yColumn, row });
+  } }],
   ['point', { name: '自由点', inputSchema: s.args(s.xy), run: (st, a) => ({ objects: [st.add({ k: 'free', ...xy(a) })] }) }],
   ['points', { name: '批量创建自由点', inputSchema: s.args({ points: s.coordinates }), run: (st, a) => {
     if (!Array.isArray(a.points) || !a.points.length || a.points.length > 20000) invalid('points', '应为 1–20000 个坐标');
@@ -283,11 +340,12 @@ export const tools = new Map<string, ToolInfo>([
     const name = string(a.name, 'name', 80), param = string(a.variable, 'variable', 10);
     const form = (a.form ?? 'y=f(x)') as FuncForm;
     if (!['y=f(x)', 'x=f(y)', 'r=f(t)', 't=f(r)'].includes(form)) invalid('form', '函数形式无效');
-    return defined(st, [st.add({ k: 'func', name, param, form, expr: expression(a, ref, param) }, { label: name, at: textPosition(st, a) })]);
+    return defined(st, [addFunction(st, { k: 'func', name, param, form, expr: expression(a, ref, param) }, { label: name, at: textPosition(st, a) })]);
   } }],
   ['derivative', { name: '函数求导', inputSchema: s.args({ function: s.ref('函数') }, s.xy, s.bothCoordinates), run: (st, a, ref) => {
     const obj = ref(a.function);
-    const expr = obj.def.k === 'func' ? derive(obj.def.expr) : undefined;
+    const source = functionExpression(st.page, obj.id);
+    const expr = source && derive(source, true);
     if (!expr || obj.def.k !== 'func') throw new AgentError('invalid_geometry', '该函数暂时无法求导');
     const name = `${obj.def.name}′`;
     return defined(st, [st.add({ ...obj.def, name, expr, derivativeOf: obj.id }, { label: name, at: textPosition(st, a) })]);
@@ -325,8 +383,9 @@ export const tools = new Map<string, ToolInfo>([
     return defined(st, [st.add({ k: 'plotfix', sys, x: axis === 'x' ? n : 0, y: axis === 'y' ? n : 0 })]);
   } }],
   ['plot', { name: '绘制函数图像', inputSchema: s.args({ function: s.ref('函数') }, { system: s.ref('坐标系'), lo: s.num, hi: s.num, samples: s.integer }), run: (st, a, ref) => {
-    const obj = ref(a.function), sys = system(st, ref, a.system).id;
+    const obj = ref(a.function);
     if (obj.def.k !== 'func' && obj.def.k !== 'picfunc') invalid('function', '应引用函数');
+    const sys = (a.system === undefined ? functionPlotSystem(st) : system(st, ref, a.system)).id;
     const form = obj.def.k === 'func' ? obj.def.form : undefined;
     const domain = form === 'r=f(t)' || form === 't=f(r)' ? undefined : initialPlotDomain(st.results.get(sys)?.shape, st.ctx.view, form === 'x=f(y)');
     const lo = a.lo === undefined ? domain?.lo : real(a.lo, 'lo'), hi = a.hi === undefined ? domain?.hi : real(a.hi, 'hi');

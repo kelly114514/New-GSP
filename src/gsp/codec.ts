@@ -188,6 +188,7 @@ function exprTokens(e: Expr, refIndex: (id: Id) => number, out: number[] = [], p
       return out;
     }
     case 'fn': { const i = (FN_NAMES as readonly string[]).indexOf(e.name); if (i < 0) throw new Unsupported(`函数 ${e.name}`); out.push(0x2000 + i); exprTokens(e.a, refIndex, out, 0); out.push(0x0c); return out; }
+    case 'y': case 'conditional': case 'relation': case 'choice': case 'inverse': case 'slope': throw new Unsupported('扩展表达式');
     case 'call': out.push(0x7000 + refIndex(e.func)); exprTokens(e.a, refIndex, out, 0); out.push(0x0c); return out;   // 自定义函数：0x7000+父对象序号，后接自变量和 )（原版采集：点画板上的函数）
   }
 }
@@ -578,6 +579,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
     }
     case 'mid': hdr = header(1, 1, 11, o, 'point'); parents = [ix(d.seg)]; break;
     case 'inter': {
+      if (d.curve) throw new Unsupported('数值曲线交点');
       const aDef = need(cx.page.objects.find(x => x.id === d.a), '交点缺少父对象').def;
       const bDef = need(cx.page.objects.find(x => x.id === d.b), '交点缺少父对象').def;
       const A = baseGeometryDef(cx.page, aDef), B = baseGeometryDef(cx.page, bDef);
@@ -760,6 +762,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       hdr = header(d.m === 'distance' && cx.results.get(d.refs[1])?.shape?.k === 'line' ? 38 : m[0], m[1], m[2], o, 'plain'); parents = d.refs.map(ix); tail = [[2307, textRec2307(o, objectPrecision(cx, o, unit))], ...valueLabel(o), [2008, new Buf(2).u16(++cx.measureCount).b]]; label = false; break;
     }
     case 'param': {
+      if (d.slider) throw new Unsupported('参数滑块范围');
       const kind = d.unit === 'angle' ? 81 : d.unit === 'distance' ? 80 : 79;
       hdr = header(0, 11, kind, o, 'plain');
       const [l5, l8] = labelRec(d.name, false, true, !!o.toolLabel); const lb = new Uint8Array(l5); new DataView(lb.buffer).setUint16(0, 7, true);
@@ -993,6 +996,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       break;
     }
     case 'locus': {
+      if (d.rangeFraction) throw new Unsupported('轨迹的比例采样区间');
       // 轨迹（真实鼠标采集）：父对象 = [被驱动点, 路径, 驱动点, …驱动点到被驱动点之间依赖链上的对象（含被驱动点）]
       const drv = cx.page.objects.find(x => x.id === d.driver);
       if (!drv || (d.parameter ? drv.def.k !== 'param' || d.path !== undefined : !isPointDef(baseGeometryDef(cx.page, drv.def)))) throw new Unsupported('轨迹驱动对象');
@@ -1056,6 +1060,7 @@ function encodeObject(out: Out, o: Obj, cx: Ctx) {
       tail = [[2306, b.b], ...nameRecs(o)]; label = false; break;
     }
     case 'plot': {
+      if (d.openLo || d.openHi) throw new Unsupported('函数图像的开区间端点');
       hdr = header(72, 6, 58, o, 'line'); parents = [ix(d.func), ix(d.sys)];
       const b = new Buf(40); b.f64(d.lo ?? -15.74).f64(d.hi ?? 15.74).u32(Math.max(2, Math.round(d.samples)));   // 采样数按模型保存，不用默认值猜测来源。
       const fn = cx.page.objects.find(x => x.id === d.func)?.def;
@@ -1134,6 +1139,8 @@ export function encodeGsp(doc: Doc, notes: Set<string> = new Set()): Uint8Array 
 
 function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false, toolGivens?: ReadonlySet<Id>): Uint8Array {
   doc = bitmapImagesForGsp(doc);
+  if (doc.pages.some(page => page.objects.some(o => o.group))) throw new Unsupported('对象分组');
+  if (doc.tools?.some(t => t.native)) throw new Unsupported('含扩展构造的自定义工具');
   const tools = (doc.tools ?? []).map(t => t.legacy ? upgradeLegacyTool(t) : t);
   const out = new Out();
   out.chunks.push(enc.encode('GSP4'));
@@ -1159,6 +1166,7 @@ function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false,
     images.set(object, index);
   }
   out.rec(900, sig.b); out.rec(902, compat('file')); out.rec(1006); for (const r of resources) out.rec(1300, r); out.rec(1007); out.rec(903);
+  const firstPageAngleUnit = doc.pages[0] && pageDisplay(doc, doc.pages[0]).angleUnit;
   for (const [pageIndex, page] of doc.pages.entries()) {
     const fonts = page.objects.flatMap(o => o.def.k === 'text'
       ? [o.def.font.name, ...(o.def.runs?.map(r => r.font.name) ?? []), ...(o.def.math && o.def.mathText === o.def.text ? richFonts(o.def.math) : [])]
@@ -1194,7 +1202,8 @@ function encodeGspBytes(doc: Doc, notes: Set<string>, legacyFontRecords = false,
     const ph = new Buf(36); ph.o = 4; ph.i16(Math.round(page.scroll?.x ?? 0)).i16(Math.round(page.scroll?.y ?? 0)); ph.o = 8; ph.u16(0xea1b).u16(pageAutoSnap(page) ? 1 : 0); ph.o = 16; ph.u16(1).u16(1); ph.o = 24; ph.u32(page.objects.length); out.rec(1000, ph.b);
     // 页设置 10005：数学标签用斜体（原版改写实验确认）。其余 10002..10007 含义未知，不写。
     if (page === doc.pages[0] || page.display?.mathItalic !== undefined) out.rec(10005, new Buf(2).u16(display.mathItalic ? 1 : 0).b);
-    if (page === doc.pages[0] || page.display?.angleUnit !== undefined) {
+    // 无角度记录的页面按第一页的单位读取，异于第一页的继承值也需要明确写出。
+    if (pageIndex === 0 || page.display?.angleUnit !== undefined || display.angleUnit !== firstPageAngleUnit) {
       const unit = display.angleUnit;
       out.rec(10042, new Buf(2).u16(unit === 'rad' ? 0 : unit === 'dir' ? 2 : 1).b);
     }
@@ -2018,6 +2027,15 @@ export function readTools(bytes: Uint8Array): EmbeddedTool[] {
 
 /** 解析一个工具的对象：返回只有这个工具的“页”。对象 ID 就是工具内的 1 起序号；每个对象的 `src` 记着原始方法/大类/类型。 */
 export function decodeToolBody(t: EmbeddedTool): { page: Page; unknown: string[] } {
+  if (t.native) {
+    const page = decodeDocumentJson(t.data).pages[0];
+    for (const id of t.prereq) {
+      const o = byId(page, id), slot = o && toolGivenSlot(o.def);
+      if (!o || !slot) throw new Error('自定义工具缺少有效前提');
+      o.src = { m: 0, c: slot.cat, k: slot.kind };
+    }
+    return { page, unknown: page.objects.flatMap(o => o.def.k === 'unknown' ? [o.def.note] : []) };
+  }
   const rd = readRecords(cat([enc.encode('GSP4'), b64ToBytes(t.data)]));
   if (!rd.complete || rd.records[0]?.tag !== 1002 || rd.records.at(-1)?.tag !== 1003) throw new Error('自定义工具记录不完整');
   const body = rd.records.filter(r => r.tag !== 1002 && r.tag !== 1003 && r.tag !== 1100);
@@ -2158,9 +2176,18 @@ function encodeToolGiven(out: Out, o: Obj, cx: Ctx) {
 }
 
 /** 写入工具对象，前提在 1204 中按点选顺序引用。 */
-export function encodeToolBody(objects: Obj[], name: string, prereq: number[], comment?: string): EmbeddedTool {
+export function encodeToolBody(objects: Obj[], name: string, prereq: number[], comment?: string, allowNative = false): EmbeddedTool {
   const page: Page = { ...emptyPage(), objects: objects.map(o => JSON.parse(JSON.stringify(o)) as Obj), nextId: objects.length + 1 };
-  const bytes = encodeGspBytes({ ...newDoc('工具'), pages: [page] }, new Set(), false, new Set(prereq));
+  const doc = { ...newDoc('工具'), pages: [page] };
+  let bytes: Uint8Array;
+  try { bytes = encodeGspBytes(doc, new Set(), false, new Set(prereq)); }
+  catch (e) {
+    if (!allowNative || !(e instanceof Unsupported) || !prereq.every(id => {
+      const o = byId(page, id);
+      return o && toolGivenSlot(o.def);
+    })) throw e;
+    return { name, comment, prereq: [...prereq], data: JSON.stringify(doc), native: true };
+  }
   const recs = readRecords(bytes).records;
   const from = recs.findIndex(r => r.tag === 1000), to = recs.findIndex(r => r.tag === 1001);
   const body = recs.slice(from + 1, to).filter(r => r.tag === 1201 || r.tag === 1203 || (r.tag >= 2000 && r.tag < 2399));

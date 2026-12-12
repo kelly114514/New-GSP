@@ -589,6 +589,10 @@ try {
     const reopened = await desktopWindow();
     await reopened.getByRole('button', { name: 'Agent 控制已关闭' }).waitFor();
     assert.equal(command(['instances']).items.length, 0);
+    // 强制退出的测试实例可能留下定时恢复快照。这里只处理本次临时课件。
+    const recovery = reopened.getByRole('dialog').filter({ hasText: '上次新版没有正常关闭' });
+    await recovery.waitFor({ state: 'visible', timeout: 1500 }).catch(() => undefined);
+    if (await recovery.isVisible()) await recovery.getByRole('button', { name: '取消', exact: true }).click();
     await reopened.getByRole('button', { name: 'Agent 控制已关闭' }).click();
     await reopened.getByRole('button', { name: 'Agent 控制已开启' }).waitFor();
     assert.notEqual(command(['instances']).items[0].instance, instance);

@@ -358,7 +358,47 @@ test('参数计算与函数图像：新建函数 x^2 并绘制', async ({ page }
   expect(kinds).toContain('sys');
   const n = await page.evaluate(() => window.__app.active.store.results.get(window.__app.active.store.page.objects.find((o: any) => o.def.k === 'plot').id).shape.paths[0].length);
   expect(n).toBeGreaterThan(100);
+  await page.keyboard.press('Control+f');
+  await page.locator('.dlg input.expr').fill('sin(x)');
+  await page.locator('.dlg button.primary').click();
+  expect(await page.evaluate(() => {
+    const st = window.__app.active.store;
+    return { unit: st.ctx.angleUnit, piX: Boolean(st.coordinateSystem.def.piX) };
+  })).toEqual({ unit: 'deg', piX: false });
 });
+
+for (const shortcut of ['Control+g', 'Control+f']) {
+  test(`${shortcut} 建立首个三角函数并绘制 π 分数刻度`, async ({ page }) => {
+    await page.keyboard.press(shortcut);
+    await page.locator('.dlg input.expr').fill('2*sin(x)+cos(2*x)');
+    await page.locator('.dlg button.primary').click();
+    if (shortcut === 'Control+f') {
+      expect(await page.evaluate(() => {
+        const st = window.__app.active.store;
+        return { unit: st.ctx.angleUnit, hasAxis: Boolean(st.coordinateSystem) };
+      })).toEqual({ unit: 'rad', hasAxis: false });
+      await page.keyboard.press('Control+g');
+    }
+    const drawn = await page.evaluate(() => {
+      const v = window.__app.active, st = v.store, sys = st.coordinateSystem;
+      const { origin, ux } = st.results.get(sys.id).shape;
+      const ctx: CanvasRenderingContext2D = v.canvas.getContext('2d');
+      const fillText = ctx.fillText;
+      const labels: { text: string; x: number; y: number }[] = [];
+      ctx.fillText = (text, x, y, maxWidth) => {
+        labels.push({ text, x, y });
+        fillText.call(ctx, text, x, y, maxWidth);
+      };
+      try { v.paint(); } finally { ctx.fillText = fillText; }
+      const labelAt = (value: number) => labels.filter(p => Math.abs(p.x - origin.x - ux.x * value) < 0.5 &&
+        (p.y === origin.y + 5 || p.y === origin.y + 18)).map(p => p.text);
+      return { unit: st.ctx.angleUnit, piX: sys.def.piX, quarter: labelAt(Math.PI / 4), half: labelAt(Math.PI / 2) };
+    });
+    expect(drawn).toEqual({ unit: 'rad', piX: true, quarter: ['π', '4'], half: ['π', '2'] });
+    await page.keyboard.press('Control+z');
+    expect(await page.evaluate(() => window.__app.active.store.ctx.angleUnit)).toBe(shortcut === 'Control+f' ? 'rad' : 'deg');
+  });
+}
 
 test('工具长按弹出条：直尺组按住弹出，移到第 3 格松开选中射线', async ({ page }) => {
   await tool(page, 'point').click();

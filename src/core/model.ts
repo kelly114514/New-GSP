@@ -1,5 +1,6 @@
 /** 文档模型：文档 → 页 → 对象。对象用稳定的内部 ID 互相引用，文件中的序号由编解码层映射。 */
 import type { Pt } from './geom';
+import { mathClass, mathParents, type MathDef } from './math';
 import type { Expr } from './expr';
 
 export type Id = number;
@@ -27,11 +28,12 @@ export interface Style {
 
 /** 对象定义；每个 k 对应一种构造或度量，字段全是父对象 ID 或标量参数。 */
 export type Def =
+  | { k: 'math'; math: MathDef }
   // 点
   | { k: 'free'; x: number; y: number }
   | { k: 'onpath'; path: Id; t: number; abs?: boolean; edge?: number }   // edge 存在时 t 是该边的比例。abs 表示线上的页面像素。
   | { k: 'mid'; seg: Id }
-  | { k: 'inter'; a: Id; b: Id; branch: number; alternate?: true } // 原版工具的线圆、圆圆求交在首选分支无定义时尝试另一支
+  | { k: 'inter'; a: Id; b: Id; branch: number; alternate?: true; curve?: true } // 原版工具的线圆、圆圆求交在首选分支无定义时尝试另一支
   | { k: 'translate'; src: Id; by: TranslateBy }
   | { k: 'rotate'; src: Id; center: Id; angle: AngleBy }
   | { k: 'dilate'; src: Id; center: Id; ratio: RatioBy }
@@ -61,14 +63,14 @@ export type Def =
   | { k: 'circle-int'; circle: Id }
   | { k: 'arc-int'; arc: Id; mode: 'sector' | 'segment' }
   // 轨迹与函数图像
-  | { k: 'locus'; driver: Id; out: Id; samples: number; path?: Id; pathRange?: [number, number]; colored?: true; parameter?: { range: [number, number]; shapes?: true } }
-  | { k: 'plot'; func: Id; sys: Id; lo?: number; hi?: number; samples: number; flags?: number; endpointMark?: number }
+  | { k: 'locus'; driver: Id; out: Id; samples: number; path?: Id; pathRange?: [number, number]; rangeFraction?: true; colored?: true; parameter?: { range: [number, number]; shapes?: true } }
+  | { k: 'plot'; func: Id; sys: Id; lo?: number; hi?: number; samples: number; flags?: number; endpointMark?: number; openLo?: true; openHi?: true }
   // 参数曲线：点 (f(t), g(t))（polar 时是 (r, α)，α 无单位时按弧度），t 在 lo..hi 取样
   | { k: 'pcurve'; fx: Id; fy: Id; sys: Id; lo: number; hi: number; polar: boolean; samples: number }
   // 度量
   | { k: 'measure'; m: MeasureKind; refs: Id[] }
   // 数据
-  | { k: 'param'; name: string; value: number; unit: UnitKind; showEdit: boolean }
+  | { k: 'param'; name: string; value: number; unit: UnitKind; showEdit: boolean; slider?: [number, number] }
   | { k: 'calc'; expr: Expr; unit: UnitKind }
   // 绘图函数（图片函数）：手绘的一笔在坐标系里的 y(x)（原版采集 probe_pic：方法 122）
   | { k: 'picfunc'; stroke: Id; sys: Id; profile?: Pt[][]; height?: true; heightRaster?: string }
@@ -138,6 +140,7 @@ export interface Obj {
   style: Style;
   hidden: boolean;
   label?: string;
+  group?: string;
   labelShown: boolean;
   /** 创建工具时保留该对象的标签；新版规则，原版对应位尚待确认。 */
   toolLabel?: boolean;
@@ -234,7 +237,7 @@ export function pageDisplay(doc: Doc, page: Page, fallback: DisplayPrefs = DEFAU
 }
 
 /** 文档内嵌的自定义工具：文件里的 1002…1003 记录原样保存（base64），要用时再解析；序号都是工具内部的 1 起序号。 */
-export interface EmbeddedTool { name: string; prereq: number[]; comment?: string; data: string; legacy?: true }
+export interface EmbeddedTool { name: string; prereq: number[]; comment?: string; data: string; legacy?: true; native?: true }
 
 export interface Doc {
   pages: Page[];
@@ -299,6 +302,7 @@ export function byId(p: Page, id: Id): Obj | undefined {
 /** 一个定义直接依赖的对象 ID（顺序与文件中父对象顺序一致）。 */
 export function parentsOf(d: Def): Id[] {
   switch (d.k) {
+    case 'math': return mathParents(d.math);
     case 'free': case 'param': case 'text': case 'button': case 'stroke': case 'unknown': return d.k === 'text' ? (d.anchor ? [d.anchor, ...(d.refs ?? [])] : d.refs ?? []) : d.k === 'button' ? buttonRefs(d.action) : [];
     case 'image': {
       const placement = d.placement;
@@ -446,11 +450,11 @@ export function baseGeometryDef(page: Page, def: Def): Def {
   return def;
 }
 
-export const isPointDef = (d: Def) => ['free', 'onpath', 'mid', 'inter', 'translate', 'rotate', 'dilate', 'reflect', 'plotxy', 'plotfix', 'axispt', 'axis-unit', 'pointval', 'combine', 'iterpt', 'custom-point'].includes(d.k);
-export const isStraightDef = (d: Def) => ['seg', 'ray', 'line', 'parallel', 'perp', 'bisect', 'axis-line'].includes(d.k);
+export const isPointDef = (d: Def) => (d.k === 'math' && mathClass(d.math) === 'point') || ['free', 'onpath', 'mid', 'inter', 'translate', 'rotate', 'dilate', 'reflect', 'plotxy', 'plotfix', 'axispt', 'axis-unit', 'pointval', 'combine', 'iterpt', 'custom-point'].includes(d.k);
+export const isStraightDef = (d: Def) => (d.k === 'math' && mathClass(d.math) === 'straight') || ['seg', 'ray', 'line', 'parallel', 'perp', 'bisect', 'axis-line'].includes(d.k);
 export const isCircleDef = (d: Def) => d.k === 'circle' || d.k === 'circle-seg';
 export const isArcDef = (d: Def) => d.k === 'arc-circle' || d.k === 'arc3' || d.k === 'arc-center';
-export const isInteriorDef = (d: Def) => d.k === 'poly' || d.k === 'circle-int' || d.k === 'arc-int';
-export const isPathDef = (d: Def) => isStraightDef(d) || isCircleDef(d) || isArcDef(d) || isInteriorDef(d) || d.k === 'locus' || d.k === 'plot' || d.k === 'pcurve';
-export const isMeasureDef = (d: Def) => d.k === 'measure' || d.k === 'param' || d.k === 'calc';
+export const isInteriorDef = (d: Def) => d.k === 'math' && mathClass(d.math) === 'interior' || d.k === 'poly' || d.k === 'circle-int' || d.k === 'arc-int';
+export const isPathDef = (d: Def) => isStraightDef(d) || isCircleDef(d) || isArcDef(d) || isInteriorDef(d) || d.k === 'math' && mathClass(d.math) === 'plot' || d.k === 'locus' || d.k === 'plot' || d.k === 'pcurve';
+export const isMeasureDef = (d: Def) => d.k === 'math' && mathClass(d.math) === 'measure' || d.k === 'measure' || d.k === 'param' || d.k === 'calc';
 export const isGeometryDef = (d: Def) => isPointDef(d) || isPathDef(d);

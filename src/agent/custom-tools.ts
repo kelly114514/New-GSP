@@ -73,7 +73,7 @@ export class CustomTools {
     const comment = params.comment === undefined ? undefined : string(params.comment, 'comment', 2000);
     const body = createToolObjects(store.page, params.objects.map(value => resolve(value).id));
     if ('error' in body) throw new AgentError('invalid_geometry', body.error);
-    (store.doc.tools ??= []).push(encodeToolBody(body.objects, name, body.prereq, comment));
+    (store.doc.tools ??= []).push(encodeToolBody(body.objects, name, body.prereq, comment, true));
     return { objects: [], affected: 1 };
   }
 }

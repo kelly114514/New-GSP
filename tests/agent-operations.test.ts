@@ -138,3 +138,14 @@ describe('Agent 几何命令', () => {
     expect(() => run('circle_by_radius', { center: 'A', radius: 'AB', segment: 'AB' })).toThrow('一个半径');
   });
 });
+
+it('Agent 函数分析与动态数据共用画板求值器', () => {
+  const { store, run } = geometry();
+  run('function', { name: 'f', variable: 'x', expression: 'x^2' }, 'f');
+  const result = run('math_analyze', { method: 'integral', function: 'f', lo: 0, hi: 2 });
+  expect(store.results.get(result.id)?.shape).toMatchObject({ k: 'num', q: { v: expect.closeTo(8 / 3, 10) } });
+  run('math_sample', { function: 'f', lo: -1, hi: 1, count: 5 }, 'values');
+  const scatter = run('math_scatter', { table: 'values', xColumn: 0, yColumn: 1 });
+  const shape = store.results.get(scatter.id)?.shape;
+  expect(shape?.k === 'multi' && shape.items.length).toBe(5);
+});

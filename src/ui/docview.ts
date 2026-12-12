@@ -1,3 +1,5 @@
+import { constructCurveIntersection, isCurvePair } from '../core/construct';
+import { findCurveIntersections } from '../core/engine';
 /** 单个文档窗口：画布、选择、工具交互。几何运算全部在 core 里，这里只做输入到命令的翻译。 */
 import { classOf, constructLines, constructInterior, constructPointOnPath, dragSysUnit, marksUsable, movableRoots, type Marks, type ObjClass } from '../core/construct';
 import * as G from '../core/geom';
@@ -353,8 +355,10 @@ export class DocView {
     const activePick = this.dialogPick?.pick.active;
     const activeId = activePick?.();
     const selection = activePick ? new Set(activeId === undefined ? [] : [activeId]) : new Set(this.sel);
+    const pressedButton = this.drag.mode === 'object' && !this.drag.moved ? this.drag.down?.id : undefined;
     this.labelHit.clear();
     drawPage(ctx, page, this.store.results, { selection, highlight: hl, hideHidden: true, skip: this.textEdit ? new Set([this.textEdit.id]) : undefined, labelHit: this.labelHit,
+      pressedButton, runningButtons: this.app.anim.runningButtons(this),
       parameterEdit: edit && { id: edit.id, text: edit.input.value }, pickLinks: this.dialogPick?.pick.links, view: this.viewRect() });
     if (edit) this.positionParameterEditor();
     this.paintTrace();
@@ -790,16 +794,17 @@ export class DocView {
     const embedded = this.hitEmbeddedText(p);
     const hits = embedded !== undefined ? [embedded] : hitAll(st.page, st.results, p, this.power);
     if (hits.length) {
-      const id = hits[0], was = this.sel.includes(id);
+      const id = hits[0], was = this.sel.includes(id), object = st.get(id)!;
       // 点与点以外的路径相交处：当场产生交点
-      if (!st.protectedReason && classOf(st.get(id)!, st.page) !== 'point') {
+      if (!st.protectedReason && classOf(object, st.page) !== 'point') {
         const created = this.intersectionAt(p, hits.filter(i => classOf(st.get(i)!, st.page) !== 'point' && st.results.get(i)?.shape?.k !== 'poly'));
         if (created !== undefined) { this.setSel([...this.sel, created]); this.drag = { ...this.drag, mode: 'none' }; return; }
       }
       this.drag.mode = 'object'; this.drag.down = { id, wasSelected: was };
       if (!was) this.setSel([...this.sel, id]);
+      else if (object.def.k === 'button') this.invalidate();
       this.drag.base = new Map(); this.drag.basePathPoints = new Map();
-      const cls = classOf(st.get(id)!, st.page);
+      const cls = classOf(object, st.page);
       if (!st.protectedReason && (this.tool === 'rotate' || this.tool === 'scale') && !(cls !== 'image' && BOXY.has(cls))) this.beginTransform(p);
       return;
     }
@@ -813,6 +818,20 @@ export class DocView {
     const st = this.store;
     for (let i = 0; i < paths.length; i++) for (let j = i + 1; j < paths.length; j++) {
       const a = paths[i], b = paths[j];
+      if (isCurvePair(st, a, b)) {
+        const points = findCurveIntersections(st.page, st.results, a, b, st.ctx.angleUnit);
+        let branch = -1, closest = 12;
+        for (const [index, point] of points.entries()) {
+          const distance = G.dist(point, p);
+          if (distance <= closest) { branch = index; closest = distance; }
+        }
+        if (branch >= 0) {
+          let made: Id | undefined;
+          st.run('构造交点', () => { made = constructCurveIntersection(st, a, b, branch).id; });
+          return made;
+        }
+        continue;
+      }
       for (let branch = 0; branch < 2; branch++) {
         const trial = { k: 'inter' as const, a, b, branch };
         let found: Id | undefined;

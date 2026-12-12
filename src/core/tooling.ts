@@ -7,6 +7,7 @@
  */
 import { descendants, isMeasureDef, isPointDef, isStraightDef, parentsOf, pageDisplay, TEXT_REF, type Def, type EmbeddedTool, type Id, type Obj, type Page } from './model';
 import { evaluateExpression, pathPointAt, pathUsesPixelDistance, polygonEdgeAt, type EvalCtx, type Results, type Shape } from './engine';
+import { mathClass } from './math';
 import { remapDef } from './remap';
 import { labelFor, type Store } from './store';
 import { dist, TAU, type Pt, type Straight } from './geom';
@@ -49,7 +50,8 @@ export function toolGivenSlot(def: Def): { cat: 1 | 11; kind: number } | undefin
   if (['circle', 'circle-seg', 'arc-circle', 'arc3', 'arc-center'].includes(def.k)) return { cat: 1, kind: 8 };
   if (def.k === 'sys') return { cat: 1, kind: 39 };
   if (def.k === 'poly') return { cat: 1, kind: 15 };
-  if (def.k === 'plot' || def.k === 'locus' || def.k === 'pcurve') return { cat: 1, kind: 85 };
+  if (def.k === 'plot' || def.k === 'locus' || def.k === 'pcurve' || def.k === 'math' && mathClass(def.math) === 'plot') return { cat: 1, kind: 85 };
+  if (def.k === 'math' && mathClass(def.math) === 'measure') return { cat: 11, kind: 51 };
   if (def.k === 'iterimg') return { cat: 1, kind: 65 };
   if (def.k === 'func' || def.k === 'picfunc') return { cat: 11, kind: 57 };
   if (def.k === 'param' || def.k === 'calc') {
@@ -99,7 +101,7 @@ export function acceptsInput(kind: InputKind, o: Obj, results?: Results, unit?: 
   if (kind === 'polygon') return s?.k === 'poly';
   if (kind === 'axis') return s?.k === 'line'; // 进一步由 toolInputFromHits / applyTool 核对坐标系成员
   if (kind === 'iteration-image') return o.def.k === 'iterimg';
-  if (kind === 'plot-path') return o.def.k === 'plot' || o.def.k === 'locus' || o.def.k === 'pcurve';
+  if (kind === 'plot-path') return s?.k === 'paths' || o.def.k === 'plot' || o.def.k === 'locus' || o.def.k === 'pcurve';
   if (kind === 'text') return o.def.k === 'text' || isMeasureDef(o.def) || o.def.k === 'func' || o.def.k === 'picfunc';
   if (!isMeasureDef(o.def) || o.def.k === 'measure' && (o.def.m === 'coords' || o.def.m === 'equation')) return false;
   return unit === undefined || s?.k === 'num' && s.q.u === unit;

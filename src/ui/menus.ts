@@ -2,7 +2,7 @@
 import menuSpec from '../menu-spec.json';
 import { SHORTCUTS } from '../shortcuts';
 import type { App } from '../app';
-import { analyse, queryCommand, commands, CMD_CUSTOM, type Ctx } from '../commands';
+import { analyse, queryCommand, commands, CMD_CUSTOM, CMD_ANALYSIS, CMD_GEOMETRY, CMD_MATH, CMD_PROCESS, CMD_SLIDER, type Ctx } from '../commands';
 import { classOf } from '../core/construct';
 import { typeName } from './render';
 import type { DocView } from './docview';
@@ -127,6 +127,10 @@ export function buildMenus(app: App, onlyRefresh = false) {
   };
   for (const m of menuSpec as { name: string; items: Item[] }[]) {
     const items = m.items.slice();
+    if (m.name === '绘图') items.push({ separator: true }, { id: CMD_MATH, name: '二维数学…' });
+    if (m.name === '数据') items.push({ separator: true }, { id: CMD_ANALYSIS, name: '函数分析…' }, { id: CMD_SLIDER, name: '参数滑块…' });
+    if (m.name === '构造') items.push({ separator: true }, { id: CMD_GEOMETRY, name: '常用几何构造…' });
+    if (m.name === '编辑') items.push({ separator: true }, { id: CMD_PROCESS, name: '对象与构造过程…' });
     if (m.name === '变换') {   // 本页的自定义变换排在菜单底部
       const tf = app.active?.store.page.transforms ?? [], at = items.findIndex(i => i.id === 36951);
       if (tf.length && at >= 0) items.splice(at + 1, 0, { separator: true }, ...tf.slice(0, 32).map((t, k) => ({ id: CMD_CUSTOM + k, name: t.name })));

@@ -1,15 +1,16 @@
 /** 构造与变换：把选择转成新对象。所有函数须在 store.run 事务内调用。 */
-import { isCirc, isLine, isPt, pathPointAt, pathUsesPixelDistance, polygonEdgeAt, projectOnPath, viewParamRange, type Shape } from './engine';
+import { findCurveIntersections, isCirc, isLine, isPt, pathPointAt, pathUsesPixelDistance, polygonEdgeAt, projectOnPath, viewParamRange, type Shape } from './engine';
 import * as G from './geom';
 import type { Pt } from './geom';
-import { CM } from './expr';
+import { CM, usesTrigInput } from './expr';
 import { remapDef } from './remap';
 import { baseGeometryDef, byId, isArcDef, isCircleDef, isInteriorDef, isMeasureDef, isPathDef, isPointDef, isStraightDef, parentsOf, ancestors, descendants, type AngleBy, type Def, type Id, type Obj, type Page, type RatioBy, type TranslateBy } from './model';
 import { imagePixelSize } from './image';
 import { defaultWarpSamples } from './warp';
+import { mathClass } from './math';
 import type { Store } from './store';
 
-export type ObjClass = 'point' | 'straight' | 'circle' | 'arc' | 'interior' | 'locus' | 'plot' | 'measure' | 'table' | 'sys' | 'text' | 'button' | 'image' | 'stroke' | 'func' | 'unknown';
+export type ObjClass = 'point' | 'straight' | 'circle' | 'arc' | 'interior' | 'locus' | 'plot' | 'measure' | 'table' | 'sys' | 'text' | 'button' | 'image' | 'stroke' | 'func' | 'point-set' | 'unknown';
 
 export function isCircleRadius(st: Store, object: Obj): boolean {
   if (object.def.k === 'seg') return true;
@@ -20,6 +21,7 @@ export function isCircleRadius(st: Store, object: Obj): boolean {
 
 export function classOf(o: Obj, page?: Page): ObjClass {
   const d = page ? baseGeometryDef(page, o.def) : o.def;
+  if (d.k === 'math') return mathClass(d.math);
   if (isPointDef(d)) return 'point';
   if (isStraightDef(d)) return 'straight';
   if (isCircleDef(d)) return 'circle';
@@ -113,7 +115,22 @@ function pointsOnDefiningPath(def: Def | undefined): Id[] {
 }
 
 /** 两个路径当前所有交点（按分支顺序），含可直接复用的共用点。 */
+export function isCurvePair(st: Store, a: Id, b: Id): boolean {
+  const ka = shape(st, a)?.k, kb = shape(st, b)?.k;
+  const accepted = ['paths', 'line', 'circle', 'arc', 'poly'];
+  return a !== b && (ka === 'paths' || kb === 'paths') && !!ka && !!kb && accepted.includes(ka) && accepted.includes(kb);
+}
+
+export function constructCurveIntersection(st: Store, a: Id, b: Id, branch: number): Obj {
+  const current = st.page.objects.find(o => o.def.k === 'inter' && o.def.curve && o.def.a === a && o.def.b === b && o.def.branch === branch);
+  return current ?? st.add({ k: 'inter', a, b, branch, curve: true });
+}
+
 export function constructIntersections(st: Store, a: Id, b: Id): Obj[] {
+  if (isCurvePair(st, a, b)) {
+    const hits = findCurveIntersections(st.page, st.results, a, b, st.ctx.angleUnit);
+    return hits.map((_, branch) => constructCurveIntersection(st, a, b, branch));
+  }
   const secondPoints = pointsOnDefiningPath(st.get(b)?.def);
   const shared = pointsOnDefiningPath(st.get(a)?.def).filter(id => secondPoints.includes(id));
   const unique = isLine(shape(st, a)) && isLine(shape(st, b));
@@ -150,6 +167,7 @@ export function constructIntersections(st: Store, a: Id, b: Id): Obj[] {
 }
 
 export function intersectionCount(st: Store, a: Id, b: Id): number {
+  if (isCurvePair(st, a, b)) return findCurveIntersections(st.page, st.results, a, b, st.ctx.angleUnit).length;
   const sa = shape(st, a), sb = shape(st, b);
   if (!sa || !sb) return 0;
   const asS = (s: Shape) => (isLine(s) ? s.s : undefined), asC = (s: Shape): G.Circ | undefined => (isCirc(s) ? s.c : s.k === 'arc' ? { c: s.c, r: s.r } : undefined);
@@ -274,7 +292,7 @@ export function transformObjects(st: Store, ids: Id[], mk: (src: Id) => Def | Id
     const o = byId(st.page, id); if (!o) return undefined;
     const d = o.def;
     let nd: Def | undefined;
-    if (isPicture(st.page, id)) return imgPoint(id);
+    if (isPicture(st.page, id) || builtIn && shape(st, id)?.k === 'paths') return imgPoint(id);
     if (builtIn && (d.k === 'arc-center' || d.k === 'arc-int' || d.k === 'bisect' || d.k === 'parallel' || d.k === 'perp')) return imgPoint(id);
     if (isPointDef(d)) return imgPoint(id);
     if (d.k === 'seg' || d.k === 'ray' || d.k === 'line') nd = { k: d.k, a: imgPoint(d.a), b: imgPoint(d.b) };
@@ -354,8 +372,46 @@ export function reflectBy(st: Store, ids: Id[], mirror: Id) { return transformOb
 /** 页面上第一个坐标系；没有则返回 undefined。 */
 export function findSys(st: Store): Obj | undefined { return st.coordinateSystem; }
 
+function firstFunction(st: Store): Obj | undefined {
+  return st.page.objects.find(o => o.def.k === 'func' || o.def.k === 'picfunc');
+}
+
+function usesTrigXAxis(def: Def | undefined): boolean {
+  return def?.k === 'func' && (def.form ?? 'y=f(x)') === 'y=f(x)' && usesTrigInput(def.expr);
+}
+
+function setPiXAxis(st: Store, sys: Obj) {
+  const def = sys.def;
+  if (def.k !== 'sys' || def.grid === 'tri' || (def.piX && def.grid !== 'rect')) return;
+  const axis = st.get(def.axisX);
+  if (axis?.def.k === 'axis-line') st.update(axis.id, { ...axis.def, pi: true }, false);
+  // 原版格式把矩形网格和横轴 π 的组合读作三角坐标轴。
+  st.update(sys.id, def.grid === 'rect' ? { ...def, grid: 'tri', piX: undefined } : { ...def, piX: true });
+}
+
+/** 首个三角函数设定本页角度单位及已有横轴，和建函数一起撤消。 */
+export function addFunction(st: Store, definition: Extract<Def, { k: 'func' }>, attributes: Partial<Obj>): Obj {
+  if (!firstFunction(st) && usesTrigXAxis(definition)) {
+    st.page.display = { ...st.page.display, angleUnit: 'rad' };
+    const sys = findSys(st);
+    if (sys) setPiXAxis(st, sys);
+  }
+  return st.add(definition, attributes);
+}
+
+/** 新建三角函数坐标系时，初始尺度给 π/4 标签留出空间。 */
+export function functionPlotSystem(st: Store): Obj {
+  const existing = findSys(st);
+  const piX = st.ctx.angleUnit === 'rad' && usesTrigXAxis(firstFunction(st)?.def);
+  if (existing) {
+    if (piX) setPiXAxis(st, existing);
+    return existing;
+  }
+  return createSystem(st, undefined, piX ? { unitCm: 3, piX: true } : undefined);
+}
+
 /** 建立默认坐标系（原点 + 两个单位点 + 两条轴），位置取页面中心附近。 */
-export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; unit?: Id; unitY?: Id } = {}): Obj {
+export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; unit?: Id; unitY?: Id; unitCm?: number; piX?: true } = {}): Obj {
   const v = st.ctx.view ?? { x0: 0, y0: 0, x1: 800, y1: 600 };
   const o = origin ?? { x: Math.round((v.x0 + v.x1) / 2 / 8) * 8, y: Math.round((v.y0 + v.y1) / 2 / 8) * 8 };
   const org = (options.originId !== undefined ? st.get(options.originId) : undefined) ?? st.add({ k: 'free', x: o.x, y: o.y }, { style: { color: '#ff0000', pointSize: 2, width: 2, dash: 'solid' } });
@@ -372,12 +428,13 @@ export function createSystem(st: Store, origin?: Pt, options: { originId?: Id; u
     const ay = st.add({ k: 'line', a: org.id, b: uy.id }, { style: axisStyle });
     return st.add({ k: 'sys', origin: org.id, unitX: options.unit, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false }, { style: sysStyle });
   }
-  const ux = st.add({ k: 'translate', src: org.id, by: { mode: 'rect', dx: 1, dy: 0 } });
+  const unitCm = options.unitCm ?? 1;
+  const ux = st.add({ k: 'translate', src: org.id, by: { mode: 'rect', dx: unitCm, dy: 0 } });
   const ax = st.add({ k: 'line', a: org.id, b: ux.id }, { style: axisStyle });
-  const uy = st.add({ k: 'translate', src: org.id, by: { mode: 'rect', dx: 0, dy: 1 } });
+  const uy = st.add({ k: 'translate', src: org.id, by: { mode: 'rect', dx: 0, dy: unitCm } });
   uy.hidden = true;   // 方形网格：x、y 同一尺度，只露出原点和横轴单位点；矩形网格再露出纵轴单位点（见 setGridStyle）
   const ay = st.add({ k: 'line', a: org.id, b: uy.id }, { style: axisStyle });
-  return st.add({ k: 'sys', origin: org.id, unitX: ux.id, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false }, { style: sysStyle });
+  return st.add({ k: 'sys', origin: org.id, unitX: ux.id, unitY: uy.id, axisX: ax.id, axisY: ay.id, grid: 'square', showGrid: true, snap: false, ...(options.piX ? { piX: true } : {}) }, { style: sysStyle });
 }
 
 /** 切换网格样式：矩形和三角网格的两个方向各有单位点；方形和极坐标只有一个尺度，纵向单位跟随横向。 */

@@ -15,8 +15,8 @@ const ANIMATION_PX_PER_SEC = { slow: 35, medium: 105, fast: 175, high: 600 };
 type AnimateButton = Extract<ButtonAction, { type: 'animate' }>;
 type ParamRun = NonNullable<ReturnType<typeof parameterAnimation>> & { initial: number; elapsed: number; distance: number };
 interface PathOnceRun { initialT: number; traveled: number }
-interface Run { key: number; view: DocView; page: Page; id: Id; dir: Direction; rate: number; factor: number; sign: 1 | -1; v?: { x: number; y: number }; param?: ParamRun; pathOnce?: PathOnceRun }
-interface Move { view: DocView; page: Page; id: Id; from: G.Pt; to: G.Pt; elapsed: number; dur: number; group?: object; follow?: { id: Id; speed: Speed }; t?: [number, number]; value?: [number, number]; sys?: Id }
+interface Run { key: number; view: DocView; page: Page; id: Id; buttonId?: Id; dir: Direction; rate: number; factor: number; sign: 1 | -1; v?: { x: number; y: number }; param?: ParamRun; pathOnce?: PathOnceRun }
+interface Move { view: DocView; page: Page; id: Id; buttonId?: Id; from: G.Pt; to: G.Pt; elapsed: number; dur: number; group?: object; follow?: { id: Id; speed: Speed }; t?: [number, number]; value?: [number, number]; sys?: Id }
 export interface AnimatorRuntime { now(): number; random(): number; requestFrame(cb: FrameRequestCallback): number; cancelFrame(id: number): void }
 const DEFAULT_RUNTIME: AnimatorRuntime = {
   now: () => performance.now(), random: () => Math.random(),
@@ -80,6 +80,28 @@ export class Animator {
   }
   private isAnimating(view: DocView, id: Id) { return this.runs.some(r => r.view === view && r.page === view.store.page && r.id === id); }
 
+  /** 只标出启动了当前页动作的按钮。同一目标也可以由菜单或另一个按钮启动。 */
+  runningButtons(view: DocView): ReadonlySet<Id> | undefined {
+    let buttons: Set<Id> | undefined;
+    for (const motions of [this.runs, this.suspended, this.moves]) for (const motion of motions) {
+      if (motion.view === view && motion.page === view.store.page && motion.buttonId !== undefined) {
+        (buttons ??= new Set()).add(motion.buttonId);
+      }
+    }
+    return buttons;
+  }
+
+  stopButton(view: DocView, buttonId: Id): boolean {
+    const keep = (motion: Run | Move) => motion.view !== view || motion.page !== view.store.page || motion.buttonId !== buttonId;
+    if (this.runs.every(keep) && this.suspended.every(keep) && this.moves.every(keep)) return false;
+    this.runs = this.runs.filter(keep);
+    this.suspended = this.suspended.filter(keep);
+    this.moves = this.moves.filter(keep);
+    if (!this.shouldTick && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; }
+    this.app.refresh();
+    return true;
+  }
+
   private animationRate(o: Obj, speed: Speed) {
     if (o.def.k === 'param') {
       const scale = o.def.unit === 'angle' ? 30 : 1;
@@ -140,7 +162,7 @@ export class Animator {
     const ids = new Set(this.units(view, objs).map(o => o.id));
     for (const r of this.runs) if (r.view === view && r.page === view.store.page && ids.has(r.id)) r.factor = Math.min(8, Math.max(0.125, r.factor * f));
   }
-  toggle(view: DocView, objs: Obj[], speed?: Speed, dir?: Direction, button?: AnimateButton) {
+  toggle(view: DocView, objs: Obj[], speed?: Speed, dir?: Direction, button?: AnimateButton, buttonId?: Id) {
     const targets = this.units(view, objs);
     if (!targets.length) return;
     const allOn = targets.every(o => this.isAnimating(view, o.id));
@@ -175,7 +197,7 @@ export class Animator {
         initialT: st.ctx.tOverride?.get(o.id) ?? motionPathParameter(o.def, st.results.get(o.def.path)?.shape),
         traveled: 0,
       } : undefined;
-      this.runs.push({ key: this.nextRunKey++, view, page: st.page, id: o.id, dir: d, rate, factor: 1, sign, param, pathOnce, v: o.def.k === 'free' ? { x: Math.cos(ang), y: Math.sin(ang) } : undefined });
+      this.runs.push({ key: this.nextRunKey++, view, page: st.page, id: o.id, buttonId, dir: d, rate, factor: 1, sign, param, pathOnce, v: o.def.k === 'free' ? { x: Math.cos(ang), y: Math.sin(ang) } : undefined });
     }
     if (!view.agentLocked) {
       this.paused = false;
@@ -183,16 +205,17 @@ export class Animator {
     }
     this.kick(); this.app.refresh();
   }
-  movePairs(view: DocView, pairs: [Id, Id][], speed: Speed, initial = false) {
+  movePairs(view: DocView, pairs: [Id, Id][], speed: Speed, initial = false, buttonId?: Id) {
     const group = pairs.length > 1 ? {} : undefined;
-    for (const [from, to] of pairs) this.moveTo(view, from, to, speed, initial, group);
+    for (const [from, to] of pairs) this.moveTo(view, from, to, speed, initial, group, buttonId);
+    if (buttonId !== undefined) view.invalidate();
   }
-  moveTo(view: DocView, from: Id, to: Id, speed: Speed, initial = false, group?: object) {
+  moveTo(view: DocView, from: Id, to: Id, speed: Speed, initial = false, group?: object, buttonId?: Id) {
     const st = view.store, a = st.results.get(from)?.shape, targetDef = st.get(to)?.def;
     const b = initial && targetDef?.k === 'free' ? { k: 'pt' as const, p: { x: targetDef.x, y: targetDef.y } } : st.results.get(to)?.shape;
     const def = st.get(from)?.def;
     if (a?.k === 'num' && b?.k === 'num' && def?.k === 'param') {
-      this.moves.push({ view, page: st.page, id: from, from: { x: 0, y: 0 }, to: { x: 0, y: 0 }, value: [a.q.v, b.q.v], elapsed: 0, dur: speed === 'high' ? 0.01 : 0.5, group }); this.kick(); return;
+      this.moves.push({ view, page: st.page, id: from, buttonId, from: { x: 0, y: 0 }, to: { x: 0, y: 0 }, value: [a.q.v, b.q.v], elapsed: 0, dur: speed === 'high' ? 0.01 : 0.5, group }); this.kick(); return;
     }
     if (a?.k !== 'pt' || b?.k !== 'pt') return;
     const sys = st.page.objects.find(o => o.def.k === 'sys' && [o.def.unitX, o.def.unitY].includes(from));
@@ -225,11 +248,11 @@ export class Animator {
     }
     const dur = this.moveDuration(moveDist, speed);
     const follow = !initial && !t && !sys && def?.k === 'free' && targetDef?.k === 'free' ? { id: to, speed } : undefined;
-    this.moves.push({ view, page: st.page, id: from, from: start.p, to: driver.target, elapsed: 0, dur, group, follow, ...(t ? { t } : {}), ...(sys ? { sys: sys.id } : {}) });
+    this.moves.push({ view, page: st.page, id: from, buttonId, from: start.p, to: driver.target, elapsed: 0, dur, group, follow, ...(t ? { t } : {}), ...(sys ? { sys: sys.id } : {}) });
     const delta = G.sub(driver.target, start.p);
     for (const id of driver.along ?? []) {
       const shape = st.results.get(id)?.shape;
-      if (shape?.k === 'pt') this.moves.push({ view, page: st.page, id, from: shape.p, to: G.add(shape.p, delta), elapsed: 0, dur, group });
+      if (shape?.k === 'pt') this.moves.push({ view, page: st.page, id, buttonId, from: shape.p, to: G.add(shape.p, delta), elapsed: 0, dur, group });
     }
     this.kick();
   }
@@ -248,7 +271,13 @@ export class Animator {
     this.paused = false;
     this.app.refresh();
   }
-  stopView(v: DocView) { this.runs = this.runs.filter(r => r.view !== v); this.suspended = this.suspended.filter(r => r.view !== v); this.moves = this.moves.filter(m => m.view !== v); if (!this.shouldTick && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; } }
+  stopView(v: DocView) {
+    this.runs = this.runs.filter(r => r.view !== v);
+    this.suspended = this.suspended.filter(r => r.view !== v);
+    this.moves = this.moves.filter(m => m.view !== v);
+    if (!this.shouldTick && this.raf) { this.runtime.cancelFrame(this.raf); this.raf = 0; }
+    v.invalidate();
+  }
   /** 删除对象后丢弃指向它们的动画。 */
   prune(v: DocView) {
     const keep = (r: Run) => r.view !== v || !!byId(r.page, r.id);

@@ -235,6 +235,87 @@ test('按钮：隐藏/显示按钮、链接按钮、动画按钮对话框；点�
   expect((await kinds(page)).filter(k => k === 'button').length).toBe(4);
 });
 
+function buttonColors(page: Page, y: number) {
+  return page.evaluate(y => {
+    const v = window.__app.active, ctx = v.canvas.getContext('2d');
+    return [1, 4].map(dy => ctx.getImageData(
+      Math.floor((45 - v.scroll.x) * v.dpr), Math.floor((y + dy - v.scroll.y) * v.dpr), 1, 1,
+    ).data[0]);
+  }, y);
+}
+
+function buttonBody(page: Page, y: number) {
+  return page.evaluate(y => {
+    const v = window.__app.active, r = v.canvas.getBoundingClientRect();
+    return { x: r.left + 55 - v.scroll.x, y: r.top + y + 10 - v.scroll.y };
+  }, y);
+}
+
+test('隐藏按钮按住时变深，释放后执行，取消按压时恢复', async ({ page }) => {
+  const target = await page.evaluate(() => {
+    const st = window.__app.active.store;
+    return st.run('准备隐藏按钮', () => {
+      const point = st.add({ k: 'free', x: 300, y: 200 }).id;
+      st.add({ k: 'button', text: '隐藏点', at: { x: 35, y: 40 }, w: 80, h: 24,
+        action: { type: 'hideshow', targets: [point], mode: 'toggle', first: 'hide' } });
+      return point;
+    });
+  });
+  const body = await buttonBody(page, 40), colors = () => expect.poll(() => buttonColors(page, 40));
+  await page.mouse.move(body.x, body.y);
+  await colors().toEqual([255, 192]);
+  await page.mouse.down();
+  await colors().toEqual([64, 128]);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await colors().toEqual([255, 192]);
+  expect(await page.evaluate(id => !!window.__app.active.store.get(id).hidden, target)).toBe(false);
+  await page.mouse.down();
+  await colors().toEqual([64, 128]);
+  await page.mouse.up();
+  await colors().toEqual([255, 192]);
+  expect(await page.evaluate(id => window.__app.active.store.get(id).hidden, target)).toBe(true);
+});
+
+test('动画运行时只压下启动按钮，再点或从控制台停止时恢复', async ({ page }) => {
+  await page.evaluate(() => {
+    const st = window.__app.active.store;
+    st.run('准备动画按钮', () => {
+      const point = st.add({ k: 'free', x: 350, y: 280 }).id;
+      for (const y of [40, 78]) st.add({ k: 'button', text: '动画点', at: { x: 35, y }, w: 80, h: 24,
+        action: { type: 'animate', targets: [point], speed: 'slow' } });
+    });
+  });
+  const body = await buttonBody(page, 40), colors = () => expect.poll(() => buttonColors(page, 40));
+  await page.mouse.click(body.x, body.y);
+  await page.mouse.move(body.x + 150, body.y);
+  await colors().toEqual([64, 128]);
+  expect(await buttonColors(page, 78)).toEqual([255, 192]);
+  await page.mouse.click(body.x, body.y);
+  await colors().toEqual([255, 192]);
+  await page.mouse.click(body.x, body.y);
+  await colors().toEqual([64, 128]);
+  await page.locator('.motion button[data-k=stop]').click();
+  await colors().toEqual([255, 192]);
+});
+
+test('移动按钮持续显示按下，移动结束后恢复', async ({ page }) => {
+  const point = await page.evaluate(() => {
+    const st = window.__app.active.store;
+    return st.run('准备移动按钮', () => {
+      const from = st.add({ k: 'free', x: 250, y: 270 }).id, to = st.add({ k: 'free', x: 460, y: 270 }).id;
+      st.add({ k: 'button', text: '移动点', at: { x: 35, y: 40 }, w: 80, h: 24,
+        action: { type: 'move', from, to, speed: 'medium' } });
+      return from;
+    });
+  });
+  const body = await buttonBody(page, 40), colors = () => expect.poll(() => buttonColors(page, 40));
+  await page.mouse.click(body.x, body.y);
+  await colors().toEqual([64, 128]);
+  await colors().toEqual([255, 192]);
+  expect(await page.evaluate(id => window.__app.active.store.results.get(id).shape.p.x, point)).toBe(460);
+});
+
 test('多页：增加页、复制页、切换、页面链接按钮', async ({ page }) => {
   await scene(page);
   const p = exec(page, 36871); await expect(dlgTitle(page)).toHaveText('文档选项');

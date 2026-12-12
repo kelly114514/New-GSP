@@ -4,6 +4,7 @@ import { drawMathLine, fontStack, layoutExpr, layoutRich, type MathBox } from '.
 import { BUTTON_BAR } from '../core/button';
 import { drawWarp, strokeWarpOutline } from './warp-draw';
 import { boxOf, tableSizes, valueBounds, type Rect } from '../core/hit';
+import { mathName } from '../core/math';
 import { display as numDisplay, formatArea, formatPlain, formatQ, exprToText, type Expr } from '../core/expr';
 import { functionExpression, type Results, type Shape } from '../core/engine';
 import { objectColor } from '../core/color';
@@ -76,6 +77,8 @@ export interface DrawOpts {
   labelHit?: Map<Obj, Rect>;
   selection: Set<Id>;
   highlight?: Id[];                 // 悬停/作图时高亮的对象
+  pressedButton?: Id;
+  runningButtons?: ReadonlySet<Id>;
   hideHidden: boolean;
   /** 文本编辑中的对象不画。 */
   skip?: Set<Id>;
@@ -284,6 +287,18 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
     const shape = shapeOf(x);
     if (shape) visitShapes(shape, (s, color) => {
       if (s.k === 'poly' || s.k === 'disk' || s.k === 'sector') drawRegion(ctx, x, s, sel.has(x.id) || hl.has(x.id), color);
+      if (s.k === 'region') {
+        ctx.save();
+        ctx.globalAlpha = x.style.fillAlpha ?? 0.25;
+        ctx.fillStyle = sel.has(x.id) || hl.has(x.id) ? SEL_POINT : color ?? colorOf(x);
+        ctx.beginPath();
+        for (const cell of s.cells) {
+          cell.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+          ctx.closePath();
+        }
+        ctx.fill();
+        ctx.restore();
+      }
     });
   }
   // 线、圆、弧、轨迹
@@ -385,7 +400,8 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
   const textObjs = textAt.length > 1 ? objs.map((x, i) => { const j = textAt.indexOf(i); return j < 0 ? x : objs[textAt[textAt.length - 1 - j]]; }) : objs;
   for (const x of textObjs) {
     const draft = o.parameterEdit?.id === x.id ? o.parameterEdit.text : undefined;
-    drawTextual(ctx, page, results, x, sel.has(x.id) && draft === undefined, draft, o.pickLinks);
+    const pressed = x.def.k === 'button' && (o.pressedButton === x.id || o.runningButtons?.has(x.id));
+    drawTextual(ctx, page, results, x, sel.has(x.id) && draft === undefined, draft, o.pickLinks, pressed);
   }
 }
 
@@ -650,6 +666,15 @@ export function strokeShape(ctx: CanvasRenderingContext2D, o: Obj, s: Shape, sel
       ctx.beginPath(); ctx.strokeStyle = s.colors?.[j]?.[i] ?? colorOf(o); ctx.moveTo(line[0].x, line[0].y); ctx.lineTo(line[1].x, line[1].y); ctx.stroke();
     } });
   } else { path(); ctx.stroke(); }
+  if (s.k === 'paths' && s.openEnds?.length) {
+    ctx.save();
+    ctx.setLineDash([]);
+    for (const p of s.openEnds) {
+      ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff'; ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
+  }
   if (s.k === 'paths' && s.arrows) {
     ctx.fillStyle = ctx.strokeStyle;
     for (const [tip, inner] of s.arrows) {
@@ -800,7 +825,7 @@ function layoutLabel(ctx: CanvasRenderingContext2D, o: Obj, at: Pt, paint: boole
   return bounds;
 }
 
-function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, selected: boolean, draft?: string, pickLinks = false) {
+function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: Obj, selected: boolean, draft?: string, pickLinks = false, pressed = false) {
   const r = results.get(o.id);
   const s = r?.shape;
   if (o.hidden) return;
@@ -849,9 +874,9 @@ function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results
     ctx.fillStyle = '#000'; ctx.fillRect(x, y, w, h);
     ctx.fillStyle = colorOf(o); ctx.fillRect(x + 1, y + 1, BUTTON_BAR, h - 2);
     const fx = x + 2 + BUTTON_BAR, fw = w - 3 - BUTTON_BAR;
-    ctx.fillStyle = '#c0c0c0'; ctx.fillRect(fx, y + 1, fw, h - 2);
-    ctx.fillStyle = '#ffffff'; ctx.fillRect(fx, y + 1, fw, 1); ctx.fillRect(fx, y + 1, 1, h - 2);
-    ctx.fillStyle = '#808080'; ctx.fillRect(fx, y + h - 2, fw, 1); ctx.fillRect(fx + fw - 1, y + 1, 1, h - 2);
+    ctx.fillStyle = pressed ? '#808080' : '#c0c0c0'; ctx.fillRect(fx, y + 1, fw, h - 2);
+    ctx.fillStyle = pressed ? '#404040' : '#ffffff'; ctx.fillRect(fx, y + 1, fw, 1); ctx.fillRect(fx, y + 1, 1, h - 2);
+    ctx.fillStyle = pressed ? '#ffffff' : '#808080'; ctx.fillRect(fx, y + h - 2, fw, 1); ctx.fillRect(fx + fw - 1, y + 1, 1, h - 2);
     if (selected) { ctx.strokeStyle = SEL_POINT; ctx.lineWidth = 2; ctx.strokeRect(x - 3, y - 3, w + 6, h + 6); }
     ctx.fillStyle = fontColor(o, 'button', '#000'); ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     ctx.fillText(o.def.text, fx + 3, y + h / 2 + 0.5);
@@ -859,11 +884,11 @@ function drawTextual(ctx: CanvasRenderingContext2D, page: Page, results: Results
     ctx.restore();
     return;
   }
-  if ((o.def.k === 'table' || o.def.k === 'itertable') && s?.k === 'table' && at) {
+  if ((o.def.k === 'table' || o.def.k === 'itertable' || o.def.k === 'math') && s?.k === 'table' && at) {
     drawTable(ctx, page, results, o, s, at, selected); return;
   }
   const k = o.def.k;
-  if ((k === 'measure' || k === 'param' || k === 'calc' || k === 'func' || k === 'picfunc') && at) text = valueText(page, results, o);
+  if ((k === 'measure' || k === 'param' || k === 'calc' || k === 'func' || k === 'picfunc' || k === 'math') && at) text = valueText(page, results, o);
   if (!text || !at) return;
   ctx.save();
   ctx.font = objectFont(o, 'value'); ctx.textBaseline = 'top';
@@ -1305,6 +1330,7 @@ export function typeName(o: Obj, page?: Page): string {
     case 'locus': return '轨迹'; case 'plot': return '函数图像'; case 'pcurve': return '参数曲线';
     case 'measure': return '度量值'; case 'param': return '参数'; case 'calc': return '计算结果'; case 'func': return '函数';
     case 'picfunc': return '数据函数'; case 'itertable': return '表格'; case 'iterimg': return '迭代象'; case 'iterate': return '迭代';
+    case 'math': return mathName(d.math);
     case 'table': return '表格'; case 'sys': return '坐标系'; case 'text': return '说明'; case 'button': return '操作类按钮'; case 'image': return d.drawing ? '绘图' : '图片'; case 'image-clip': case 'custom-image': return '图片'; case 'stroke': return '绘图';
     default: return '对象';
   }

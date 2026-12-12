@@ -1,5 +1,5 @@
 /** 应用外壳：多文档、菜单、工具箱、状态栏、文件与剪贴板、动画。 */
-import { classOf, createSystem, findSys, setGridStyle } from './core/construct';
+import { addFunction, classOf, createSystem, findSys, functionPlotSystem, setGridStyle } from './core/construct';
 import { buttonSize } from './core/button';
 import { copyObjects, pasteObjects, type CopiedObjects } from './core/copy-objects';
 import { formatQ, parseExpr, ParseError, usesX, type Expr } from './core/expr';
@@ -17,6 +17,7 @@ import { applyDisplay, measureName, typeName } from './ui/render';
 import { remapDef } from './core/remap';
 import { playFunctions } from './ui/sound';
 import { desktop, type FileVersion, type SavedFile } from './desktop';
+import { editMathObject } from './ui/math-tools';
 import { decodeFile, encodeFile, encodeNgsp, encodeToolBody, type Source } from './gsp/codec';
 import { Animator } from './anim';
 import { Mdi } from './ui/mdi';
@@ -218,7 +219,7 @@ export class App {
     const info = await this.dlg.newToolInfo(v.store.doc.tools?.map(t => t.name) ?? []);
     if (!info) return;
     let emb;
-    try { emb = encodeToolBody(made.objects, info.name, made.prereq, info.comment || undefined); }
+    try { emb = encodeToolBody(made.objects, info.name, made.prereq, info.comment || undefined, true); }
     catch (e) { await this.dlg.message(`这些对象暂时不能做成工具：${(e as Error).message}`); return; }
     v.store.run('创建新工具', () => { (v.store.doc.tools ??= []).push(emb); });
     this.useTool(resolveEmbedded(emb));
@@ -622,6 +623,7 @@ export class App {
     else if (d.k === 'calc') void this.dlg.editCalc(v, o);
     else if (d.k === 'func') void this.dlg.editFunc(v, o);
     else if (d.k === 'text') v.beginTextEdit(o.id);
+    else if (d.k === 'plot' || d.k === 'pcurve' || d.k === 'math') void editMathObject(this, v, o);
   }
 
   addTableRows(v: DocView, o: Obj, count: number) {
@@ -639,7 +641,7 @@ export class App {
   // ---------- 创建杂项对象 ----------
   /** 新度量/参数的默认位置：左上角依次排列，避免重叠。 */
   nextTextPos(v: DocView): Pt {
-    const n = v.store.page.objects.filter(o => o.at && ['measure', 'param', 'calc', 'table', 'func', 'picfunc'].includes(o.def.k)).length;
+    const n = v.store.page.objects.filter(o => o.at && ['math', 'measure', 'param', 'calc', 'table', 'func', 'picfunc'].includes(o.def.k)).length;
     return { x: v.scroll.x + 24, y: v.scroll.y + 24 + n * 24 };
   }
   makeButton(v: DocView, action: ButtonAction, text?: string) {
@@ -667,7 +669,7 @@ export class App {
     const st = v.store;
     const made: Id[] = [];
     st.run(plot ? '绘制新函数' : '新建函数', () => {
-      const f = st.add({ k: 'func', name: r.name, expr: r.expr, param: r.variable, ...(r.form !== 'y=f(x)' ? { form: r.form } : {}), ...(r.symbol ? { symbol: true } : {}) }, { at: this.nextTextPos(v), label: r.name });
+      const f = addFunction(st, { k: 'func', name: r.name, expr: r.expr, param: r.variable, ...(r.form !== 'y=f(x)' ? { form: r.form } : {}), ...(r.symbol ? { symbol: true } : {}) }, { at: this.nextTextPos(v), label: r.name });
       made.push(f.id);
       if (plot) made.push(this.addFunctionPlot(v, f).id);
     });
@@ -679,7 +681,7 @@ export class App {
     if (made) v.setSel([made.id]);
   }
   private addFunctionPlot(v: DocView, f: Obj): Obj {
-    const st = v.store, sys = findSys(st) ?? createSystem(st);
+    const st = v.store, sys = functionPlotSystem(st);
     const form = f.def.k === 'func' ? f.def.form : undefined;
     const domain = form === 'r=f(t)' || form === 't=f(r)' ? undefined
       : initialPlotDomain(st.results.get(sys.id)?.shape, v.viewRect(), form === 'x=f(y)');
@@ -898,6 +900,7 @@ export class App {
     const allowed = authorized ?? (() => !v.agentLocked && epoch === v.agentControlEpoch);
     if (!allowed() || o.def.k !== 'button' || path.includes(o.id) || !this.docs.includes(v) || st.get(o.id) !== o) return;
     const a = o.def.action;
+    if ((a.type === 'animate' || a.type === 'move') && this.anim.stopButton(v, o.id)) return;
     switch (a.type) {
       case 'hideshow': {
         const targets = a.targets.map(id => st.get(id)).filter((x): x is Obj => !!x);
@@ -913,9 +916,9 @@ export class App {
         else this.refresh();
         v.invalidate(); break;
       }
-      case 'animate': this.anim.toggle(v, a.targets.map(id => st.get(id)).filter((x): x is Obj => !!x), a.speed, a.direction, a); break;
+      case 'animate': this.anim.toggle(v, a.targets.map(id => st.get(id)).filter((x): x is Obj => !!x), a.speed, a.direction, a, o.id); break;
       case 'move': {
-        this.anim.movePairs(v, [[a.from, a.to], ...(a.pairs ?? [])], a.speed, a.toInitial);
+        this.anim.movePairs(v, [[a.from, a.to], ...(a.pairs ?? [])], a.speed, a.toInitial, o.id);
         break;
       }
       case 'link': {
@@ -1077,8 +1080,8 @@ export class App {
     if (id !== 36908) this.active.cancelCanvasPick();
     return executeCommand(id, this.ctx(shift));
   }
-  parseText(v: DocView, text: string, variable?: string, aliases?: ReadonlyMap<Id, string>): Expr {
-    const st = v.store, named = st.page.objects.filter(o => ['param', 'calc', 'measure', 'func', 'picfunc'].includes(o.def.k));
+  parseText(v: DocView, text: string, variable?: string, aliases?: ReadonlyMap<Id, string>, secondary = false): Expr {
+    const st = v.store, named = st.page.objects.filter(o => ['param', 'calc', 'measure', 'func', 'picfunc'].includes(o.def.k) || st.results.get(o.id)?.shape?.k === 'num');
     const nameOf = (o: Obj) => (o.def.k === 'param' ? o.def.name : o.def.k === 'func' ? o.def.name : o.label ?? measureName(st.page, st.results, o));
     const values = new Map<string, Id[]>(), functions = new Map<string, Id[]>();
     for (const o of named) {
@@ -1093,7 +1096,7 @@ export class App {
       if (ids && ids.length > 1) throw new ParseError(`“${name}”有重名对象，请从列表选择具体对象`);
       return ids?.[0];
     };
-    return parseExpr(text, { names: [...values.keys(), ...functions.keys()], variable, resolve: n => find(values, n), funcs: n => find(functions, n) });
+    return parseExpr(text, { names: [...values.keys(), ...functions.keys()], variable, secondary, resolve: n => find(values, n), funcs: n => find(functions, n) });
   }
 }
 

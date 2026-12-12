@@ -27,13 +27,23 @@ export function remapDef(d: Def, map: Map<Id, Id>): Def {
     }
     return x;
   };
+  if (d.k === 'math') {
+    const fields = Object.entries(d.math).map(([key, v]) => {
+      if (key === 'sources') return [key, (v as Id[]).map(m)];
+      if (key === 'source' || key === 'sys') return [key, m(v as Id)];
+      if (key === 'expressions') return [key, (v as Expr[]).map(e => remapExpr(e, m))];
+      if (['expression', 'atX', 'target', 'amount', 'length', 'start'].includes(key)) return [key, remapExpr(v as Expr, m)];
+      return [key, v];
+    });
+    return { ...d, math: Object.fromEntries(fields) as typeof d.math };
+  }
   const out = walk(d, true) as Def;
   if (out.k === 'calc' || out.k === 'func') out.expr = remapExpr(out.expr, m);
   if (out.k === 'button') out.action = remapAction(out.action, m);
   return out;
 }
-function remapExpr(e: Expr, m: (id: Id) => Id): Expr {
-  switch (e.t) { case 'ref': return { t: 'ref', id: m(e.id) }; case 'neg': case 'fn': return { ...e, a: remapExpr(e.a, m) }; case 'bin': return { ...e, a: remapExpr(e.a, m), b: remapExpr(e.b, m) }; case 'call': return { ...e, func: m(e.func), a: remapExpr(e.a, m) }; default: return e; }
+export function remapExpr(e: Expr, m: (id: Id) => Id): Expr {
+  switch (e.t) { case 'ref': return { t: 'ref', id: m(e.id) }; case 'neg': case 'fn': return { ...e, a: remapExpr(e.a, m) }; case 'conditional': return { ...e, test: remapExpr(e.test, m), yes: remapExpr(e.yes, m), no: remapExpr(e.no, m) }; case 'choice': case 'relation': case 'bin': return { ...e, a: remapExpr(e.a, m), b: remapExpr(e.b, m) }; case 'inverse': case 'slope': case 'call': return { ...e, func: m(e.func), a: remapExpr(e.a, m) }; default: return e; }
 }
 function remapAction(a: ButtonAction, m: (id: Id) => Id): ButtonAction {
   switch (a.type) { case 'hideshow': case 'animate': return { ...a, targets: a.targets.map(m) }; case 'move': return { ...a, from: m(a.from), to: m(a.to), ...(a.pairs ? { pairs: a.pairs.map(([x, y]) => [m(x), m(y)] as [Id, Id]) } : {}) }; case 'scroll': return { ...a, point: m(a.point) }; case 'sound': return { ...a, funcs: a.funcs.map(m) }; case 'series': return { ...a, buttons: a.buttons.map(m) }; default: return a; }

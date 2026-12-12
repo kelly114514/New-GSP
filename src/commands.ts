@@ -1,7 +1,7 @@
 /** 命令注册表：菜单、快捷键、右键、工具按钮共用。queryCommand 给出名称/可用/勾选，executeCommand 执行。 */
 import type { Store } from './core/store';
 import {
-  classOf, constructArcOnCircle, constructBisector, constructIntersections, constructLines, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath,
+  classOf, isCurvePair, constructArcOnCircle, constructBisector, constructIntersections, constructLines, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath,
   applyCustomTransform, clipImageToPolygon, customChain, constructInterior, createSystem, dilateBy, findSys, intersectionCount, isCircleRadius, labelMeasured, reflectBy, rotateBy, translateBy,
 } from './core/construct';
 import { derive, q } from './core/expr';
@@ -10,6 +10,7 @@ import type { Obj, Id, MeasureKind, Def } from './core/model';
 import { ancestors, baseGeometryDef, descendants, isPathDef, pageAutoSnap, parentsOf } from './core/model';
 import { typeName } from './ui/render';
 import { canBePreimage, changeDepths } from './core/iterate';
+import { inspectConstruction, openMathTools, parameterSlider } from './ui/math-tools';
 import { runIteration } from './ui/iterate';
 import { isAudible } from './ui/sound';
 import { bitmapAsPng } from './ui/bitmap-function';
@@ -47,7 +48,7 @@ export function analyse(view: DocView, selection: readonly Id[] = view.sel): Sel
   const objectClass = (o: Obj) => classes.get(o)!;
   const by = (c: string) => objs.filter(o => objectClass(o) === c);
   const types = new Set(objs.map(o => typeName(o, st.page)));
-  const num = objs.filter(o => o.def.k === 'measure' || o.def.k === 'param' || o.def.k === 'calc');
+  const num = objs.filter(o => st.results.get(o.id)?.shape?.k === 'num' || o.def.k === 'measure' || o.def.k === 'param' || o.def.k === 'calc');
   return {
     objs, n: objs.length, pts: by('point'), straights: by('straight'), circles: by('circle'), arcs: by('arc'), interiors: by('interior'),
     segs: objs.filter(o => defs.get(o)?.k === 'seg'), measures: by('measure'), geo: objs.filter(o => ['point', 'straight', 'circle', 'arc', 'interior', 'locus', 'plot', 'stroke'].includes(objectClass(o))),
@@ -232,7 +233,7 @@ def(36893, {
 });
 def(36894, {
   name: (_c, s) => (s.n === 1 ? (s.objs[0].def.k === 'param' ? '编辑参数' : s.objs[0].def.k === 'calc' ? '编辑计算' : s.objs[0].def.k === 'func' ? '编辑函数' : s.objs[0].def.k === 'text' ? '编辑说明' : '编辑定义') : '编辑定义'),
-  enabled: (_c, s) => s.n === 1 && ['param', 'calc', 'func', 'text'].includes(s.objs[0].def.k),
+  enabled: (_c, s) => s.n === 1 && ['param', 'calc', 'func', 'text', 'plot', 'pcurve', 'math'].includes(s.objs[0].def.k),
   run: (c, s) => c.app.editDefinition(c.view, s.objs[0]),
 });
 def(36895, { enabled: (_c, s) => s.n === 1, run: (c, s) => c.app.dlg.properties(c.view, s.objs[0]) });
@@ -349,7 +350,7 @@ def(36924, {
 });
 def(36925, { enabled: (_c, s) => allOf(s, s.segs), run: (c, s) => { let made: Obj[] = []; c.view.store.run('构造中点', () => { made = constructMidpoints(c.view.store, s.segs.map(o => o.id)); }); c.view.setSel(made.map(o => o.id)); } });
 def(36926, {
-  enabled: (c, s) => s.n === 2 && s.straights.length + s.circles.length + s.arcs.length === s.n && intersectionCount(c.view.store, s.objs[0].id, s.objs[1].id) > 0,
+  enabled: (c, s) => s.n === 2 && (s.straights.length + s.circles.length + s.arcs.length === s.n || isCurvePair(c.view.store, s.objs[0].id, s.objs[1].id)) && intersectionCount(c.view.store, s.objs[0].id, s.objs[1].id) > 0,
   run: (c, s) => { let made: Obj[] = []; c.view.store.run('构造交点', () => { made = constructIntersections(c.view.store, s.objs[0].id, s.objs[1].id); }); c.view.setSel(made.map(o => o.id)); },
 });
 for (const [id, kind, label] of [[36927, 'seg', '线段'], [36928, 'ray', '射线'], [36929, 'line', '直线']] as const) {
@@ -492,7 +493,7 @@ def(36944, {
   },
 });
 /** 可以被平移/旋转/缩放/反射的几何对象：函数图像不行（它由函数定义）。 */
-const transformable = (s: Sel) => [...s.geo.filter(o => o.def.k !== 'plot' && o.def.k !== 'pcurve'), ...s.images];
+const transformable = (s: Sel) => [...s.geo, ...s.images];
 def(36945, {
   enabled: (_c, s) => transformable(s).length > 0,
   run: async (c, s) => {
@@ -654,8 +655,8 @@ def(36971, {
   },
 });
 def(36972, {
-  enabled: (_c, s) => s.n > 0 && s.objs.every(o => ['measure', 'param', 'calc', 'func'].includes(o.def.k)),
-  run: (c, s) => c.app.makeTable(c.view, s),
+  enabled: (_c, s) => s.n > 0 && s.objs.every(o => ['measure', 'param', 'calc'].includes(o.def.k) || s.funcs.includes(o) || s.numeric.includes(o)),
+  run: (c, s) => s.funcs.length ? openMathTools(c.app, c.view, 'sample') : c.app.makeTable(c.view, s),
 });
 def(36973, { enabled: (_c, s) => s.n === 1 && s.tables.length === 1 && s.tables[0].def.k === 'table', run: (c, s) => c.app.dlg.addTableData(c.view, s.tables[0]) });
 def(36974, { enabled: (_c, s) => s.n === 1 && s.tables.length === 1 && s.tables[0].def.k === 'table' && s.tables[0].def.rows.length > 0, run: (c, s) => c.app.dlg.deleteTableData(c.view, s.tables[0]) });
@@ -664,8 +665,8 @@ def(36976, {
   enabled: (_c, s) => s.n === 1 && s.funcs.length === 1,
   run: (c, s) => {
     const f = s.funcs[0]; if (f.def.k !== 'func') return;
-    const st = c.view.store, expression = functionExpression(st.page, f.id), e = expression && derive(expression);
-    if (!e) { c.app.dlg.message('这个函数里有无法求导的部分（调用了其它函数，或用了取整、符号函数）。'); return; }
+    const st = c.view.store, expression = functionExpression(st.page, f.id), e = expression && derive(expression, true);
+    if (!e) { c.app.dlg.message('这个函数里有无法求导的部分（例如取整、符号函数或当前不支持的高阶导数）。'); return; }
     const used = new Set(st.page.objects.filter(o => o.def.k === 'func').map(o => (o.def as { name: string }).name));
     let name = `${f.def.name}'`; while (used.has(name)) name += "'";
     const d = f.def; let m: Obj | undefined;
@@ -789,6 +790,13 @@ for (const [id, k] of [[CMD_VAL_UP, 1], [CMD_VAL_DOWN, -1]] as const) {
   });
 }
 
+export const CMD_MATH = 200020, CMD_ANALYSIS = 200021, CMD_GEOMETRY = 200022, CMD_PROCESS = 200023, CMD_SLIDER = 200024;
+def(CMD_MATH, { run: c => openMathTools(c.app, c.view) });
+def(CMD_ANALYSIS, { run: c => openMathTools(c.app, c.view, 'analysis') });
+def(CMD_GEOMETRY, { run: c => openMathTools(c.app, c.view, 'geometry') });
+def(CMD_PROCESS, { run: c => inspectConstruction(c.app, c.view) });
+def(CMD_SLIDER, { run: c => parameterSlider(c.app, c.view) });
+
 // ---------------- 窗口 / 帮助 ----------------
 def(57650, { run: c => c.app.mdi.arrange('cascade') });
 def(57651, { run: c => c.app.mdi.arrange('tile') });
@@ -798,7 +806,7 @@ def(-2, { run: c => c.app.dlg.help() });
 // 保护来源记录时，仍可另存原件、复制、选择、播放和打印。
 const READ_ONLY_COMMANDS = new Set([
   36864, 36865, 36869, 36870, 36873, 36874, 36875, 36879, 36889, 36890, 36891,
-  36916, 36917, 36918, 36919, 36920, 36921, 36922, 36923,
+  36916, 36917, 36918, 36919, 36920, 36921, 36922, 36923, CMD_PROCESS,
   36939, 36940, 36942, 36943, 36944, 36979, 57650, 57651, -1, -2,
 ]);
 

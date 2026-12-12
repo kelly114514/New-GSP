@@ -157,6 +157,8 @@ function ctxFor(st: Store, sel: Id[], x: Partial<Extra> = {}, shift = false): Ct
   return { app: app as never, view: view as never, shift };
 }
 
+// 新版允许整体变换曲线。实测基线仍保留历史菜单状态。
+const curveEditing = (scene: string, id: number) => scene === '绘制出的函数图像' && [36894, 36945, 36946, 36947, 36948].includes(id);
 const report: string[] = [];
 let comparedCells = 0;
 const rawDiffs: { scene: string; shift: boolean; id: number; name: string; original: boolean; newer: boolean }[] = [];
@@ -250,7 +252,7 @@ describe('原版选择场景下的命令可用状态', () => {
           if (!base) continue;
           comparedCells++;
           // 2026-11-05 的 probe_custom3.py 重测取代旧的 two_points 快照。
-          const expected = id === 36950 && name === '2 个自由点' ? false : (base.state & 3) === 0;
+          const expected = curveEditing(name, id) || (!(id === 36950 && name === '2 个自由点') && (base.state & 3) === 0);
           const actual = queryCommand(id, stateCtx).enabled;
           if (actual !== expected) rawDiffs.push({ scene: name, shift, id, name: base.text.split('\t')[0], original: expected, newer: actual });
         }
@@ -261,7 +263,7 @@ describe('原版选择场景下的命令可用状态', () => {
         if (!d || d.deferred || STATEFUL.has(it.id!) || AUDITED_DIFF_IDS.has(it.id!) || KNOWN_DIFF[name]?.includes(it.id!)) continue;
         const expected = it.enabled_in_scenes === '全部场景' ? true : Array.isArray(it.enabled_in_scenes) ? it.enabled_in_scenes.includes(name) : true;
         const got = queryCommand(it.id!, ctx).enabled;
-        if (got !== expected) bad.push(`${it.id} ${it.name}：应${expected ? '可用' : '灰'}，实际${got ? '可用' : '灰'}`);
+        if (got !== (expected || curveEditing(name, it.id!))) bad.push(`${it.id} ${it.name}：应${expected ? '可用' : '灰'}，实际${got ? '可用' : '灰'}`);
       }
       report.push(...bad.map(b => `[${name}] ${b}`));
       expect(bad).toEqual([]);

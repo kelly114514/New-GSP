@@ -3,6 +3,8 @@ import * as G from './geom';
 import type { Pt, Straight, Circ } from './geom';
 import { baseGeometryDef, byId, type Def, type DisplayPrefs, type FuncForm, type Id, type Num, type Obj, type Page, type TableCell, parentsOf, descendants } from './model';
 import { CM, cmToPx, derive, evalExpr, isRadianMode, q, setRadianMode, usesX, type EvalEnv, type Expr, type Q } from './expr';
+import { approximateRoots, domainBreaks, numericalSlope, polynomial, polynomialRoots } from './numerical';
+import { evaluateMath } from './math';
 import { parameterColor } from './color';
 import { imageBox, imageCorners } from './image';
 import { warpBounds, warpCells, warpGrid, warpVertex, type WarpMesh } from './warp';
@@ -15,12 +17,13 @@ export type Shape =
   | { k: 'circle'; c: Circ }
   | { k: 'arc'; c: Pt; r: number; a0: number; sweep: number; from: Pt; to: Pt; reverse?: true }
   | { k: 'poly'; pts: Pt[] }
+  | { k: 'region'; cells: Pt[][]; scale: number; area: number }
   | { k: 'disk'; c: Pt; r: number }
   | { k: 'sector'; c: Pt; r: number; a0: number; sweep: number; segment: boolean }
   | { k: 'num'; q: Q }
   | { k: 'coords'; x: number; y: number }
   | { k: 'text'; text: string; eq?: { kind: 'line'; vertical: boolean; m: number; b: number; x: number } | { kind: 'circle'; cx: number; cy: number; r: number } }
-  | { k: 'paths'; paths: Pt[][]; colors?: (string | undefined)[][]; parameters?: number[][]; arrows?: [Pt, Pt][] }
+  | { k: 'paths'; paths: Pt[][]; colors?: (string | undefined)[][]; parameters?: number[][]; openEnds?: Pt[]; arrows?: [Pt, Pt][] }
   | { k: 'sys'; origin: Pt; ux: Pt; uy: Pt }
   | { k: 'func'; heightPaths?: Pt[][] }
   | { k: 'table'; cols: { name: string; unit: string }[]; rows: TableCell[][]; intFirst?: boolean }
@@ -348,7 +351,7 @@ export function projectToPath(path: Shape | undefined, p: Pt): { t: number; p: P
   return undefined;
 }
 
-function sampleFunction(f: (x: number) => number | undefined, x0: number, x1: number, n: number, toPt: (x: number, y: number) => Pt, clipY: [number, number], stride: number): Extract<Shape, { k: 'paths' }> {
+function sampleFunction(f: (x: number) => number | undefined, x0: number, x1: number, n: number, toPt: (x: number, y: number) => Pt, clipY: [number, number], stride: number, breaks: number[] = [], ends?: { openLo?: true; openHi?: true }): Extract<Shape, { k: 'paths' }> {
   const paths: Pt[][] = [], parameters: number[][] = [];
   let cur: Pt[] = [], params: number[] = [];
   let last: number | undefined;
@@ -358,9 +361,15 @@ function sampleFunction(f: (x: number) => number | undefined, x0: number, x1: nu
   };
   const [y0, y1] = clipY;
   const span = Math.max(1e-9, y1 - y0);
-  for (let i = 0; i < n + stride; i += stride) {
-    // 降采样时也保留定义域的最后一个点。
-    const x = i >= n ? x1 : x0 + ((x1 - x0) * i) / n, y = f(x);
+  const samples: number[] = [...breaks];
+  const cuts = new Set(breaks);
+  for (let i = 0; i < n + stride; i += stride) samples.push(i >= n ? x1 : x0 + ((x1 - x0) * i) / n);
+  let cut = 0;
+  for (const x0 of new Set(samples.sort((a, b) => a - b))) {
+    const delta = Math.min((x1 - samples[0]) * 1e-7, 1e-8 * Math.max(1, Math.abs(x0)));
+    const x = x0 === samples[0] && ends?.openLo ? x0 + delta : x0 === x1 && ends?.openHi ? x0 - delta : x0;
+    if (breaks[cut] === x0) { close(); last = undefined; cut++; }
+    const y = x !== x0 || !cuts.has(x0) ? f(x) : undefined;
     const point = y !== undefined && Number.isFinite(y) ? toPt(x, y) : undefined;
     if (y === undefined || !point || !G.finite(point)) {
       close();
@@ -456,6 +465,11 @@ function mapShape(s: Shape, t: TMap): Shape | undefined {
         return { k: 'box', ...imageBox(box), image: { ...s.image, corners: box, clips: undefined, mesh } };
       }
       return { k: 'box', ...imageBox(corners), image: { ...s.image, corners, clips: clips as Pt[][] | undefined } };
+    }
+    case 'paths': {
+      const paths = s.paths.map(all);
+      if (paths.some(p => p === undefined)) return undefined;
+      return { ...s, paths: paths as Pt[][], openEnds: s.openEnds && all(s.openEnds), arrows: s.arrows?.map(pair => all(pair) as [Pt, Pt]) };
     }
     case 'poly': { const r = all(s.pts); return r && { k: 'poly', pts: r }; }
     case 'circle': { const r = all([s.c.c]); return r && { k: 'circle', c: { c: r[0], r: s.c.r * t.scale } }; }
@@ -1053,7 +1067,9 @@ function evalObject(o: Obj, get: Get, page: Page, ctx: EvalCtx, results: Results
   }
   const par = parentsMemo(d);
   // 父对象缺结果：保留定义，等待条件恢复
-  for (const id of par) { const r = get(id); if (r.status === 'missing' || r.status === 'unsupported') return MISSING; if (r.status !== 'ok') return r.status === 'undefined' ? UNDEF : MISSING; }
+  // 表达式按分支读取数值，未执行的分支允许有暂时无定义的依赖。
+  const lazy = d.k === 'func' || d.k === 'calc' || d.k === 'math';
+  for (const id of lazy ? [] : par) { const r = get(id); if (r.status === 'missing' || r.status === 'unsupported') return MISSING; if (r.status !== 'ok') return r.status === 'undefined' ? UNDEF : MISSING; }
   switch (d.k) {
     case 'free': { const p = ctx.posOverride?.get(o.id) ?? { x: d.x, y: d.y }; return Number.isFinite(p.x) && Number.isFinite(p.y) ? OK({ k: 'pt', p }) : UNDEF; }
     case 'onpath': {
@@ -1220,6 +1236,28 @@ function evalObject(o: Obj, get: Get, page: Page, ctx: EvalCtx, results: Results
     case 'poly': { const pts = d.pts.map(id => pointOf(get, id)); return pts.every(Boolean) && pts.length >= 3 ? OK({ k: 'poly', pts: pts as Pt[] }) : UNDEF; }
     case 'circle-int': { const c = circleOf(get, d.circle); return c ? OK({ k: 'disk', c: c.c, r: c.r }) : UNDEF; }
     case 'arc-int': { const s = sh(get, d.arc); return s?.k === 'arc' ? OK({ k: 'sector', c: s.c, r: s.r, a0: s.a0, sweep: s.sweep, segment: d.mode === 'segment' }) : UNDEF; }
+    case 'math': {
+      const funcs = functionEnv(get, page);
+      const shape = evaluateMath(d.math, {
+        get: id => sh(get, id),
+        scalar: (e, x, y) => evalExpr(e, functionEnv(get, page, x === undefined ? undefined : q(x), undefined, y === undefined ? undefined : q(y)))?.v,
+        call: (id, x) => callFunc(get, page, id, q(x))?.v,
+        slope: (id, x) => funcs.slope?.(id, q(x))?.v,
+        mathDef: id => {
+          const d = byId(page, id)?.def;
+          return d?.k === 'math' ? d.math : undefined;
+        },
+        polynomial: id => {
+          const expr = functionExpression(page, id);
+          return expr && polynomial(expr, funcs);
+        },
+        breaks: (id, lo, hi) => {
+          const expr = functionExpression(page, id);
+          return expr ? domainBreaks(expr, funcs, lo, hi, id => functionExpression(page, id)) : [];
+        },
+      });
+      return shape ? OK(shape) : UNDEF;
+    }
     case 'plot': return evalPlot(d, get, page, ctx);
     case 'pcurve': return evalPcurve(d, get, page);
     case 'measure': return evalMeasure(d, get, page, ctx.angleUnit);
@@ -1313,7 +1351,7 @@ export function evaluateExpression(page: Page, results: Results, expr: Expr, ang
 function evalCalculation(get: Get, page: Page, expr: Expr): Q | undefined {
   let cached = iterCache?.calculations.get(get);
   if (!cached || cached.page !== page) {
-    cached = { page, env: { ref: id => qOfRaw(get, id), call: (f, a) => callFunc(get, page, f, a) } };
+    cached = { page, env: { ...functionEnv(get, page), ref: id => qOfRaw(get, id) } };
     iterCache?.calculations.set(get, cached);
   }
   return evalExpr(expr, cached.env);
@@ -1360,7 +1398,7 @@ export function functionExpression(page: Page, id: Id, visiting = new Set<Id>())
   if (!source) return undefined;
   const cached = derivativeCache.get(f.def);
   if (cached?.source === source) return cached.expr;
-  const expr = derive(source); derivativeCache.set(f.def, { source, expr }); return expr;
+  const expr = derive(source, true); derivativeCache.set(f.def, { source, expr }); return expr;
 }
 
 /** 函数图像采样用的 x→y：能编译成闭包就编译（与 callFunc 逐位相同），否则逐个 x 走通用求值器。 */
@@ -1381,8 +1419,65 @@ function callFunc(get: Get, page: Page, id: Id, arg: Q, stack = new Set<Id>()): 
   const expr = f.def.derivativeOf === undefined ? f.def.expr : functionExpression(page, id);
   if (!expr || stack.has(id)) return undefined;
   stack.add(id);
-  try { const value = evalExpr(expr, { ref: r => qOf(get, r), x: arg, call: (g2, a2) => callFunc(get, page, g2, a2, stack) }); return value && Number.isFinite(value.v) ? value : undefined; }
-  finally { stack.delete(id); }
+  try {
+    const source = f.def.derivativeOf;
+    if (source !== undefined && !callFunc(get, page, source, arg, stack)) return undefined;
+    const env = functionEnv(get, page, arg, stack);
+    if (source !== undefined) {
+      const original = functionExpression(page, source);
+      if (original && needsSmoothnessCheck(original) && numericalSlope(x => callFunc(get, page, source, q(x), stack)?.v, arg.v) === undefined) return undefined;
+    }
+    const value = evalExpr(expr, env);
+    if (value && Number.isFinite(value.v)) return value;
+    if (source === undefined) return undefined;
+    const slope = numericalSlope(x => callFunc(get, page, source, q(x, arg.u), stack)?.v, arg.v);
+    return slope === undefined ? undefined : q(slope);
+  } finally { stack.delete(id); }
+}
+
+function needsSmoothnessCheck(e: Expr): boolean {
+  switch (e.t) {
+    case 'conditional': case 'choice': case 'call': case 'inverse': case 'slope': return true;
+    case 'fn': return ['abs', 'sgn', 'trunc', 'round'].includes(e.name) || needsSmoothnessCheck(e.a);
+    case 'neg': return needsSmoothnessCheck(e.a);
+    case 'bin': return needsSmoothnessCheck(e.a) || needsSmoothnessCheck(e.b);
+    default: return false;
+  }
+}
+
+function functionEnv(get: Get, page: Page, x?: Q, stack = new Set<Id>(), y?: Q): EvalEnv {
+  return {
+    ref: id => qOf(get, id), x, y,
+    call: (id, arg) => callFunc(get, page, id, arg, stack),
+    inverse: (id, arg, lo, hi) => {
+      const f = (x: number) => callFunc(get, page, id, q(x), stack)?.v;
+      const a = f(lo), b = f(hi), target = arg.v;
+      if (a === undefined || b === undefined || a === b || target < Math.min(a, b) || target > Math.max(a, b)) return undefined;
+      if (target === a) return q(lo);
+      if (target === b) return q(hi);
+      // 只在用户选中的单调分支上反解，并在返回前核对原函数残差。
+      const increasing = b > a;
+      for (let i = 0; i < 63 && hi - lo > 1e-12 * Math.max(1, Math.abs(lo), Math.abs(hi)); i++) {
+        const mid = (lo + hi) / 2, y = f(mid);
+        if (y === undefined) return undefined;
+        if ((y < target) === increasing) lo = mid;
+        else hi = mid;
+      }
+      const x = (lo + hi) / 2, value = f(x);
+      return value !== undefined && Math.abs(value - target) <= 1e-8 * Math.max(1, Math.abs(target)) ? q(x) : undefined;
+    },
+    slope: (id, arg) => {
+      const f = (x: number) => callFunc(get, page, id, q(x, arg.u), stack)?.v;
+      if (f(arg.v) === undefined) return undefined;
+      const source = functionExpression(page, id);
+      const expr = source && derive(source, true);
+      if (!expr || needsSmoothnessCheck(source)) {
+        const v = numericalSlope(f, arg.v);
+        return v === undefined ? undefined : q(v);
+      }
+      return evalExpr(expr, functionEnv(get, page, arg, stack));
+    },
+  };
 }
 
 const intersectionStraight = (s?: Shape): Straight | undefined => isLine(s) ? s.s : undefined;
@@ -1405,7 +1500,112 @@ function* plotSegments(shape: Extract<Shape, { k: 'paths' }>) {
   }
 }
 
+/** 新建曲线交点按所选第一条曲线的方向编号。旧课件中的交点继续使用其原有定义。 */
+const curveHitCache = new WeakMap<Get, Map<string, Pt[]>>();
+
+export function findCurveIntersections(page: Page, results: Results, a: Id, b: Id, angleUnit?: EvalCtx['angleUnit']): Pt[] {
+  const previous = setRadianMode(angleUnit === 'rad');
+  try { return curveHits(a, b, id => results.get(id) ?? MISSING, page); }
+  finally { setRadianMode(previous); }
+}
+
+function curveHits(a: Id, b: Id, get: Get, page: Page): Pt[] {
+  if (get !== topGet) return findCurveHits(a, b, get, page);
+  let cache = curveHitCache.get(get);
+  if (!cache) { cache = new Map(); curveHitCache.set(get, cache); }
+  const key = a + ':' + b, saved = cache.get(key);
+  if (saved) return saved;
+  const points = findCurveHits(a, b, get, page);
+  cache.set(key, points);
+  return points;
+}
+
+function findCurveHits(a: Id, b: Id, get: Get, page: Page): Pt[] {
+  const graph = (id: Id) => {
+    const d = byId(page, id)?.def;
+    if (d?.k !== 'plot') return undefined;
+    const f = byId(page, d.func)?.def, sys = sh(get, d.sys), shape = sh(get, id);
+    if (f?.k !== 'func' || f.form && f.form !== 'y=f(x)' || sys?.k !== 'sys' || shape?.k !== 'paths') return undefined;
+    const lo = d.lo ?? shape.parameters?.[0]?.[0], hi = d.hi ?? shape.parameters?.at(-1)?.at(-1);
+    if (lo === undefined || hi === undefined || !(hi > lo)) return undefined;
+    return { d, sys, lo, hi, expr: functionExpression(page, d.func), f: functionValue(get, page, d.func) };
+  };
+  const ga = graph(a), gb = graph(b), g = ga ?? gb, other = ga ? sh(get, b) : sh(get, a);
+  const h = ga && gb && ga.d.sys === gb.d.sys ? gb : undefined;
+  const line = intersectionStraight(other), circle = intersectionCircle(other);
+  if (g && (h || line || circle)) {
+    const xy = line && [toSys(g.sys, line.a), toSys(g.sys, line.b)];
+    const lo = Math.max(g.lo, h?.lo ?? g.lo), hi = Math.min(g.hi, h?.hi ?? g.hi);
+    const endpointAllowed = (x: number) => [g, h].every(p => !p || !(p.d.openLo && x <= p.lo || p.d.openHi && x >= p.hi));
+    const map = (x: number) => {
+      const y = g.f(x);
+      return y !== undefined && endpointAllowed(x) ? fromSys(g.sys, x, y) : undefined;
+    };
+    if (hi < lo) return [];
+    if (line && xy?.[0] && xy[1] && Math.abs(xy[0].x - xy[1].x) < 1e-12) {
+      const x = xy[0].x, p = x >= lo && x <= hi ? map(x) : undefined;
+      return p && G.paramOk(line.ext, G.projectParam(line, p) ?? Infinity) ? [p] : [];
+    }
+    const expr: Expr | undefined = g.expr && h?.expr ? { t: 'bin', op: '-', a: g.expr, b: h.expr } : undefined;
+    const env = functionEnv(get, page);
+    let coefficients = expr && polynomial(expr, env);
+    let lineM: number | undefined, lineB: number | undefined;
+    if (xy?.[0] && xy[1]) {
+      lineM = (xy[1].y - xy[0].y) / (xy[1].x - xy[0].x);
+      lineB = xy[0].y - lineM * xy[0].x;
+      coefficients = g.expr && polynomial({ t: 'bin', op: '-', a: g.expr, b: {
+        t: 'bin', op: '+', a: { t: 'bin', op: '*', a: { t: 'num', v: lineM }, b: { t: 'x' } }, b: { t: 'num', v: lineB },
+      } }, env);
+    }
+    const residual = (x: number) => {
+      const y = g.f(x);
+      if (y === undefined || !endpointAllowed(x)) return undefined;
+      if (h) { const w = h.f(x); return w === undefined ? undefined : y - w; }
+      if (lineM !== undefined && lineB !== undefined) return y - lineM * x - lineB;
+      const p = fromSys(g.sys, x, y);
+      return circle && (G.dist(p, circle.c) - circle.r);
+    };
+    const rs = coefficients ? polynomialRoots(coefficients, lo, hi) : approximateRoots(residual, lo, hi, Math.max(g.d.samples, h?.d.samples ?? 0), 1e-10);
+    const points = rs.flatMap(x => {
+      const p = map(x);
+      if (!p || h && h.f(x) === undefined || line && !G.paramOk(line.ext, G.projectParam(line, p) ?? Infinity) || !intersectionOnArc(other, p)) return [];
+      return [p];
+    });
+    if (line && !ga) points.sort((p, q) => (G.projectParam(line, p) ?? 0) - (G.projectParam(line, q) ?? 0));
+    return points;
+  }
+  const sa = sh(get, a), sb = sh(get, b);
+  const segments = (s?: Shape): Straight[] => {
+    if (s?.k === 'line') return [s.s];
+    const paths = s?.k === 'paths' ? s.paths : s?.k === 'poly' && s.pts.length ? [[...s.pts, s.pts[0]]] : [];
+    return paths.flatMap(p => p.slice(1).map((b, i) => ({ a: p[i], b, ext: 'segment' })));
+  };
+  const s = segments(sa), t = segments(sb), ca = intersectionCircle(sa), cb = intersectionCircle(sb), points: Pt[] = [];
+  const add = (p: Pt) => {
+    if (intersectionOnArc(sa, p) && intersectionOnArc(sb, p) && !points.some(q => G.dist(p, q) <= 1e-7)) points.push(p);
+  };
+  if (ca) for (const line of t) G.intersectStraightCircle(line, ca).forEach(add);
+  else if (cb) for (const line of s) G.intersectStraightCircle(line, cb).forEach(add);
+  else {
+    const tagged = t.map(line => ({ line, min: Math.min(line.a.x, line.b.x), max: Math.max(line.a.x, line.b.x) })).sort((x, y) => x.min - y.min);
+    for (const line of s) {
+      const min = Math.min(line.a.x, line.b.x), max = Math.max(line.a.x, line.b.x);
+      for (const next of tagged) {
+        if (line.ext === 'segment' && next.min > max + G.EPS) break;
+        if (line.ext === 'segment' && next.max < min - G.EPS && next.line.ext === 'segment') continue;
+        const p = G.intersectStraights(line, next.line);
+        if (p) add(p);
+      }
+    }
+  }
+  return points;
+}
+
 function evalIntersection(d: Extract<Def, { k: 'inter' }>, get: Get, page: Page): Result {
+  if (d.curve) {
+    const p = curveHits(d.a, d.b, get, page)[d.branch];
+    return p ? OK({ k: 'pt', p }) : UNDEF;
+  }
   const a = sh(get, d.a), b = sh(get, d.b), onArc = intersectionOnArc;
   const sa = intersectionStraight(a), sb = intersectionStraight(b), ca = intersectionCircle(a), cb = intersectionCircle(b);
   let pts: Pt[] = [];
@@ -1564,9 +1764,9 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
   let lo = path?.k === 'line' && path.s.ext === 'line' ? -3 : 0;
   let hi = path?.k === 'line' && path.s.ext !== 'segment' ? 3 : 1;
   // 直线、射线上的驱动点取遍当前视图（四周各留半个视图）：原版 蚶线.gsp 的轨迹画满窗口，按 ±3 个单位只画出一段
-  if (path?.k === 'line' && path.s.ext !== 'segment') {
-    if (d.pathRange) [lo, hi] = d.pathRange;
-    else if (ctx.view) {
+  if (d.pathRange && (d.rangeFraction || path?.k === 'line' && path.s.ext !== 'segment')) [lo, hi] = d.pathRange;
+  else if (path?.k === 'line' && path.s.ext !== 'segment') {
+    if (ctx.view) {
       const range = viewParamRange(path.s, ctx.view);
       if (range) { lo = path.s.ext === 'ray' ? Math.max(0, range[0]) : range[0]; hi = Math.max(lo + 1e-9, range[1]); }
     }
@@ -1601,7 +1801,7 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
   if (!parameter && !continuous && fast && outSlot !== undefined && !Array.isArray(initial[outSlot])) {
     const values = initial.slice();
     for (let i = 0; i <= total; i++) {
-      const u = i / total, t = circleLike ? u * G.TAU : lo + (hi - lo) * u;
+      const u = i / total, t = (lo + (hi - lo) * u) * (circleLike ? G.TAU : 1);
       const p = pathPointAt(path, t); if (!p) continue;
       if (!G.finite(p)) { fast = false; break; }
       values[0] = p;
@@ -1690,7 +1890,7 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
   if (!share) { local = get === topGet ? new Map(results) : new Map(); for (const x of chain) local.delete(x.id); }
   for (let i = 0; i <= lastIndex; i++) {
     const u = i / intervals;
-    const t = circleLike ? u * G.TAU : lo + (hi - lo) * u;
+    const t = (lo + (hi - lo) * u) * (circleLike ? G.TAU : 1);
     sample = i;
     if (!share) { for (let w = written.length - 1; w >= 0; w--) local.delete(written[w]); written = []; }
     let driverValue: Result;
@@ -1732,7 +1932,7 @@ function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, get: Get
       const value = parameter.range[0] + (parameter.range[1] - parameter.range[0]) * u;
       driverValue = Number.isFinite(value) ? OK({ k: 'num', q: q(drv.def.unit === 'angle' ? value * 180 / Math.PI : value, drv.def.unit) }) : UNDEF;
     } else {
-      const t = circleLike ? u * G.TAU : lo + (hi - lo) * u;
+      const t = (lo + (hi - lo) * u) * (circleLike ? G.TAU : 1);
       const p = pathDef?.k === 'pcurve' ? evalPcurvePoint(pathDef, get, page, t) : pathPointAt(path, t, continuous);
       driverValue = p ? OK({ k: 'pt', p }) : UNDEF;
     }
@@ -1874,12 +2074,30 @@ function evalPlot(d: Extract<Def, { k: 'plot' }>, get: Get, page: Page, ctx: Eva
   const toPoint = (u: number, v: number) => functionPlotPoint(sysShape, form, u, v);
   // 图像的样本也用于求交和构造附着点，固定定义域要保留窗口外的样本。
   const stride = Math.max(1, Math.ceil(intervals / maxEvaluations));
-  const shape = sampleFunction(value, lo, hi, intervals, toPoint, [Math.min(...across), Math.max(...across)], stride);
+  const expression = functionExpression(page, d.func);
+  const breaks = expression ? domainBreaks(expression, functionEnv(get, page), lo, hi, id => functionExpression(page, id)).filter(x => {
+    const y = value(x), h = (hi - lo) * 1e-8;
+    const left = value(x - h), right = value(x + h);
+    return y === undefined || left !== undefined && right !== undefined && Math.abs(left - right) > 1e-5 * Math.max(1, Math.abs(y));
+  }).filter(x => x > lo && x < hi) : [];
+  const shape = sampleFunction(value, lo, hi, intervals, toPoint, [Math.min(...across), Math.max(...across)], stride, breaks, d);
+  const openEnds = breaks.flatMap(x => {
+    const h = Math.max(1, Math.abs(x)) * 1e-8;
+    const a = value(x - h), b = value(x + h);
+    return a !== undefined && b !== undefined && Math.abs(a - b) < Math.max(1, Math.abs(a), Math.abs(b)) * 1e-5
+      ? [toPoint(x, (a + b) / 2)] : [];
+  });
+  for (const [enabled, x] of [[d.openLo, d.lo], [d.openHi, d.hi]] as const) {
+    if (!enabled || x === undefined) continue;
+    const y = value(x);
+    if (y !== undefined) openEnds.push(toPoint(x, y));
+  }
+  if (openEnds.length) shape.openEnds = openEnds;
   if (d.endpointMark === 0) return OK(shape);
   const arrows: [Pt, Pt][] = [];
   const tangent = (hi - lo) / Math.max(intervals, 100);
   for (const [end, inner] of [[d.lo, lo + tangent], [d.hi, hi - tangent]] as const) {
-    if (end === undefined || end < visibleMin || end > visibleMax) continue;
+    if (end === undefined || end === d.lo && d.openLo || end === d.hi && d.openHi || end < visibleMin || end > visibleMax) continue;
     const a = value(end), b = value(inner);
     if (a !== undefined && b !== undefined && Number.isFinite(a) && Number.isFinite(b)) arrows.push([toPoint(end, a), toPoint(inner, b)]);
   }
@@ -1950,6 +2168,7 @@ function evalMeasure(d: Extract<Def, { k: 'measure' }>, get: Get, page: Page, an
     }
     case 'area': {
       const s = sh(get, r0);
+      if (s?.k === 'region') return num(s.area * s.scale / (CM * CM));
       if (s?.k === 'poly') return num(G.polygonArea(s.pts) / (CM * CM), 'none');
       if (s?.k === 'disk') return num((Math.PI * s.r * s.r) / (CM * CM));
       if (s?.k === 'circle') return num((Math.PI * s.c.r * s.c.r) / (CM * CM));
@@ -2011,6 +2230,13 @@ function evalMeasure(d: Extract<Def, { k: 'measure' }>, get: Get, page: Page, an
       }
       if (isCirc(sp)) {
         const c = toSys(s, sp.c.c); if (!c) return UNDEF;
+        const a = G.dot(s.ux, s.ux), b = 2 * G.dot(s.ux, s.uy), c2 = G.dot(s.uy, s.uy);
+        if (Math.abs(a - c2) > a * 1e-12 || Math.abs(b) > a * 1e-12) {
+          const x = '(x ' + (c.x < 0 ? '+ ' : '− ') + fmt(Math.abs(c.x)) + ')';
+          const y = '(y ' + (c.y < 0 ? '+ ' : '− ') + fmt(Math.abs(c.y)) + ')';
+          const mixed = Math.abs(b) <= a * 1e-12 ? '' : (b < 0 ? ' − ' : ' + ') + Number((Math.abs(b) / a).toPrecision(10)) + x + y;
+          return OK({ k: 'text', text: x + '²' + mixed + ' + ' + Number((c2 / a).toPrecision(10)) + y + '² = ' + Number((sp.c.r ** 2 / a).toPrecision(10)) });
+        }
         const r = sp.c.r / Math.hypot(s.ux.x, s.ux.y);
         return OK({ k: 'text', text: `(x ${c.x < 0 ? '+' : '-'} ${fmt(Math.abs(c.x))})² + (y ${c.y < 0 ? '+' : '-'} ${fmt(Math.abs(c.y))})² = ${fmt(r * r)}`, eq: { kind: 'circle', cx: c.x, cy: c.y, r } });
       }

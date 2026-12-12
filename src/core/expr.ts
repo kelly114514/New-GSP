@@ -8,10 +8,18 @@ export type Expr =
   | { t: 'num'; v: number; u?: Unit; ang?: true; c?: 'pi' | 'e' }   // c：原版的常量记号 π、e（令牌 0x0d、0x0e）   // ang：导函数里度与弧度的换算系数，弧度制文档里取 1
   | { t: 'ref'; id: number }
   | { t: 'x' }
+  | { t: 'y' }
+  | { t: 'conditional'; test: Expr; yes: Expr; no: Expr }
+  | { t: 'relation'; op: Relation; a: Expr; b: Expr }
+  | { t: 'choice'; op: 'min' | 'max'; a: Expr; b: Expr }
+  | { t: 'slope'; func: number; a: Expr }
+  | { t: 'inverse'; func: number; a: Expr; lo: number; hi: number }
   | { t: 'neg'; a: Expr }
   | { t: 'bin'; op: '+' | '-' | '*' | '/' | '^'; a: Expr; b: Expr }
   | { t: 'fn'; name: string; a: Expr }
   | { t: 'call'; func: number; a: Expr };
+
+export type Relation = '<' | '<=' | '>' | '>=' | '=' | '!=' | '&&' | '||';
 
 export const FUNCS = ['sin', 'cos', 'tan', 'sec', 'csc', 'cot', 'arcsin', 'arccos', 'arctan', 'sqrt', 'abs', 'ln', 'log', 'exp', 'sgn', 'round', 'trunc'] as const;
 const FUNC_SET = new Set<string>(FUNCS);
@@ -21,9 +29,11 @@ export const cmToPx = (cm: number): number => cm * 96 / 2.54;
 export function exprRefs(e: Expr, out: number[] = []): number[] {
   switch (e.t) {
     case 'ref': if (!out.includes(e.id)) out.push(e.id); break;
-    case 'neg': case 'fn': exprRefs(e.a, out); break;
+    case 'conditional': exprRefs(e.test, out); exprRefs(e.yes, out); exprRefs(e.no, out); break;
+    case 'relation': case 'choice':
     case 'bin': exprRefs(e.a, out); exprRefs(e.b, out); break;
-    case 'call': if (!out.includes(e.func)) out.push(e.func); exprRefs(e.a, out); break;
+    case 'neg': case 'fn': exprRefs(e.a, out); break;
+    case 'inverse': case 'slope': case 'call': if (!out.includes(e.func)) out.push(e.func); exprRefs(e.a, out); break;
   }
   return out;
 }
@@ -31,6 +41,9 @@ export function exprRefs(e: Expr, out: number[] = []): number[] {
 export interface EvalEnv {
   ref(id: number): Q | undefined;
   x?: Q;
+  y?: Q;
+  slope?(func: number, arg: Q): Q | undefined;
+  inverse?(func: number, arg: Q, lo: number, hi: number): Q | undefined;
   call?(func: number, arg: Q): Q | undefined;
 }
 
@@ -69,6 +82,39 @@ function evalIn(e: Expr, env: EvalEnv): Q | undefined {
     case 'num': return Number.isFinite(e.v) ? (e.ang && radianMode ? q(1) : inMode(q(e.v, e.u ?? 'none'))) : undefined;
     case 'ref': return inMode(env.ref(e.id));
     case 'x': return inMode(env.x);
+    case 'y': return inMode(env.y);
+    case 'conditional': {
+      const test = evalIn(e.test, env);
+      return test === undefined ? undefined : evalIn(test.v ? e.yes : e.no, env);
+    }
+    case 'relation': {
+      const a = evalIn(e.a, env);
+      if (!a) return undefined;
+      if (e.op === '&&' && !a.v || e.op === '||' && a.v) return q(Number(!!a.v));
+      const b = evalIn(e.b, env);
+      if (!b) return undefined;
+      switch (e.op) {
+        case '<': return q(Number(a.v < b.v));
+        case '<=': return q(Number(a.v <= b.v));
+        case '>': return q(Number(a.v > b.v));
+        case '>=': return q(Number(a.v >= b.v));
+        case '=': return q(Number(a.v === b.v));
+        case '!=': return q(Number(a.v !== b.v));
+        default: return q(Number(!!b.v));
+      }
+    }
+    case 'choice': {
+      const a = evalIn(e.a, env), b = evalIn(e.b, env);
+      return a && b ? (e.op === 'min' ? a.v <= b.v : a.v >= b.v) ? a : b : undefined;
+    }
+    case 'inverse': {
+      const a = evalIn(e.a, env);
+      return a && inMode(env.inverse?.(e.func, evalOut(a), e.lo, e.hi));
+    }
+    case 'slope': {
+      const a = evalIn(e.a, env);
+      return a && inMode(env.slope?.(e.func, evalOut(a)));
+    }
     case 'neg': { const a = evalExpr(e.a, env); return a && q(-a.v, a.u); }
     case 'bin': {
       const a = evalExpr(e.a, env), b = evalExpr(e.b, env);
@@ -113,6 +159,7 @@ function evalIn(e: Expr, env: EvalEnv): Q | undefined {
     }
   }
 }
+const evalOut = (a: Q): Q => radianMode && a.u === 'angle' ? q(a.v * 180 / Math.PI, 'angle') : a;
 const finiteQ = (v: number, u: Unit): Q | undefined => (Number.isNaN(v) ? undefined : q(v, u));
 
 // ---------------- 文本 <-> AST ----------------
@@ -127,6 +174,12 @@ export function exprToText(e: Expr, nameOf: (id: number) => string, parentPrec =
     }
     case 'ref': return nameOf(e.id);
     case 'x': return varName;
+    case 'y': return 'y';
+    case 'conditional': return 'if(' + [e.test, e.yes, e.no].map(x => exprToText(x, nameOf, 0, varName)).join(', ') + ')';
+    case 'choice': return e.op + '(' + [e.a, e.b].map(x => exprToText(x, nameOf, 0, varName)).join(', ') + ')';
+    case 'relation': return '(' + exprToText(e.a, nameOf, 0, varName) + ' ' + e.op + ' ' + exprToText(e.b, nameOf, 0, varName) + ')';
+    case 'inverse': return nameOf(e.func) + '⁻¹(' + exprToText(e.a, nameOf, 0, varName) + '; ' + e.lo + ' ≤ t ≤ ' + e.hi + ')';
+    case 'slope': return nameOf(e.func) + "'(" + exprToText(e.a, nameOf, 0, varName) + ')';
     case 'neg': {
       const text = '-' + exprToText(e.a, nameOf, 3, varName);
       return parentPrec >= EXPR_PRECEDENCE['^'] ? `(${text})` : text;
@@ -150,20 +203,19 @@ export interface ParseOpts {
   /** 把函数名解析成用户函数 ID。 */
   funcs?(name: string): number | undefined;
   variable?: string;
+  secondary?: boolean;
 }
 export class ParseError extends Error {}
 
 export function parseExpr(text: string, o: ParseOpts): Expr {
   const names = [...(o.names ?? [])].sort((a, b) => b.length - a.length);
-  const src = text.replace(/\s+/g, ' ').trim();
+  const src = text.replace(/[≤≥≠]/g, c => ({ '≤': '<=', '≥': '>=', '≠': '!=' })[c]!).replace(/\s+/g, ' ').trim();
   let i = 0;
   const peek = () => src[i] ?? '';
   const skip = () => { while (src[i] === ' ') i++; };
-  function argument(): Expr {
-    i++; const a = sum(); skip();
-    if (peek() !== ')') throw new ParseError('缺少右括号');
-    i++; return a;
-  }
+  function argument(): Expr { i++; const a = logicalOr(); closeArgument(); return a; }
+  function closeArgument() { skip(); if (peek() !== ')') throw new ParseError('缺少右括号'); i++; }
+  function comma() { skip(); if (peek() !== ',') throw new ParseError('此处需要逗号'); i++; }
   function primary(): Expr {
     skip();
     const c = peek();
@@ -181,12 +233,12 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
     }
     for (const n of names) if (n && src.startsWith(n, i) && !/[A-Za-z0-9_]/.test(src[i + n.length] ?? '') ) {
       const end = i + n.length, call = src.slice(end).trimStart().startsWith('(');
-      if (call && FUNC_SET.has(n.toLowerCase())) continue;
+      if (call && (FUNC_SET.has(n.toLowerCase()) || ['if', 'min', 'max'].includes(n.toLowerCase()))) continue;
       if (call) {
         const func = o.funcs?.(n);
         if (func !== undefined) { i = end; skip(); return { t: 'call', func, a: argument() }; }
       }
-      if (n === (o.variable ?? 'x') && !call) continue;
+      if ((n === (o.variable ?? 'x') || o.secondary && n === 'y') && !call) continue;
       const id = o.resolve(n);
       if (id !== undefined) {
         i = end;
@@ -197,7 +249,14 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
     if (m) {
       const w = m[0];
       i += w.length; skip();
-      if (FUNC_SET.has(w.toLowerCase())) {
+      const name = w.toLowerCase();
+      if (peek() === '(' && (name === 'if' || name === 'min' || name === 'max')) {
+        i++; const a = logicalOr(); comma(); const b = logicalOr();
+        if (name === 'if') { comma(); const no = logicalOr(); closeArgument(); return { t: 'conditional', test: a, yes: b, no }; }
+        closeArgument(); return { t: 'choice', op: name, a, b };
+      }
+      if (o.secondary && w === 'y' && peek() !== '(') return { t: 'y' };
+      if (FUNC_SET.has(name)) {
         if (peek() !== '(') throw new ParseError(`${w} 后需要括号`);
         return { t: 'fn', name: w.toLowerCase(), a: argument() };
       }
@@ -245,15 +304,51 @@ export function parseExpr(text: string, o: ParseOpts): Expr {
       else return a;
     }
   }
+  function comparison(): Expr {
+    let previous = sum();
+    let result: Expr | undefined;
+    for (;;) {
+      skip();
+      const op = /^(<=|>=|!=|==|=|<|>)/.exec(src.slice(i))?.[0];
+      if (!op) return result ?? previous;
+      i += op.length;
+      const next = sum(), relation: Expr = { t: 'relation', op: (op === '==' ? '=' : op) as Relation, a: previous, b: next };
+      result = result ? { t: 'relation', op: '&&', a: result, b: relation } : relation;
+      previous = next;
+    }
+  }
+  function and(): Expr {
+    let a = comparison(); skip();
+    while (src.startsWith('&&', i)) { i += 2; a = { t: 'relation', op: '&&', a, b: comparison() }; skip(); }
+    return a;
+  }
+  function logicalOr(): Expr {
+    let a = and(); skip();
+    while (src.startsWith('||', i)) { i += 2; a = { t: 'relation', op: '||', a, b: and() }; skip(); }
+    return a;
+  }
   if (!src) throw new ParseError('表达式为空');
-  const e = sum(); skip();
+  const e = logicalOr(); skip();
   if (i < src.length) throw new ParseError(`多余的内容：${src.slice(i)}`);
   return e;
 }
 
 /** 表达式里用到的变量是否包含 x（决定是函数还是计算）。 */
 export function usesX(e: Expr): boolean {
-  switch (e.t) { case 'x': return true; case 'neg': case 'fn': return usesX(e.a); case 'bin': return usesX(e.a) || usesX(e.b); case 'call': return usesX(e.a); default: return false; }
+  switch (e.t) { case 'x': case 'y': return true; case 'neg': case 'fn': return usesX(e.a); case 'bin': case 'relation': case 'choice': return usesX(e.a) || usesX(e.b); case 'call': case 'inverse': case 'slope': return usesX(e.a); case 'conditional': return usesX(e.test) || usesX(e.yes) || usesX(e.no); default: return false; }
+}
+
+const TRIG_FUNCTIONS = new Set(['sin', 'cos', 'tan', 'sec', 'csc', 'cot']);
+
+/** 三角函数的输入随自变量变化时，适合用弧度横轴。 */
+export function usesTrigInput(e: Expr): boolean {
+  switch (e.t) {
+    case 'fn': return (TRIG_FUNCTIONS.has(e.name) && usesX(e.a)) || usesTrigInput(e.a);
+    case 'bin': case 'relation': case 'choice': return usesTrigInput(e.a) || usesTrigInput(e.b);
+    case 'neg': case 'call': case 'inverse': case 'slope': return usesTrigInput(e.a);
+    case 'conditional': return usesTrigInput(e.test) || usesTrigInput(e.yes) || usesTrigInput(e.no);
+    default: return false;
+  }
 }
 
 /** 显示单位与精度（参数选项 → 单位）。内部始终按度、厘米存放，这里只影响显示。 */
@@ -294,29 +389,44 @@ export function formatArea(value: number, digits?: number, prefs = display): str
 }
 
 /** 对自变量求导（定义导函数）。调用其它函数时返回 undefined。三角函数按“度”计算，所以多一个 π/180。 */
-export function derive(e: Expr): Expr | undefined {
+export function derive(e: Expr, allowCalls = false): Expr | undefined {
+  const diff = (e: Expr) => derive(e, allowCalls);
   const num = (v: number): Expr => ({ t: 'num', v }), bin = (op: '+' | '-' | '*' | '/' | '^', a: Expr, b: Expr): Expr => ({ t: 'bin', op, a, b });
   const rad: Expr = { t: 'num', v: Math.PI / 180, ang: true }, deg: Expr = { t: 'num', v: 180 / Math.PI, ang: true };
   switch (e.t) {
-    case 'num': case 'ref': return num(0);
+    case 'num': case 'ref': case 'y': return num(0);
     case 'x': return num(1);
-    case 'neg': { const a = derive(e.a); return a && simplify({ t: 'neg', a }); }
-    case 'call': return undefined;
+    case 'neg': { const a = diff(e.a); return a && simplify({ t: 'neg', a }); }
+    case 'call': {
+      const a = allowCalls ? diff(e.a) : undefined;
+      return a && simplify(bin('*', { t: 'slope', func: e.func, a: e.a }, a));
+    }
+    case 'conditional': {
+      const yes = diff(e.yes), no = diff(e.no);
+      return yes && no ? { ...e, yes, no } : undefined;
+    }
+    case 'choice': return diff({ t: 'conditional', test: { t: 'relation', op: e.op === 'min' ? '<=' : '>=', a: e.a, b: e.b }, yes: e.a, no: e.b });
+    case 'inverse': {
+      const a = allowCalls ? diff(e.a) : undefined;
+      return a && simplify(bin('/', a, { t: 'slope', func: e.func, a: e }));
+    }
+    case 'relation': case 'slope': return undefined;
     case 'bin': {
-      const a = derive(e.a), b = derive(e.b);
+      const a = diff(e.a), b = diff(e.b);
       if (!a || !b) return undefined;
       switch (e.op) {
         case '+': case '-': return simplify(bin(e.op, a, b));
         case '*': return simplify(bin('+', bin('*', a, e.b), bin('*', e.a, b)));
         case '/': return simplify(bin('/', bin('-', bin('*', a, e.b), bin('*', e.a, b)), bin('^', e.b, num(2))));
         case '^':
+          if (!usesX(e.b)) return simplify(bin('*', bin('*', e.b, bin('^', e.a, simplify(bin('-', e.b, num(1))))), a));
           if (e.b.t === 'num') return simplify(bin('*', bin('*', e.b, bin('^', e.a, num(e.b.v - 1))), a));
           return simplify(bin('*', e, bin('+', bin('*', b, { t: 'fn', name: 'ln', a: e.a }), bin('/', bin('*', e.b, a), e.a))));
       }
       return undefined;
     }
     case 'fn': {
-      const a = derive(e.a); if (!a) return undefined;
+      const a = diff(e.a); if (!a) return undefined;
       const u = e.a, fn = (name: string, x: Expr): Expr => ({ t: 'fn', name, a: x }), one = num(1);
       const out = ((): Expr | undefined => {
         switch (e.name) {

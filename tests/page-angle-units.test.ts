@@ -3,6 +3,9 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/core/store';
 import { DEFAULT_DISPLAY, pageDisplay } from '../src/core/model';
+import { addFunction, createSystem, functionPlotSystem } from '../src/core/construct';
+import { evalFunction, initialPlotDomain } from '../src/core/engine';
+import { parseExpr } from '../src/core/expr';
 import { decodeGsp, encodeFile, encodeNgsp, decodeFile } from '../src/gsp/codec';
 import { compareContent } from '../src/gsp/semantic';
 
@@ -47,12 +50,43 @@ describe('多页角度单位', () => {
     st.add({ k: 'calc', expr: { t: 'fn', name: 'sin', a: { t: 'num', v: 30 } }, unit: 'none' }, { at: { x: 10, y: 5 } });
     st.doc.settings.display = { ...DEFAULT_DISPLAY };
     st.doc.pages[0].display = { angleUnit: 'rad' };
-    const second = structuredClone(st.doc.pages[0]); second.name = '2'; second.display = { angleUnit: 'deg' }; st.doc.pages.push(second);
+    const second = structuredClone(st.doc.pages[0]); second.name = '2'; delete second.display; st.doc.pages.push(second);
     const encoded = encodeFile(st.doc, undefined);
     if (!encoded.ok) throw new Error(encoded.reason);
     const decoded = decodeGsp(encoded.bytes).doc;
     expect(decoded.pages.map(p => p.display?.angleUnit)).toEqual(['rad', 'deg']);
     expect(compareContent(st.doc, decoded)).toEqual([]);
+  });
+
+  it.each(['新建', '方形', '矩形'])('首个三角函数与横轴 π 刻度可保存和撤消（%s坐标系）', grid => {
+    const st = new Store();
+    const distance = (name: string, value: number, y: number) => st.add({ k: 'param', value, unit: 'distance', name, showEdit: true }, { at: { x: 10, y } }).id;
+    const original = grid === '新建' ? undefined : createSystem(st, undefined, { unit: distance('d', 2, 35), unitY: grid === '矩形' ? distance('h', 3, 60) : undefined });
+    const piAxis = grid === '矩形' ? { grid: 'tri' } : { piX: true };
+    st.addPage(false);
+    st.switchPage(0);
+    const { func, sys } = st.run('绘制新函数', () => {
+      const func = addFunction(st, { k: 'func', name: 'f', param: 'x', expr: parseExpr('sin(x)', { resolve: () => undefined }) }, { label: 'f', at: { x: 10, y: 5 } });
+      const sys = functionPlotSystem(st);
+      const domain = initialPlotDomain(st.results.get(sys.id)?.shape, st.ctx.view, false);
+      st.add({ k: 'plot', func: func.id, sys: sys.id, samples: 750, ...domain });
+      return { func, sys };
+    });
+    if (original) expect(sys.id).toBe(original.id);
+    expect(st.ctx.angleUnit).toBe('rad');
+    expect(evalFunction(st.page, st.results, func.id, Math.PI / 2, st.ctx.angleUnit)).toBeCloseTo(1, 10);
+    expect(sys.def).toMatchObject({ k: 'sys', ...piAxis });
+    const encoded = encodeFile(st.doc, undefined);
+    if (!encoded.ok) throw new Error(encoded.reason);
+    const decoded = decodeGsp(encoded.bytes).doc;
+    expect(decoded.pages.map(page => pageDisplay(decoded, page).angleUnit)).toEqual(['rad', 'deg']);
+    expect(decoded.pages[0].objects.find(o => o.def.k === 'sys')?.def).toMatchObject(piAxis);
+    st.doUndo();
+    expect(st.ctx.angleUnit).toBe('deg');
+    expect(st.coordinateSystem?.def ?? {}).not.toHaveProperty('piX');
+    st.doRedo();
+    expect(st.ctx.angleUnit).toBe('rad');
+    expect(st.coordinateSystem?.def).toMatchObject(piAxis);
   });
 
   it('只有页面单位、没有旧文档设置时也可以无损写回', () => {

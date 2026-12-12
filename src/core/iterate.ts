@@ -1,13 +1,13 @@
 /** 迭代的构造：挑原象、找目标、算 body、创建迭代对象和迭代象；增加/减少迭代。 */
 import type { Store } from './store';
-import { ancestors, byId, descendants, isPathDef, isPointDef, type Def, type Id, type Obj } from './model';
+import { ancestors, byId, descendants, isMeasureDef, isPathDef, isPointDef, type Def, type Id, type Obj } from './model';
 
 /** 能当原象的对象：自由点、路径上的点、参数、计算结果。其它点（中点、交点、变换得到的点…）由原象推出，不能再当原象。 */
 export function canBePreimage(o: Obj): boolean {
   const k = o.def.k;
   return k === 'free' || k === 'onpath' || k === 'param' || k === 'calc';
 }
-export const isNumericObj = (o: Obj) => o.def.k === 'param' || o.def.k === 'calc' || o.def.k === 'measure';
+export const isNumericObj = (o: Obj) => isMeasureDef(o.def);
 
 export interface IterSetup {
   pre: Id[];

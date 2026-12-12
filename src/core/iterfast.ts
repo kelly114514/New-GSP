@@ -65,6 +65,7 @@ function compileExpr(e: Expr, slotOf: (id: Id) => number, funcOf: (id: Id) => Ev
       return () => c;
     }
     case 'ref': { const s = slotOf(e.id); return radian && unitOf?.(e.id) === 'angle' ? v => (v[s] * Math.PI) / 180 : v => v[s]; }
+    case 'y': case 'conditional': case 'relation': case 'choice': case 'inverse': case 'slope': return fail();
     case 'x': return allowX ? (_v, x) => x : fail();
     case 'neg': { const a = sub(e.a); return (v, x) => { const r = a(v, x); return r !== r ? NaN : -r; }; }
     case 'bin': {
@@ -234,6 +235,7 @@ function compile(iter: Extract<Def, { k: 'iterate' }>, page: Page): FastProgram 
     switch (e.t) {
       case 'num': return e.ang && radian ? 'none' : e.u === 'distance' ? fail() : e.u ?? 'none';
       case 'ref': return unitOf(e.id);
+      case 'y': case 'conditional': case 'relation': case 'choice': case 'inverse': case 'slope': return fail();
       case 'x': return 'none';
       case 'neg': return exprUnit(e.a);
       case 'bin': {

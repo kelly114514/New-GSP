@@ -2,7 +2,7 @@
  * 原版在画板上以这种排版显示没有自定义标签的计算和函数定义（截图 example-36.gsp 的 e 的 −x²/2 次方，
  * example-10.gsp 的 5·sin(…)/√(x²+y²+1)）。尺寸比例按截图估计。 */
 import type { Expr } from '../core/expr';
-import { fmtNum } from '../core/expr';
+import { exprToText, fmtNum } from '../core/expr';
 
 export interface MathBox { w: number; asc: number; desc: number; draw(ctx: CanvasRenderingContext2D, x: number, base: number): void }
 export interface MathOpts { font: string; size: number; nameOf(id: number): string; varName: string; italicVars: boolean; italicNameOf?(id: number): boolean; ratioOf?(id: number): [string, string] | undefined }
@@ -109,6 +109,7 @@ export function layoutExpr(ctx: CanvasRenderingContext2D, e: Expr, o: MathOpts, 
         : name(ctx, o.nameOf(e.id), o.font, size, o.italicVars);
     }
     case 'x': return text(ctx, o.varName, o.font, size, o.italicVars);
+    case 'y': case 'conditional': case 'relation': case 'choice': case 'inverse': case 'slope': return text(ctx, exprToText(e, o.nameOf, 0, o.varName), plain, size);
     case 'neg': {
       const inner = L(e.a, 3);
       const wrap = e.a.t === 'bin' && PREC[e.a.op] <= 1;

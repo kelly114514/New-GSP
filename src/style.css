@@ -179,3 +179,20 @@ html, body { height: 100%; margin: 0; overflow: hidden; font: 13px 'Segoe UI', '
 .ipop .ick { width: 14px; text-align: center; }
 .ipop .ikey { margin-left: auto; color: #777; padding-left: 16px; }
 .ipop .isep { border-top: 1px solid #ccc; margin: 3px 0; }
+
+/* 二维数学面板 */
+.gsp-math-fields { display: grid; gap: 9px; }
+.gsp-math-field { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(9em, 1.7fr); align-items: center; gap: 8px; }
+.gsp-math-field[hidden] { display: none; }
+.gsp-math-field > :is(input, select, textarea) { min-width: 0; }
+.gsp-math-steps { display: grid; gap: 3px; max-height: 13em; overflow: auto; }
+.gsp-math-steps > button { text-align: left; }
+.gsp-math-details { max-height: 13em; overflow: auto; }
+.gsp-slider-panel {
+  position: fixed; z-index: 12; right: 20px; bottom: 38px; padding: 12px;
+  display: grid; gap: 8px; background: #fff; color: #182334;
+  border: 1px solid #aab5c4; box-shadow: 0 3px 12px #20314730;
+}
+.gsp-slider-panel .gsp-math-field { display: flex; }
+.gsp-slider-panel input[type=number] { width: 5em; }
+.gsp-slider-panel input[type=range] { width: 13em; }
