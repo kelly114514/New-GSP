@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { resolve } from 'node:path';
 import { decode as decodePng } from 'fast-png';
 import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
@@ -39,7 +40,7 @@ describe('原版页面剩余对象的证据回归', () => {
     }
   });
   const fixture = resolve(import.meta.dirname, '../../reference/raw/runtime/fixtures-p1/arc-measure.gsp');
-  it.skipIf(!existsSync(fixture))('原版新建三点弧，度量→弧长，方法44读取与重新写入', () => {
+  it.skipIf(!localFixture(fixture))('原版新建三点弧，度量→弧长，方法44读取与重新写入', () => {
     const doc = decodeGsp(new Uint8Array(readFileSync(fixture))).doc;
     const measure = doc.pages[0].objects.at(-1)!;
     expect(measure.def).toEqual({ k: 'measure', m: 'arclength', refs: [4] });
@@ -48,7 +49,7 @@ describe('原版页面剩余对象的证据回归', () => {
     expect(decodeGsp(encodeGsp(doc)).doc.pages[0].objects.at(-1)?.def).toEqual(measure.def);
   });
   const old = resolve(import.meta.dirname, '../../sketchpad5/Samples/4.x实例/经典实例.gsp');
-  it.skipIf(!existsSync(old))('旧课件的8002位图变为可渲染BMP，保留像素载荷', () => {
+  it.skipIf(!localFixture(old))('旧课件的8002位图变为可渲染BMP，保留像素载荷', () => {
     const doc = decodeGsp(new Uint8Array(readFileSync(old))).doc;
     const image = doc.pages.flatMap(p => p.objects).find(o => o.def.k === 'image' && o.def.mime === 'image/bmp');
     expect(image?.def.k).toBe('image');

@@ -22,6 +22,7 @@ export type MathDef =
   | { op: 'area'; source: Id }
   | { op: 'boundary'; source: Id }
   | { op: 'band'; source: Id; sys: Id; count: number }
+  | { op: 'circle-tangent'; sources: [Id, Id]; branch: number }
   | { op: 'common-tangent'; sources: [Id, Id]; branch: number }
   | { op: 'ellipse-tangent'; sources: [Id, Id] }
   | { op: 'implicit-tangent'; sources: [Id, Id] }
@@ -79,7 +80,7 @@ export function mathClass(d: MathDef) {
     case 'inequality': case 'region': case 'band': return 'interior';
     case 'sample': case 'dataset': case 'sequence': case 'residual': return 'table';
     case 'area': return 'measure';
-    case 'ellipse-tangent': case 'implicit-tangent': case 'common-tangent': return 'straight';
+    case 'ellipse-tangent': case 'implicit-tangent': case 'circle-tangent': case 'common-tangent': return 'straight';
     case 'conic-equation': return 'measure';
     case 'analysis': return d.method === 'roots' || d.method === 'extrema' || d.method === 'monotonic'
       ? d.branch === undefined ? 'table' : 'measure' : 'measure';
@@ -106,6 +107,7 @@ export function mathName(d: MathDef): string {
     case 'ellipse-tangent': return '椭圆切线';
     case 'implicit-tangent': return '隐式曲线切线';
     case 'conic-equation': return '椭圆方程';
+    case 'circle-tangent': return '圆的切线';
     case 'common-tangent': return '公切线';
     case 'sequence': return '迭代序列';
     case 'scatter': return d.row === undefined ? '散点集' : '表中点';
@@ -178,8 +180,8 @@ export function evaluateMath(d: MathDef, ctx: MathContext): Shape | undefined {
       if (!finite(x)) return undefined;
       const y = ctx.call(d.source, x), slope = ctx.slope(d.source, x);
       if (!finite(y) || !finite(slope)) return undefined;
-      const a = inPage(sys, x, y), tangent = G.add(sys.ux, G.mul(sys.uy, slope));
-      const delta = d.op === 'normal' ? { x: -tangent.y, y: tangent.x } : tangent;
+      const a = inPage(sys, x, y);
+      const delta = d.op === 'normal' ? G.sub(sys.uy, G.mul(sys.ux, slope)) : G.add(sys.ux, G.mul(sys.uy, slope));
       return { k: 'line', s: { a, b: G.add(a, delta), ext: 'line' } };
     }
     case 'sample': {
@@ -243,6 +245,19 @@ export function evaluateMath(d: MathDef, ctx: MathContext): Shape | undefined {
     case 'area': {
       const s = get(d.source);
       return number(s?.k === 'region' ? s.area : undefined);
+    }
+    case 'circle-tangent': {
+      const a = p(d.sources[0]), circle = get(d.sources[1]);
+      if (!a || circle?.k !== 'circle') return undefined;
+      const { c, r } = circle.c, v = G.sub(a, c), distance = G.len(v);
+      if (r <= G.EPS || distance < r - G.EPS) return undefined;
+      // 圆上两支合并，保留第一支。移到圆外后第二支自动恢复。
+      const onCircle = Math.abs(distance - r) <= G.EPS;
+      if (onCircle && d.branch === 1) return undefined;
+      const radial = G.mul(v, 1 / distance);
+      const side = onCircle ? 0 : (d.branch === 1 ? -1 : 1) * Math.sqrt((distance - r) * (distance + r));
+      const direction = G.add(G.mul(radial, -side), G.mul({ x: -radial.y, y: radial.x }, r));
+      return { k: 'line', s: { a, b: G.add(a, direction), ext: 'line' } };
     }
     case 'common-tangent': {
       const a = get(d.sources[0]), b = get(d.sources[1]);
@@ -344,13 +359,16 @@ export function evaluateMath(d: MathDef, ctx: MathContext): Shape | undefined {
       };
       if (d.method === 'x' || d.method === 'y') return number(coordinates(u)?.[d.method]);
       if (!v) return undefined;
-      if (d.method === 'dot') {
+      let w: Pt;
+      if (d.method === 'dot' || d.method === 'project') {
         const c = coordinates(u), e = coordinates(v);
-        return c && e ? number(G.dot(c, e)) : undefined;
-      }
-      const length2 = G.dot(v, v);
-      if (d.method === 'project' && length2 < G.EPS ** 2) return undefined;
-      const w = d.method === 'sum' ? G.add(u, v) : d.method === 'difference' ? G.sub(u, v) : G.mul(v, G.dot(u, v) / length2);
+        if (!c || !e) return undefined;
+        const dot = G.dot(c, e);
+        if (d.method === 'dot') return number(dot);
+        const length2 = G.dot(e, e);
+        if (!length2) return undefined;
+        w = G.mul(v, dot / length2);
+      } else w = d.method === 'sum' ? G.add(u, v) : G.sub(u, v);
       return { k: 'line', s: { a: a.a, b: G.add(a.a, w), ext: 'segment' } };
     }
     case 'sequence': {
@@ -436,7 +454,17 @@ function integrate(f: Scalar, lo: number, hi: number, tolerance: number): number
     const c = (a + b) / 2, l = f((a + c) / 2), r = f((c + b) / 2);
     if (!finite(l) || !finite(r)) return undefined;
     const left = simpson(c - a, u, l, m), right = simpson(b - c, m, r, v), diff = left + right - whole;
-    if (Math.abs(diff) <= 15 * tol) return left + right + diff / 15;
+    if (Math.abs(diff) <= 15 * tol) {
+      // 五个等距样本可能恰好全在波峰或零点，用三点高斯求积独立核对。
+      budget -= 2;
+      if (budget < 0) return undefined;
+      const offset = (b - a) * Math.sqrt(3 / 5) / 2;
+      const low = f(c - offset), high = f(c + offset);
+      if (!finite(low) || !finite(high)) return undefined;
+      const gauss = (b - a) * (5 * (low + high) + 8 * m) / 18;
+      const estimate = left + right + diff / 15;
+      if (Math.abs(gauss - estimate) <= tol) return estimate;
+    }
     if (!depth) return undefined;
     const x = rec(a, c, u, l, m, left, tol / 2, depth - 1), y = rec(c, b, m, r, v, right, tol / 2, depth - 1);
     return finite(x) && finite(y) ? x + y : undefined;
@@ -492,7 +520,9 @@ function geometricPoint(d: Extract<MathDef, { op: 'point' }>, ctx: MathContext, 
     const circle = ctx.get(j);
     if (circle?.k !== 'circle') return undefined;
     const { c, r } = circle.c, v = G.sub(a, c), n = G.dot(v, v);
-    if (n < r * r || n === 0) return undefined;
+    if (n === 0 || r <= G.EPS) return undefined;
+    if (Math.abs(Math.sqrt(n) - r) <= G.EPS) return a;
+    if (n < r * r) return undefined;
     return G.add(c, G.add(G.mul(v, r * r / n), G.mul({ x: -v.y, y: v.x }, (d.branch === 1 ? -1 : 1) * r * Math.sqrt(n - r * r) / n)));
   }
   if (!b) return undefined;

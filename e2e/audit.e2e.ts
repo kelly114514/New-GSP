@@ -2,13 +2,12 @@
 import { expect, test, type Page } from '@playwright/test';
 import { decodeGsp, encodeFile } from '../src/gsp/codec';
 
-declare global { interface Window { __app: any } }
 
 test.beforeEach(async ({ page }) => { await page.goto('/'); await page.evaluate(() => { try { localStorage.clear(); } catch { /* */ } }); await page.goto('/'); await page.waitForFunction(() => !!window.__app); });
 
 const exec = (page: Page, id: number, shift = false) => page.evaluate(([i, s]) => window.__app.exec(i, s), [id, shift] as const);
 const select = (page: Page, ids: number[]) => page.evaluate(i => window.__app.active.setSel(i), ids);
-const setTool = (page: Page, t: string) => page.evaluate(x => window.__app.setTool(x), t);
+const setTool = (page: Page, t: import('../src/ui/docview').ToolId) => page.evaluate(x => window.__app.setTool(x), t);
 const canvasXY = async (page: Page, x: number, y: number) => { const r = await page.locator('.docwin.active canvas').first().boundingBox(); return { x: r!.x + x, y: r!.y + y }; };
 const click = async (page: Page, x: number, y: number) => { const q = await canvasXY(page, x, y); await page.mouse.click(q.x, q.y); };
 const dragTo = async (page: Page, a: [number, number], b: [number, number]) => { const p = await canvasXY(page, a[0], a[1]), q = await canvasXY(page, b[0], b[1]); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move((p.x + q.x) / 2, (p.y + q.y) / 2); await page.mouse.move(q.x, q.y); await page.mouse.up(); };
@@ -335,7 +334,10 @@ test('变换：旋转线段以离视图中心最近的可见点为中心，弧�
   await expect(page.locator('.dlg-title')).toHaveText('旋转');
   await expect(page.locator('.dlg .tgt')).toHaveText('B');
   await expect(page.locator('.dlg input[type=text]')).toHaveValue('π/2');
-  expect(await page.evaluate(() => window.__app.active.ghost?.page.objects.find((o: any) => o.def.k === 'rotate')?.def.angle)).toEqual({ mode: 'fixed', deg: 90 });
+  expect(await page.evaluate(() => {
+    const def = window.__app.active.ghost?.page.objects.find(o => o.def.k === 'rotate')?.def;
+    return def?.k === 'rotate' ? def.angle : undefined;
+  })).toEqual({ mode: 'fixed', deg: 90 });
   await page.locator('.dlg-cancel').click(); await p;
   expect(await sel(page)).toEqual([scene.seg]);
   expect(await page.evaluate(() => window.__app.active.ghost)).toBeUndefined();
@@ -394,7 +396,10 @@ test('变换：只有图片时创建视图中心，标记向量默认作为平�
   p = exec(page, 36945);
   await expect(page.locator('input[name=tmode][value=vec]')).toBeChecked();
   await expect(page.locator('.transform-ref:visible')).toHaveText(['点 B', '点 C']);
-  expect(await page.evaluate(() => window.__app.active.ghost?.page.objects[0].def.by)).toEqual({ mode: 'vector', from: ids.b, to: ids.c });
+  expect(await page.evaluate(() => {
+    const def = window.__app.active.ghost?.page.objects[0].def;
+    return def?.k === 'translate' ? def.by : undefined;
+  })).toEqual({ mode: 'vector', from: ids.b, to: ids.c });
   await page.locator('.dlg-cancel').click(); await p;
 });
 

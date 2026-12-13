@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeFile, encodeFile, encodeGsp, decodeGsp, encodeNgsp } from '../src/gsp/codec';
@@ -10,7 +11,7 @@ import { DEFAULT_DISPLAY } from '../src/core/model';
 import { CM, parseExpr } from '../src/core/expr';
 
 const FIX = join(__dirname, '../../reference/raw/runtime/fixtures-v2');
-const have = existsSync(FIX);
+const have = localFixture(FIX);
 
 it.each(['deg', 'rad', 'dir'] as const)('原版格式保存角度单位 %s 和对应的度量值', angleUnit => {
   const st = new Store();
@@ -370,7 +371,7 @@ describe('GSP 写入', () => {
   });
 
   it('度量值在画板上的位置往返（原版拖动后样本：2307 头里的 x、y）', () => {
-    if (have && existsSync(join(FIX, 'x01-moved.gsp'))) {
+    if (have) {
       const d = decodeFile(new Uint8Array(readFileSync(join(FIX, 'x01-moved.gsp'))), 'x01.gsp').doc.pages[0].objects.find(o => o.def.k === 'measure');
       expect(d?.at).toEqual({ x: 437, y: 312 });
     }
@@ -382,7 +383,7 @@ describe('GSP 写入', () => {
     expect(decodeFile(enc.bytes, 'x.gsp').doc.pages[0].objects.find(o => o.def.k === 'measure')?.at).toEqual({ x: 321, y: 123 });
   });
   it('页名往返（原版样本：1100 记录，UTF-8，0 结尾补齐偶数）', () => {
-    if (have && existsSync(join(FIX, 'y01-pages.gsp'))) {
+    if (have) {
       const d = decodeFile(new Uint8Array(readFileSync(join(FIX, 'y01-pages.gsp'))), 'y01.gsp').doc;
       expect(d.pages.map(p => p.name)).toEqual(['FirstPg', 'PageTwo']);
     }
@@ -395,8 +396,7 @@ describe('GSP 写入', () => {
     if (!enc.ok) return;
     expect(decodeFile(enc.bytes, 'x.gsp').doc.pages.map(p => p.name)).toEqual(['首页', '第二页']);
   });
-  it('两列表格：原版样本（制表 + 添加条目）逐字节往返', () => {
-    if (!have || !existsSync(join(FIX, 't01-table2-add.gsp'))) return;
+  it.skipIf(!have)('两列表格：原版样本（制表 + 添加条目）逐字节往返', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 't01-table2-add.gsp')));
     const doc = decodeFile(bytes, 't01.gsp').doc;
     const tb = doc.pages[0].objects.find(o => o.def.k === 'table');
@@ -407,11 +407,9 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => Array.from(readRecords(b).records.filter(r => r.tag === 2317)[0].data);
     expect(rec(enc.bytes)).toEqual(rec(bytes));
   });
-  it('方程度量：直线三种形式、圆的一般形式，标记文本与原版样本一致', () => {
-    if (!have) return;
+  it.skipIf(!have)('方程度量：直线三种形式、圆的一般形式，标记文本与原版样本一致', () => {
     const text = (b: Uint8Array) => new TextDecoder().decode(readRecords(b).records.filter(r => r.tag === 2300)[0].data.subarray(18)).replace(/ +$/, '');
     for (const f of ['c15-equation', 'r01-eq-sloped', 'r02-eq-vertical', 'r03-eq-neg', 'r04-eq-circle']) {
-      if (!existsSync(join(FIX, f + '.gsp'))) continue;
       const bytes = new Uint8Array(readFileSync(join(FIX, f + '.gsp')));
       const doc = decodeFile(bytes, f + '.gsp').doc;
       expect(doc.pages[0].objects.some(o => o.def.k === 'measure' && o.def.m === 'equation'), f).toBe(true);
@@ -421,8 +419,7 @@ describe('GSP 写入', () => {
       expect(text(enc.bytes), f).toBe(text(bytes));
     }
   });
-  it('计算里调用自定义函数（原版样本 u01：令牌 0x7000+序号）', () => {
-    if (!have || !existsSync(join(FIX, 'u01-calc-userfn.gsp'))) return;
+  it.skipIf(!have)('计算里调用自定义函数（原版样本 u01：令牌 0x7000+序号）', () => {
     const doc = decodeFile(new Uint8Array(readFileSync(join(FIX, 'u01-calc-userfn.gsp'))), 'u01.gsp').doc;
     const calc = doc.pages[0].objects.find(o => o.def.k === 'calc');
     expect(calc && calc.def.k === 'calc' ? JSON.stringify(calc.def.expr) : '').toContain('"t":"call"');
@@ -432,10 +429,8 @@ describe('GSP 写入', () => {
     const back = decodeFile(enc.bytes, 'x.gsp').doc.pages[0].objects.find(o => o.def.k === 'calc');
     expect(JSON.stringify(back?.def)).toBe(JSON.stringify(calc?.def));
   });
-  it('旋转/缩放取自参数或度量值（原版样本 s01–s04：方法 29、33）', () => {
-    if (!have) return;
+  it.skipIf(!have)('旋转/缩放取自参数或度量值（原版样本 s01–s04：方法 29、33）', () => {
     for (const [f, k] of [['s01-rotate-paramangle', 'rotate'], ['s02-rotate-anglemeasure', 'rotate'], ['s03-dilate-ratiomeasure', 'dilate'], ['s04-dilate-markedparam', 'dilate']] as const) {
-      if (!existsSync(join(FIX, f + '.gsp'))) continue;
       const bytes = new Uint8Array(readFileSync(join(FIX, f + '.gsp')));
       const doc = decodeFile(bytes, f).doc;
       const o = doc.pages[0].objects.find(x => x.def.k === k);
@@ -446,10 +441,8 @@ describe('GSP 写入', () => {
       expect(summary(enc.bytes), f).toEqual(summary(bytes));
     }
   });
-  it('图片：原版粘贴样本（i02 默认位置、i03 拖动后）逐记录往返', () => {
-    if (!have) return;
+  it.skipIf(!have)('图片：原版粘贴样本（i02 默认位置、i03 拖动后）逐记录往返', () => {
     for (const f of ['i02-pasted', 'i03-moved']) {
-      if (!existsSync(join(FIX, f + '.gsp'))) continue;
       const bytes = new Uint8Array(readFileSync(join(FIX, f + '.gsp')));
       const doc = decodeFile(bytes, f).doc;
       const im = doc.pages[0].objects.find(o => o.def.k === 'image');
@@ -461,8 +454,7 @@ describe('GSP 写入', () => {
       expect(pick(enc.bytes), f).toEqual(pick(bytes));
     }
   });
-  it('隐藏/显示按钮的 12 种选项组合（原版样本 hb01：A=动作，B=位标志 选定1 淡入淡出2 切换4）', () => {
-    if (!have || !existsSync(join(FIX, 'hb01-options.gsp'))) return;
+  it.skipIf(!have)('隐藏/显示按钮的 12 种选项组合（原版样本 hb01：A=动作，B=位标志 选定1 淡入淡出2 切换4）', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 'hb01-options.gsp')));
     const doc = decodeFile(bytes, 'hb01').doc;
     const btns = doc.pages[0].objects.filter(o => o.def.k === 'button');
@@ -473,8 +465,7 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => readRecords(b).records.filter(r => r.tag === 2310).map(r => Buffer.from(r.data.subarray(12, 16)).toString('hex'));
     expect(rec(enc.bytes)).toEqual(rec(bytes));
   });
-  it('移动按钮 4 档速度 × 最终/初始位置（原版样本 mv01：B=速度序号，u32@16=初始）', () => {
-    if (!have || !existsSync(join(FIX, 'mv01-speeds.gsp'))) return;
+  it.skipIf(!have)('移动按钮 4 档速度 × 最终/初始位置（原版样本 mv01：B=速度序号，u32@16=初始）', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 'mv01-speeds.gsp')));
     const doc = decodeFile(bytes, 'mv01').doc;
     const mv = doc.pages[0].objects.filter(o => o.def.k === 'button' && o.def.action.type === 'move');
@@ -485,8 +476,7 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => readRecords(b).records.filter(r => r.tag === 2310).map(r => Buffer.from(r.data.subarray(12, 20)).toString('hex'));
     expect(rec(enc.bytes)).toEqual(rec(bytes));
   });
-  it('滚动到窗口中央、链接到页面的按钮（原版样本 lb01）逐字节往返', () => {
-    if (!have || !existsSync(join(FIX, 'lb01-scroll-link.gsp'))) return;
+  it.skipIf(!have)('滚动到窗口中央、链接到页面的按钮（原版样本 lb01）逐字节往返', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 'lb01-scroll-link.gsp')));
     const doc = decodeFile(bytes, 'lb01').doc;
     const acts = doc.pages.flatMap(p => p.objects).flatMap(o => (o.def.k === 'button' ? [o.def.action] : []));
@@ -497,8 +487,7 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => readRecords(b).records.filter(r => r.tag === 2310).map(r => Buffer.from(r.data).toString('hex'));
     expect(rec(enc.bytes)).toEqual(rec(bytes));
   });
-  it('动画按钮“只播放一次”（原版样本 on01：2003 偏移 6 的 u16 的 0x8000 位）', () => {
-    if (!have || !existsSync(join(FIX, 'on01.gsp'))) return;
+  it.skipIf(!have)('动画按钮“只播放一次”（原版样本 on01：2003 偏移 6 的 u16 的 0x8000 位）', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 'on01.gsp')));
     const doc = decodeFile(bytes, 'on01').doc;
     const acts = doc.pages[0].objects.flatMap(o => (o.def.k === 'button' && o.def.action.type === 'animate' ? [o.def.action] : []));
@@ -509,8 +498,7 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => readRecords(b).records.filter(r => r.tag === 2003 && r.data.length === 36).map(r => Buffer.from(r.data).toString('hex'));
     expect(rec(enc.bytes)).toEqual(rec(bytes));
   });
-  it('文本样式：粗体/斜体/下划线/字号/字体名/16 种颜色（原版样本 ts01、tc01）', () => {
-    if (!have || !existsSync(join(FIX, 'ts01-styles.gsp')) || !existsSync(join(FIX, 'tc01-colors.gsp'))) return;
+  it.skipIf(!have)('文本样式：粗体/斜体/下划线/字号/字体名/16 种颜色（原版样本 ts01、tc01）', () => {
     const fonts = (f: string) => decodeFile(new Uint8Array(readFileSync(join(FIX, f + '.gsp'))), f).doc.pages[0].objects.flatMap(o => (o.def.k === 'text' ? [o.def.font] : []));
     const ts = fonts('ts01-styles');
     // 采集脚本 real_textstyle.py 依次切换粗体、斜体、下划线、字号、字体，新文本沿用上一次的样式：本页样式表（2008 指向的 1203 项）
@@ -527,8 +515,7 @@ describe('GSP 写入', () => {
       if (enc.ok) expect(decodeFile(enc.bytes, f).doc.pages[0].objects.flatMap(o => (o.def.k === 'text' ? [o.def.font] : []))).toEqual(fonts(f));
     }
   });
-  it('系列按钮：同时/依序、开始前执行、执行后停止、持续时间、暂停（原版样本 se01）逐字节往返', () => {
-    if (!have || !existsSync(join(FIX, 'se01-series.gsp'))) return;
+  it.skipIf(!have)('系列按钮：同时/依序、开始前执行、执行后停止、持续时间、暂停（原版样本 se01）逐字节往返', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 'se01-series.gsp')));
     const doc = decodeFile(bytes, 'se01').doc;
     const ser = doc.pages[0].objects.flatMap(o => (o.def.k === 'button' && o.def.action.type === 'series' ? [o.def.action] : []));
@@ -540,8 +527,7 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => readRecords(b).records.filter(r => r.tag === 2310).map(r => Buffer.from(r.data).toString('hex'));
     expect(rec(enc.bytes)).toEqual(rec(bytes));
   });
-  it('轨迹上的点、函数图像上的点（原版样本 pp01：真实鼠标点在曲线上）', () => {
-    if (!have || !existsSync(join(FIX, 'pp01-pathpoints.gsp'))) return;
+  it.skipIf(!have)('轨迹上的点、函数图像上的点（原版样本 pp01：真实鼠标点在曲线上）', () => {
     const doc = decodeFile(new Uint8Array(readFileSync(join(FIX, 'pp01-pathpoints.gsp'))), 'pp01').doc, pg = doc.pages[0], res = evaluatePage(pg);
     const onloc = pg.objects.filter(o => o.def.k === 'onpath' && pg.objects.find(x => x.id === (o.def as { path: number }).path)?.def.k === 'locus');
     const onplot = pg.objects.filter(o => o.def.k === 'onpath' && pg.objects.find(x => x.id === (o.def as { path: number }).path)?.def.k === 'plot');
@@ -555,8 +541,7 @@ describe('GSP 写入', () => {
     const rec = (b: Uint8Array) => readRecords(b).records.filter(r => r.tag === 2003 && r.data.length === 12 && r.data[2] !== 0 && (r.data[2] === 42 || r.data[2] === 58)).map(r => Buffer.from(r.data).toString('hex'));
     expect(rec(enc.bytes)).toEqual(rec(new Uint8Array(readFileSync(join(FIX, 'pp01-pathpoints.gsp')))));
   });
-  it('绘制点 (x, y)：固定坐标（方法 67）与取自数值（方法 69）（原版样本 px01、px02）', () => {
-    if (!have || !existsSync(join(FIX, 'px01-plotxy.gsp')) || !existsSync(join(FIX, 'px02-plotxy-vals.gsp'))) return;
+  it.skipIf(!have)('绘制点 (x, y)：固定坐标（方法 67）与取自数值（方法 69）（原版样本 px01、px02）', () => {
     const kinds = (f: string) => decodeFile(new Uint8Array(readFileSync(join(FIX, f + '.gsp'))), f).doc.pages[0].objects.map(o => o.def.k);
     expect(kinds('px01-plotxy')).toContain('plotfix');
     expect(kinds('px02-plotxy-vals')).toContain('plotxy');
@@ -570,8 +555,7 @@ describe('GSP 写入', () => {
       if (enc.ok) expect(summary(enc.bytes), f).toEqual(summary(bytes));
     }
   });
-  it('缩放：比值由三个点标记（方法 32，|AC|/|AB|，原版样本 r3）', () => {
-    if (!have || !existsSync(join(FIX, 'r3-dilate3b.gsp'))) return;
+  it.skipIf(!have)('缩放：比值由三个点标记（方法 32，|AC|/|AB|，原版样本 r3）', () => {
     const bytes = new Uint8Array(readFileSync(join(FIX, 'r3-dilate3b.gsp')));
     const doc = decodeFile(bytes, 'r3').doc, pg = doc.pages[0], res = evaluatePage(pg);
     const dl = pg.objects.find(o => o.def.k === 'dilate')!;

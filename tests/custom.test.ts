@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeGsp } from '../src/gsp/codec';
@@ -6,7 +7,7 @@ import { Store } from '../src/core/store';
 import { applyCustomTransform, customChain } from '../src/core/construct';
 
 const FIX = join(__dirname, '../../reference/raw/runtime/fixtures-v4');
-const have = existsSync(join(FIX, 'ct_created.gsp'));
+const have = localFixture(join(FIX, 'ct_created.gsp'));
 const load = (n: string) => new Uint8Array(readFileSync(join(FIX, `${n}.gsp`)));
 
 describe.skipIf(!have)('自定义变换（原版采集 probe_misc2 / probe_custom2）', () => {

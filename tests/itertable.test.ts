@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeGsp } from '../src/gsp/codec';
@@ -6,7 +7,7 @@ import { Store } from '../src/core/store';
 import { constructIteration } from '../src/core/iterate';
 
 const F = join(__dirname, '../../reference/raw/runtime/fixtures-v4/iter_table.gsp');
-describe.skipIf(!existsSync(F))('迭代数据表（原版采集 probe_itertable：n=3，n+1，迭代 3 次）', () => {
+describe.skipIf(!localFixture(F))('迭代数据表（原版采集 probe_itertable：n=3，n+1，迭代 3 次）', () => {
   it('读出：迭代 + 数据表（方法 92），位置 (10, 64)；求值得到原版画面上的 4 行', () => {
     const doc = decodeGsp(new Uint8Array(readFileSync(F))).doc, st = new Store(doc);
     const t = doc.pages[0].objects.find(o => o.def.k === 'itertable')!;

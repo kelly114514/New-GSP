@@ -3,7 +3,7 @@ import * as G from '../src/core/geom';
 import { Store } from '../src/core/store';
 import { classOf, createSystem, constructInterior, constructIntersections, constructLines, dilateBy, intersectionCount, reflectBy, rotateBy, translateBy } from '../src/core/construct';
 import { evaluateExpression, evaluatePage, evaluateTargets, pathPointAt, projectToPath, type Shape } from '../src/core/engine';
-import { cmToPx, evalExpr, formatQ, parseExpr, q } from '../src/core/expr';
+import { cmToPx, isRadianMode, evalExpr, formatQ, parseExpr, q } from '../src/core/expr';
 import { hitAll, hitRect, nearestPointId } from '../src/core/hit';
 import { labelFor } from '../src/core/store';
 import type { Id } from '../src/core/model';
@@ -718,4 +718,27 @@ describe('性能', () => {
     console.log(`重算 P95 = ${p95.toFixed(2)} ms（${st.page.objects.length} 个对象）`);
     expect(p95).toBeLessThanOrEqual(33);
   });
+});
+
+it('嵌套求值隔离位置覆盖和角度模式，中断后恢复外层设置', () => {
+  const st = new Store(), id = free(st, 2, 3);
+  const previous = isRadianMode();
+  const outer = Object.freeze({ angleUnit: 'rad' as const, posOverride: new Map([[id, { x: 7, y: 8 }]]) });
+  function* interrupted() {
+    expect(isRadianMode()).toBe(false);
+    yield id;
+    throw new Error('中断内层');
+  }
+  function* targets() {
+    expect(isRadianMode()).toBe(true);
+    const inner = evaluateTargets(st.page, [id], { angleUnit: 'deg' });
+    expect(inner.get(id)?.shape).toMatchObject({ k: 'pt', p: { x: 2, y: 3 } });
+    expect(() => evaluateTargets(st.page, interrupted(), { angleUnit: 'deg' })).toThrow('中断内层');
+    expect(isRadianMode()).toBe(true);
+    yield id;
+  }
+  const result = evaluateTargets(st.page, targets(), outer);
+  expect(isRadianMode()).toBe(previous);
+  expect(result.get(id)?.shape).toMatchObject({ k: 'pt', p: { x: 7, y: 8 } });
+  expect(evaluatePage(st.page).get(id)?.shape).toMatchObject({ k: 'pt', p: { x: 2, y: 3 } });
 });

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { describe, expect, it } from 'vitest';
 import { Animator, type AnimatorRuntime } from '../src/anim';
 import { Store } from '../src/core/store';
@@ -260,9 +261,7 @@ describe('动画的可控时钟与随机源', () => {
     expect(h.animator.running).toBe(false);
   });
 
-  it('未参与定标的真实课件（0265、0804、0928）及参数动画课件（0912、0954）与原版三次采样中位数误差小于 5%', () => {
-    const sampleDir = '../sketchpad5/Samples/5.x实例';
-    if (!existsSync(sampleDir)) return;
+  it.skipIf(!localFixture('../sketchpad5/Samples/5.x实例'))('未参与定标的真实课件（0265、0804、0928）及参数动画课件（0912、0954）与原版三次采样中位数误差小于 5%', () => {
     // 原版三次采样中位数（页面像素/秒 或 单位/秒）：0265=13.72, 0804=6.31, 0928地球=10.42, 0928月球=17.22, 0912参数=0.0979, 0954参数=1(离散)
     const checkPointRate = (rel: string, btnId: number, measuredMedianPxPerSec: number) => {
       const doc = decodeGsp(readFileSync(`../sketchpad5/Samples/5.x实例/${rel}`)).doc;

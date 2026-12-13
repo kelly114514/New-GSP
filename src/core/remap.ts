@@ -3,7 +3,7 @@ import type { Expr } from './expr';
 import type { ButtonAction, Def, Id } from './model';
 
 /** 值是对象 ID 的字段（数字）。注意 x、y 不在其中：只有 plotxy 的 x、y 是 ID，别处（自由点、文本位置…）都是坐标。 */
-const ID_KEYS = new Set(['derivativeOf', 'seg', 'a', 'b', 'c', 'p', 'v', 'pt', 'line', 'path', 'src', 'center', 'mirror', 'sys', 'circle', 'arc', 'driver', 'out', 'func', 'origin', 'unitX', 'unitY', 'axisX', 'axisY', 'from', 'to', 'm', 'anchor', 'clip', 'point', 'value', 'dxBy', 'dyBy', 'iter', 'img', 'stroke', 'param', 'fx', 'fy', 'value', 'unitX', 'unit']);
+const ID_KEYS = new Set(['derivativeOf', 'seg', 'a', 'b', 'c', 'p', 'v', 'pt', 'line', 'path', 'src', 'center', 'mirror', 'sys', 'circle', 'arc', 'driver', 'out', 'func', 'origin', 'unitX', 'unitY', 'axis', 'axisX', 'axisY', 'from', 'to', 'm', 'anchor', 'clip', 'point', 'value', 'dxBy', 'dyBy', 'iter', 'img', 'stroke', 'param', 'fx', 'fy', 'value', 'unitX', 'unit']);
 /** 值是 ID 数组（或 ID 的二维数组）的字段。 */
 const ID_ARRAY_KEYS = new Set(['pts', 'cols', 'refs', 'targets', 'funcs', 'buttons', 'pre', 'maps', 'body', 'params']);
 

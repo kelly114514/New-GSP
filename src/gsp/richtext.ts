@@ -1,5 +1,6 @@
 /** 读取文本容器和对象插入标记。文字载荷按字节长度读取，避免把正文中的尖括号当标签。 */
-import type { FontSpec, TextRun } from '../core/model';
+import type { FontSpec, RichNode, TextRun } from '../core/model';
+export type { RichNode } from '../core/model';
 
 /** 仅接受含文本、行列和已核验字体属性的标记；其它来源内容不能被整段替换。 */
 export function isPlainTextMarkup(bytes: Uint8Array): boolean {
@@ -119,18 +120,6 @@ export function readRichTextRuns(bytes: Uint8Array, refCount: number, firstRef: 
   }
   return valid ? chunks : undefined;
 }
-
-/** 富文本的结构树：分数、上下标、根号、括号保留成节点，按公式排版绘制（原版 复变换.gsp 的 z→1/z，正六边形点迭代说明的 √、上标）。 */
-export type RichNode =
-  | { t: 'run'; text: string; font: FontSpec }
-  | { t: 'ref'; index: number; mode?: 'A' | 'D'; font: FontSpec }
-  | { t: 'row'; items: RichNode[] }
-  | { t: 'col'; items: RichNode[] }
-  | { t: 'frac'; num: RichNode; den: RichNode }
-  | { t: 'sup'; base: RichNode; exp: RichNode; font?: FontSpec }
-  | { t: 'sub'; base: RichNode; sub: RichNode; font?: FontSpec }
-  | { t: 'root'; body: RichNode }
-  | { t: 'paren'; body: RichNode; font: FontSpec; vector?: true };
 
 const STRUCT = new Set(['frac', 'sup', 'sub', 'root', 'paren']);
 export const hasStructure = (n: RichNode): boolean => STRUCT.has(n.t) || ((n.t === 'row' || n.t === 'col') && n.items.some(hasStructure));

@@ -16,7 +16,10 @@ test('自定义工具切页后重新拾取前提，变换标记只作用于原�
       v.markCenter(first.id);
       app.customTool = {
         name: '连接两点', inputs: [{ index: 101, kind: 'point' }, { index: 102, kind: 'point' }],
-        objects: [{ id: 101 }, { id: 102 }, { id: 103, def: { k: 'seg', a: 101, b: 102 }, style: first.style, hidden: false }],
+        objects: [
+          { ...first, id: 101 }, { ...first, id: 102 },
+          { id: 103, def: { k: 'seg', a: 101, b: 102 }, style: first.style, hidden: false, labelShown: false },
+        ],
       };
     });
     app.setTool('custom');
@@ -250,7 +253,7 @@ test('剪贴板读取结束时不会把粘贴合并进正在进行的拖动事�
     resolveRead([]);
     await done;
     st.commit();
-    return st.page.objects.map(o => o.def);
+    return st.page.objects.map((o: import('../src/core/model').Obj) => o.def);
   });
   expect(result).toEqual([{ k: 'free', x: 200, y: 100 }]);
 });
@@ -265,7 +268,7 @@ test('撤消和重做清理已消失的中心标记与未完成线段的起点',
   await canvas.click({ position: { x: 280, y: 120 } });
   expect(await page.evaluate(() => {
     const v = window.__app.active;
-    return { center: v.marks.center, defs: v.store.page.objects.map(o => o.def) };
+    return { center: v.marks.center, defs: v.store.page.objects.map((o: import('../src/core/model').Obj) => o.def) };
   })).toEqual({ center: undefined, defs: [{ k: 'free', x: 120, y: 120 }, { k: 'free', x: 280, y: 120 }] });
 });
 

@@ -1,11 +1,12 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeGsp } from '../src/gsp/codec';
 import { evaluatePage } from '../src/core/engine';
 
 const FIX = join(__dirname, '../../reference/raw/runtime/fixtures-v3');
-const have = existsSync(join(FIX, 'pl3.gsp'));
+const have = localFixture(join(FIX, 'pl3.gsp'));
 const load = (n: string) => new Uint8Array(readFileSync(join(FIX, `${n}.gsp`)));
 
 // 原版里用真实鼠标（150% 缩放，文件坐标 = 点击位置 / 1.5）在垂线、平行线上点的点，按对象顺序：先垂线上的，再平行线上的

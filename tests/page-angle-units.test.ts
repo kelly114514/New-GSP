@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/core/store';
@@ -17,7 +18,7 @@ function numberAt(st: Store): number {
 
 describe('多页角度单位', () => {
   const fixture = resolve(import.meta.dirname, '../../reference/raw/runtime/interop-evidence/multipage-angle-units.gsp');
-  it.skipIf(!existsSync(fixture))('原版实测夹具切页时按各页单位重新求值', () => {
+  it.skipIf(!localFixture(fixture))('原版实测夹具切页时按各页单位重新求值', () => {
     const imported = decodeGsp(readFileSync(fixture)), st = new Store(imported.doc);
     expect(st.doc.pages.map(p => p.display?.angleUnit)).toEqual(['deg', 'rad']);
     expect(numberAt(st)).toBeCloseTo(0.5, 10);
@@ -101,7 +102,7 @@ describe('多页角度单位', () => {
   });
 
   const precision = resolve(import.meta.dirname, '../../reference/raw/runtime/interop-evidence/multipage-precision-style.gsp');
-  it.skipIf(!existsSync(precision))('原版参数选项实测的页级精度按距离、角度、其他顺序读取', () => {
+  it.skipIf(!localFixture(precision))('原版参数选项实测的页级精度按距离、角度、其他顺序读取', () => {
     const doc = decodeGsp(readFileSync(precision)).doc;
     expect(pageDisplay(doc, doc.pages[0])).toMatchObject({ anglePrec: 2, distPrec: 2, otherPrec: 2 });
     expect(pageDisplay(doc, doc.pages[1])).toMatchObject({ angleUnit: 'rad', anglePrec: 3, distPrec: 4, otherPrec: 1 });
@@ -131,7 +132,7 @@ describe('多页角度单位', () => {
 
   const written = resolve(import.meta.dirname, '../../reference/raw/runtime/interop-evidence/multipage-angle-written.gsp');
   const resaved = resolve(import.meta.dirname, '../../reference/raw/runtime/interop-evidence/multipage-angle-written-resaved.gsp');
-  it.skipIf(!existsSync(written) || !existsSync(resaved))('新版写出的各页单位与标签字体斜体经原版另存仍保留', () => {
+  it.skipIf(!localFixture(written) || !localFixture(resaved))('新版写出的各页单位与标签字体斜体经原版另存仍保留', () => {
     const before = decodeGsp(readFileSync(written)).doc, after = decodeGsp(readFileSync(resaved)).doc;
     expect(before.pages.map(p => p.display?.angleUnit)).toEqual(['deg', 'rad']);
     expect(after.pages.map(p => p.display?.angleUnit)).toEqual(['deg', 'rad']);
@@ -140,7 +141,7 @@ describe('多页角度单位', () => {
   });
   const styleWritten = resolve(import.meta.dirname, '../../reference/raw/runtime/interop-evidence/multipage-style-written.gsp');
   const styleResaved = resolve(import.meta.dirname, '../../reference/raw/runtime/interop-evidence/multipage-style-written-resaved.gsp');
-  it.skipIf(!existsSync(styleWritten) || !existsSync(styleResaved))('各页精度和文本样式经原版另存后保留', () => {
+  it.skipIf(!localFixture(styleWritten) || !localFixture(styleResaved))('各页精度和文本样式经原版另存后保留', () => {
     const before = decodeGsp(readFileSync(styleWritten)).doc, after = decodeGsp(readFileSync(styleResaved)).doc;
     // 原版另存会补写页设置 10005（数学标签用斜体），夹具写出时没有该记录：比较时忽略“是否取自文件”的标记，数值本身仍须相同。
     const plain = (doc: typeof before) => doc.pages.map(p => { const { mathItalicKnown: _known, ...rest } = pageDisplay(doc, p); return rest; });

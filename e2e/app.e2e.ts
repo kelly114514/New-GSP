@@ -1,9 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 
-declare global { interface Window { __app: any } }
 
 const sel = (p: Page) => p.evaluate(() => window.__app.active.sel.length);
-const objects = (p: Page) => p.evaluate(() => window.__app.active.store.page.objects.map((o: any) => ({ id: o.id, k: o.def.k, x: o.def.x, y: o.def.y, hidden: o.hidden, label: o.label, shown: o.labelShown })));
+const objects = (p: Page): Promise<{ id: number; k: string; shown: boolean; label?: string; y?: number }[]> => p.evaluate(() => window.__app.active.store.page.objects.map((o: any) => ({ id: o.id, k: o.def.k, x: o.def.x, y: o.def.y, hidden: o.hidden, label: o.label, shown: o.labelShown })));
 const tool = (p: Page, g: string) => p.locator(`.tool[data-group="${g}"]`);
 const overlay = (p: Page) => p.locator('.docwin canvas').last();
 
@@ -382,14 +381,14 @@ for (const shortcut of ['Control+g', 'Control+f']) {
     const drawn = await page.evaluate(() => {
       const v = window.__app.active, st = v.store, sys = st.coordinateSystem;
       const { origin, ux } = st.results.get(sys.id).shape;
-      const ctx: CanvasRenderingContext2D = v.canvas.getContext('2d');
+      const ctx: CanvasRenderingContext2D = v.canvas.getContext('2d')!;
       const fillText = ctx.fillText;
       const labels: { text: string; x: number; y: number }[] = [];
       ctx.fillText = (text, x, y, maxWidth) => {
         labels.push({ text, x, y });
         fillText.call(ctx, text, x, y, maxWidth);
       };
-      try { v.paint(); } finally { ctx.fillText = fillText; }
+      try { v['paint'](); } finally { ctx.fillText = fillText; }
       const labelAt = (value: number) => labels.filter(p => Math.abs(p.x - origin.x - ux.x * value) < 0.5 &&
         (p.y === origin.y + 5 || p.y === origin.y + 18)).map(p => p.text);
       return { unit: st.ctx.angleUnit, piX: sys.def.piX, quarter: labelAt(Math.PI / 4), half: labelAt(Math.PI / 2) };
@@ -517,7 +516,7 @@ test('图片颜色调色板的色块全部禁用，且没有其它颜色行', as
     const st = window.__app.active.store;
     return st.run('颜色状态审计', () => st.add({ k: 'image', data: '', mime: 'image/png', at: { x: 20, y: 20 }, w: 50, h: 30 }).id);
   });
-  await page.evaluate(i => { const v = window.__app.active; v.setSel([i]); window.__app.ctxMenu.show(v, 20, 20); }, id);
+  await page.evaluate(i => { const v = window.__app.active; v.setSel([i]); window.__app['ctxMenu'].show(v, 20, 20); }, id);
   const contextState = await page.evaluate(() => ({
     swatches: document.querySelectorAll('.ctxmenu .sw').length,
     disabledSwatches: document.querySelectorAll('.ctxmenu .sw:disabled').length,
@@ -551,7 +550,7 @@ test('后台文档右键菜单按目标文档判断状态并执行命令', async
   await page.locator('.ctxmenu .item').filter({ hasText: '标记中心' }).click();
   const result = await page.evaluate(({ target, id }) => {
     const app = window.__app, v = app.docs.find((x: any) => x.rid === target);
-    return { active: app.active === v, center: v.marks.center, id };
+    return { active: app.active === v, center: v?.marks.center, id };
   }, state);
   expect(result.active).toBe(true);
   expect(result.center).toBe(result.id);

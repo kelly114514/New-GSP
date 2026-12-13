@@ -11,7 +11,7 @@ test('函数值表使用当前参数，函数菜单和构造过程均可打开',
   await expect(page.locator('.dlg')).toHaveCount(0);
   await page.evaluate(() => {
     const v = window.__app.active;
-    v.setSel([v.store.page.objects.find(o => o.def.k === 'func')!.id]);
+    v.setSel([v.store.page.objects.find((o: import('../src/core/model').Obj) => o.def.k === 'func')!.id]);
   });
   await page.keyboard.press('Alt+n');
   await page.locator('.top.open .item').getByText('制表', { exact: false }).first().click();

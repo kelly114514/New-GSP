@@ -1,5 +1,6 @@
-/** 第十三轮逐工具实测得到的文件事实。原版样本放在 reference/raw，不在时跳过。 */
-import { existsSync, readFileSync } from 'node:fs';
+/** 第十三轮逐工具实测得到的文件事实。原版样本放在 reference/raw，仅在本机完整对照时读取。 */
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeGsp } from '../src/gsp/codec';
@@ -77,7 +78,7 @@ describe('数值和路径', () => {
     expect(decodeGsp(encodeGsp(st.doc)).doc.pages[0].objects[0].toolLabel).toBe(true);
   });
   const fixture = join(__dirname, '../../reference/raw/runtime/fixtures-v2/pp01-pathpoints.gsp');
-  it.skipIf(!existsSync(fixture))('圆上点第二分量是 sinθ：真实鼠标点在圆心正上方，文件存 +1', () => {
+  it.skipIf(!localFixture(fixture))('圆上点第二分量是 sinθ：真实鼠标点在圆心正上方，文件存 +1', () => {
     const page = decodeGsp(new Uint8Array(readFileSync(fixture))).doc.pages[0], res = evaluatePage(page);
     const point = res.get(4)?.shape, path = page.objects.find(o => o.id === 4)?.def;
     const circle = path?.k === 'onpath' ? res.get(path.path)?.shape : undefined;

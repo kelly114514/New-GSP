@@ -1,6 +1,5 @@
 import { expect, test } from '@playwright/test';
 
-declare global { interface Window { __app: any } }
 
 for (const dpr of [1, 1.5, 2]) {
   test.describe(`系统缩放 ${dpr * 100}%`, () => {

@@ -1,3 +1,4 @@
+import type { Obj, TextRun } from '../src/core/model';
 import { expect, test, type Page } from '@playwright/test';
 import { objectColor } from '../src/core/color';
 import { labelAnchor, valueText } from '../src/ui/render';
@@ -94,7 +95,7 @@ test('擦除追踪踪迹只在画板有踪迹时可用', async ({ page }) => {
   await expect(erase).toHaveClass(/disabled/);
   const state = await page.evaluate(id => {
     const view = window.__app.active, c = view.trace;
-    const pixels: Uint8ClampedArray = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    const pixels: Uint8ClampedArray = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data;
     return { tracked: view.store.get(id).trace, pixels: pixels.some((value, i) => i % 4 === 3 && value !== 0) };
   }, pointId);
   expect(state).toEqual({ tracked: true, pixels: false });
@@ -122,7 +123,7 @@ test('单列长度表能打开绘图设置，取消不修改文档，确认能�
   await dialog.getByText('极坐标系', { exact: true }).click();
   await expect(dialog.getByLabel('半径 r')).toBeVisible();
   await page.keyboard.press('Escape');
-  expect(await page.evaluate(() => window.__app.active.store.page.objects.map(o => o.def.k))).toEqual(['free', 'free', 'measure', 'table']);
+  expect(await page.evaluate(() => window.__app.active.store.page.objects.map((o: Obj) => o.def.k))).toEqual(['free', 'free', 'measure', 'table']);
   await start();
   await plot.click();
   const output = await page.evaluate(() => {
@@ -193,7 +194,7 @@ test('文本格式菜单保持编辑及选区，快捷键也应用于选中的�
   await expect(preview.getByText('Def', { exact: true })).toHaveCSS('text-decoration-line', 'underline');
   await expect(preview.getByText('Abc', { exact: true })).toHaveCSS('text-decoration-line', 'none');
   await page.keyboard.press('Escape');
-  expect(await page.evaluate(() => window.__app.active.store.page.objects[0].def.runs.map(r => [r.text, r.font.bold, r.font.italic, r.font.underline])))
+  expect(await page.evaluate(() => window.__app.active.store.page.objects[0].def.runs.map((r: TextRun) => [r.text, r.font.bold, r.font.italic, r.font.underline])))
     .toEqual([['Abc ', true, true, false], ['Def', true, true, true]]);
 });
 
@@ -240,7 +241,7 @@ async function dragCanvas(page: Page, from: [number, number], to: [number, numbe
 }
 
 const selection = (page: Page) => page.evaluate(() => window.__app.active.sel);
-const objects = (page: Page) => page.evaluate(() => window.__app.active.store.page.objects);
+const objects = (page: Page): Promise<Obj[]> => page.evaluate(() => window.__app.active.store.page.objects);
 
 async function lineFixture(page: Page) {
   return page.evaluate(() => {
@@ -336,7 +337,7 @@ test('线段标签显示在下方并跨撤消重做保留，右键 T 切换追�
   await page.keyboard.press('Control+r');
   const state = await page.evaluate(() => {
     const st = window.__app.active.store;
-    const o = st.page.objects.find(o => o.def.k === 'seg')!;
+    const o = st.page.objects.find((o: Obj) => o.def.k === 'seg')!;
     return { o, shape: st.results.get(o.id)?.shape };
   });
   expect(state.o).toMatchObject({ label: 'j', labelShown: true });
@@ -399,7 +400,7 @@ test('已有坐标系时双选长度值可定义单位长度，新坐标系按�
   await command(page, '绘图', '定义单位长度');
   const result = await page.evaluate(() => {
     const st = window.__app.active.store, sys = st.coordinateSystem!;
-    return { count: st.page.objects.filter(o => o.def.k === 'sys').length, def: sys.def, shape: st.results.get(sys.id)?.shape };
+    return { count: st.page.objects.filter((o: Obj) => o.def.k === 'sys').length, def: sys.def, shape: st.results.get(sys.id)?.shape };
   });
   expect(result.count).toBe(2);
   expect(result.def).toMatchObject({ k: 'sys', grid: 'rect', unitX: distances[0], unitY: distances[1] });
@@ -501,7 +502,7 @@ test('圆和三角形度量显示定义点名称、实际测量数值及面积�
   await clickCanvas(page, 285, 270);
   await command(page, '度量', '周长');
   const result = await page.evaluate(() => {
-    const st = window.__app.active.store;
+    const st: import('../src/core/store').Store = window.__app.active.store;
     return { page: st.page, results: [...st.results] };
   });
   const values = result.page.objects.filter(o => o.def.k === 'measure').map(o => valueText(result.page, new Map(result.results), o));

@@ -11,4 +11,8 @@ const clean=items=>items.flatMap(item=>{
 });
 const menus=spec.menus.filter(menu=>menu.name!=='帮助').map(menu=>({name:menu.name,items:clean(menu.items)}));
 menus.push({name:'帮助',items:[{id:-1,name:'关于新版…',access:'A'}]});
-writeFileSync(fileURLToPath(new URL('../src/menu-spec.json',import.meta.url)),JSON.stringify(menus,null,2)+'\n');
+const output=fileURLToPath(new URL('../src/menu-spec.json',import.meta.url));
+if(process.argv.includes('--check')){
+  if(JSON.stringify(JSON.parse(readFileSync(output,'utf8')))!==JSON.stringify(menus))throw Error('运行时菜单与规格不一致');
+  console.log('运行时菜单与规格一致');
+}else writeFileSync(output,JSON.stringify(menus,null,2)+'\n');

@@ -12,7 +12,7 @@ import { CustomTools } from './custom-tools';
 import { generated, generatedCounts, rect, shapeSummary } from './generated';
 import { choice, targets } from './buttons';
 import { copyObjects, pasteObjects, type CopiedObjects } from '../core/copy-objects';
-import { analyse, canSplitMerge } from '../commands';
+import { analyseSelection, canSplitMerge } from '../application/selection';
 import * as s from './tool-schema';
 
 const standalone = {
@@ -323,8 +323,8 @@ export class AgentService {
   }
 
   private splitMerge(view: DocView, args: Parameters, resolve: (input: unknown) => Obj) {
-    const sel = analyse(view, targets(args.objects, 'objects', resolve)), shift = args.variant === 'definition_or_text';
-    if (!canSplitMerge(view, sel, shift)) throw new AgentError('invalid_geometry', '所给对象不能执行分离或合并');
+    const sel = analyseSelection(view.store, targets(args.objects, 'objects', resolve)), shift = args.variant === 'definition_or_text';
+    if (!canSplitMerge(view.store, sel, shift)) throw new AgentError('invalid_geometry', '所给对象不能执行分离或合并');
     this.app.splitMerge(view, sel, shift);
     return { objects: [], affected: sel.n };
   }

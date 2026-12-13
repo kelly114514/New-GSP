@@ -4,7 +4,6 @@ import { Store } from '../src/core/store';
 import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
 import { parameterAnimation } from '../src/gsp/animation';
 
-declare global { interface Window { __app: any } }
 const errors: string[] = [];
 test.beforeEach(async ({ page }) => {
   errors.length = 0;
@@ -29,7 +28,7 @@ const exec = (page: Page, id: number, shift = false) => page.evaluate(([i, s]) =
 const select = (page: Page, ids: number[]) => page.evaluate(ids2 => window.__app.active.setSel(ids2), ids);
 const dlgTitle = (page: Page) => page.locator('.dlg-title');
 const ok = (page: Page) => page.locator('.dlg button.primary').click();
-const kinds = (page: Page) => page.evaluate(() => window.__app.active.store.page.objects.map((o: any) => o.def.k));
+const kinds = (page: Page): Promise<string[]> => page.evaluate(() => window.__app.active.store.page.objects.map((o: any) => o.def.k));
 
 test('构造命令复用同一构造与交点共用端点，保留射线的方向', async ({ page }) => {
   const result = await page.evaluate(async () => {
@@ -237,7 +236,7 @@ test('按钮：隐藏/显示按钮、链接按钮、动画按钮对话框；点�
 
 function buttonColors(page: Page, y: number) {
   return page.evaluate(y => {
-    const v = window.__app.active, ctx = v.canvas.getContext('2d');
+    const v = window.__app.active, ctx = v.canvas.getContext('2d')!;
     return [1, 4].map(dy => ctx.getImageData(
       Math.floor((45 - v.scroll.x) * v.dpr), Math.floor((y + dy - v.scroll.y) * v.dpr), 1, 1,
     ).data[0]);
@@ -735,10 +734,14 @@ test('迭代：路径初象启用位置选项，第一层使用给定位置，�
   await page.keyboard.press('Escape');
   await page.locator('.iterpanel button.primary').click();
   const result = await page.evaluate(() => {
-    const st = window.__app.active.store;
+    const st: Store = window.__app.active.store;
     const iter = st.page.objects.find(o => o.def.k === 'iterate');
-    const shape = st.results.get(iter?.id)?.shape;
-    return { def: iter?.def, positions: shape?.states?.map(s => s[0].shape?.p) };
+    const shape = iter && st.results.get(iter.id)?.shape;
+    if (shape?.k !== 'iter') throw Error('缺少迭代结果');
+    return { def: iter?.def, positions: shape.states.map(s => {
+      if (s[0].shape?.k !== 'pt') throw Error('迭代象不是点');
+      return s[0].shape.p;
+    }) };
   });
   expect(result.def).toMatchObject({ k: 'iterate', random: true });
   expect(result.positions).toHaveLength(3);
@@ -858,7 +861,7 @@ test('移动按钮能移动坐标绘制点和缩放后的点', async ({ page }) 
   const pos = await page.evaluate(() => { const r = window.__app.active.overlay.getBoundingClientRect(); return { x: r.left, y: r.top }; });
   const coords = () => page.evaluate(ids => {
     const st = window.__app.active.store;
-    return ids.map(id => st.results.get(id).shape.p);
+    return ids.map((id: number) => st.results.get(id).shape.p);
   }, ids);
   await page.mouse.click(pos.x + 65, pos.y + 92);
   await expect.poll(coords).toEqual([{ x: 300, y: 380 }, { x: 500, y: 580 }, { x: 700, y: 780 }]);

@@ -148,7 +148,7 @@ export function drawMathLine(ctx: CanvasRenderingContext2D, parts: (string | Mat
 }
 
 // ---------- 富文本结构树（文本对象里的分数、上下标、根号） ----------
-import type { RichNode } from '../gsp/richtext';
+import type { RichNode } from '../core/model';
 import type { FontSpec } from '../core/model';
 import type { Rect } from '../core/hit';
 /** 原版课件常用的 GB2312 字体名在新系统里没有同名字体：回退到同款的 Windows 字体（楷体→KaiTi、仿宋→FangSong、黑体→SimHei）。 */

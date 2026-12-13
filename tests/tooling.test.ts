@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/core/store';
@@ -9,9 +10,9 @@ import { decodeFile, decodeToolBody, encodeFile, encodeNgsp, encodeToolBody } fr
 import { groupName, loadToolFile, resolveTool } from '../src/toolkit';
 import { toolInputFixture as feed } from '../tools/tool-input-fixture';
 
-// 原版的工具文件夹只在开发机上有（不进仓库、不随软件发布）；没有就跳过。
+// 原版的工具文件夹只在开发机上有（不进仓库、不随软件发布）；仅在本机完整对照时读取。
 const TOOLS = join(__dirname, '../../sketchpad5/Tool Folder');
-const have = existsSync(TOOLS);
+const have = localFixture(TOOLS);
 const allGroups = () => readdirSync(TOOLS).filter(x => /\.gsp$/i.test(x)).sort().flatMap(f => { const g = loadToolFile(f, new Uint8Array(readFileSync(join(TOOLS, f)))); return g ? [g] : []; });
 
 
@@ -23,7 +24,7 @@ describe('groupName', () => {
 });
 
 describe.skipIf(!have)('载入 44 个工具文件', () => {
-  const groups = allGroups();
+  const groups = have ? allGroups() : [];
   it('807 个工具全部能解析，名称都不空', () => {
     expect(groups).toHaveLength(44);
     const tools = groups.flatMap(g => g.tools);

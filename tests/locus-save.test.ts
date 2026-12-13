@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { encode as encodePng } from 'fast-png';
@@ -81,14 +82,14 @@ describe('轨迹保存与原版互读', () => {
 
   const dir = join('..', 'reference', 'raw', 'runtime', 'interop-evidence');
   const source = join(dir, 'locus-independent.gsp'), original = join(dir, 'locus-independent-resaved.gsp');
-  it.skipIf(!existsSync(source) || !existsSync(original))('自制独立路径、非点和着色轨迹经原版另存保留定义', () => {
+  it.skipIf(!localFixture(source) || !localFixture(original))('自制独立路径、非点和着色轨迹经原版另存保留定义', () => {
     const before = decodeGsp(readFileSync(source)).doc.pages[0].objects;
     const after = decodeGsp(readFileSync(original)).doc.pages[0].objects;
     expect(before).toHaveLength(18);
     expect(after.map(o => o.def)).toEqual(before.map(o => o.def));
   });
   const circle = join(dir, 'locus-independent-circle.gsp'), circleOriginal = join(dir, 'locus-independent-circle-resaved.gsp');
-  it.skipIf(!existsSync(circle) || !existsSync(circleOriginal))('附着点沿另一圆采样的点和线段轨迹经原版另存保留定义', () => {
+  it.skipIf(!localFixture(circle) || !localFixture(circleOriginal))('附着点沿另一圆采样的点和线段轨迹经原版另存保留定义', () => {
     const before = decodeGsp(readFileSync(circle)).doc.pages[0].objects;
     const after = decodeGsp(readFileSync(circleOriginal)).doc.pages[0].objects;
     expect(before).toHaveLength(11);

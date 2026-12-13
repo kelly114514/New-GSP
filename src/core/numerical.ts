@@ -136,7 +136,7 @@ export function domainBreaks(e: Expr, env: EvalEnv, lo: number, hi: number, reso
       case 'conditional': visit(e.test, arg); visit(e.yes, arg); visit(e.no, arg); break;
       case 'choice': visit(e.a, arg); visit(e.b, arg); break;
       case 'fn':
-        if (['sqrt', 'ln', 'log'].includes(e.name)) roots(e.a);
+        if (['sqrt', 'ln', 'log', 'abs'].includes(e.name)) roots(e.a);
         if (['tan', 'sec', 'csc', 'cot'].includes(e.name)) {
           const p = polynomial(substituteArg(e.a), env);
           if (p?.length === 2) {

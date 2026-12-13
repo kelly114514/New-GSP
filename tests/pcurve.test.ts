@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeGsp } from '../src/gsp/codec';
@@ -6,7 +7,7 @@ import { evaluatePage } from '../src/core/engine';
 import { CM } from '../src/core/expr';
 
 const FIX = join(__dirname, '../../reference/raw/runtime/fixtures-v4');
-const have = existsSync(join(FIX, 'curve_rect.gsp'));
+const have = localFixture(join(FIX, 'curve_rect.gsp'));
 const load = (n: string) => new Uint8Array(readFileSync(join(FIX, `${n}.gsp`)));
 
 describe.skipIf(!have)('参数曲线（原版采集 probe_curve2：f(t)=t，g(t)=t²）', () => {

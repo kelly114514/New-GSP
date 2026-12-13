@@ -1,14 +1,15 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeFile, encodeGsp, encodeToolBody } from '../src/gsp/codec';
 import { defaultStyle, newDoc, type Def } from '../src/core/model';
 import { readRecords } from '../src/gsp/records';
 
-// 原版的工具文件夹和样例只在开发机上有（不进仓库、不随软件发布）；没有就跳过。
+// 原版的工具文件夹和样例只在开发机上有（不进仓库、不随软件发布）；仅在本机完整对照时读取。
 const ROOT = join(__dirname, '../../sketchpad5');
 const TOOLS = join(ROOT, 'Tool Folder');
-const have = existsSync(TOOLS);
+const have = localFixture(TOOLS);
 const count = (bytes: Uint8Array, tag: number) => readRecords(bytes).records.filter(r => r.tag === tag).length;
 /** 不在工具段里的 2000 记录个数 = 页面上应有的对象数。 */
 const pageObjCount = (bytes: Uint8Array) => { let n = 0, inTool = false; for (const r of readRecords(bytes).records) { if (r.tag === 1002) inTool = true; else if (r.tag === 1003) inTool = false; else if (r.tag === 2000 && !inTool) n++; } return n; };
@@ -57,7 +58,7 @@ describe.skipIf(!have)('文件里的自定义工具段（1002…1003）', () => 
   }, 15000);
 });
 
-describe.skipIf(!existsSync(join(ROOT, 'Samples')))('样例课件里内嵌的工具', () => {
+describe.skipIf(!localFixture(join(ROOT, 'Samples')))('样例课件里内嵌的工具', () => {
   it('每个文件：工具数 = 1002 记录数，页上对象数 = 页头里的对象数之和（工具对象不混入）', () => {
     let withTools = 0;
     for (const f of walk(join(ROOT, 'Samples'))) {

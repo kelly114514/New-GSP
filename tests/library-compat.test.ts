@@ -1,6 +1,7 @@
 /** 第十四轮全库截图对照中修复的兼容问题（依据见 docs/gsp格式.md “第十四轮”）。样例目录不存在时跳过对应用例。 */
 import { describe, it, expect } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
 import { evaluatePage } from '../src/core/engine';
@@ -77,7 +78,7 @@ describe('全库截图对照修复', () => {
     expect(shape.paths[0].at(-1)).toEqual({ x: 500, y: 290 });
   });
 
-  it.skipIf(!existsSync(sample('5.x实例/李章博作品/多边形折叠（李章博）.gsp')))('多边形折叠保留有向缩放及曲线交点的构造次序', () => {
+  it.skipIf(!localFixture(sample('5.x实例/李章博作品/多边形折叠（李章博）.gsp')))('多边形折叠保留有向缩放及曲线交点的构造次序', () => {
     const pg = load('5.x实例/李章博作品/多边形折叠（李章博）.gsp').pages[0];
     const res = evaluatePage(pg);
     const point = (id: number) => {
@@ -92,7 +93,7 @@ describe('全库截图对照修复', () => {
     expect(point(134).y).toBeCloseTo(470, 0);
   });
 
-  it.skipIf(!existsSync(sample('5.x实例/群师作品/综合杂例类/蚶线.gsp')))('蚶线的轨迹不跨越交点分支变化', () => {
+  it.skipIf(!localFixture(sample('5.x实例/群师作品/综合杂例类/蚶线.gsp')))('蚶线的轨迹不跨越交点分支变化', () => {
     const doc = load('5.x实例/群师作品/综合杂例类/蚶线.gsp'), page = doc.pages[doc.current];
     const scroll = page.scroll ?? { x: 0, y: 0 };
     const results = evaluatePage(page, undefined, undefined, { angleUnit: doc.settings.display?.angleUnit,
@@ -119,7 +120,7 @@ describe('全库截图对照修复', () => {
     }
   });
 
-  it.skipIf(!existsSync(sample('5.x实例/群师作品/技巧型案例/轨迹问题.gsp')))('原版课件的 π 刻度与角度单位分别读取', () => {
+  it.skipIf(!localFixture(sample('5.x实例/群师作品/技巧型案例/轨迹问题.gsp')))('原版课件的 π 刻度与角度单位分别读取', () => {
     const doc = load('5.x实例/群师作品/技巧型案例/轨迹问题.gsp');
     const sys = doc.pages[doc.current].objects.find(o => o.def.k === 'sys');
     expect(sys?.def).toMatchObject({ k: 'sys', grid: 'square', piX: true });
@@ -205,7 +206,7 @@ describe('全库截图对照修复', () => {
     expect(back.background ?? '').toBe('#000000');
   });
 
-  it.skipIf(!existsSync(sample('4.x实例/官长寿作品/杂例/example-40.gsp')))('example-40.gsp：负坐标按钮、样式表字体、4.x 参数不画数值框', () => {
+  it.skipIf(!localFixture(sample('4.x实例/官长寿作品/杂例/example-40.gsp')))('example-40.gsp：负坐标按钮、样式表字体、4.x 参数不画数值框', () => {
     const page = load('4.x实例/官长寿作品/杂例/example-40.gsp').pages[0];
     const buttons = page.objects.filter(o => o.def.k === 'button');
     expect(buttons.every(o => o.def.k === 'button' && o.def.at.y < 0 && o.def.at.y > -300)).toBe(true);
@@ -215,14 +216,14 @@ describe('全库截图对照修复', () => {
     expect(buttons.find(o => o.def.k === 'button' && o.def.action.type === 'link')?.font).toMatchObject({ name: 'Times New Roman', size: 14, bold: true, italic: true });
   });
 
-  it.skipIf(!existsSync(sample('5.x实例/群师作品/技巧型案例/复变换.gsp')))('复变换.gsp：方形网格的纵轴单位跟随横轴单位', () => {
+  it.skipIf(!localFixture(sample('5.x实例/群师作品/技巧型案例/复变换.gsp')))('复变换.gsp：方形网格的纵轴单位跟随横轴单位', () => {
     const page = load('5.x实例/群师作品/技巧型案例/复变换.gsp').pages[0];
     const sys = evaluatePage(page).get(page.objects.find(o => o.def.k === 'sys')!.id)?.shape;
     if (sys?.k !== 'sys') throw Error('坐标系无定义');
     expect(Math.hypot(sys.uy.x, sys.uy.y)).toBeCloseTo(Math.hypot(sys.ux.x, sys.ux.y), 6);
   });
 
-  it.skipIf(!existsSync(sample('5.x实例/群师作品/综合杂例类/幂函数.gsp')))('幂函数.gsp：每页各自的背景色', () => {
+  it.skipIf(!localFixture(sample('5.x实例/群师作品/综合杂例类/幂函数.gsp')))('幂函数.gsp：每页各自的背景色', () => {
     const doc = load('5.x实例/群师作品/综合杂例类/幂函数.gsp');
     expect(doc.pages[1].background).toBe('#000000');
   });
@@ -248,7 +249,7 @@ describe('全库截图对照修复', () => {
     expect(s?.k === 'multi' ? s.items.length : 0).toBe(41);   // 轨迹样本数下限 40
   });
 
-  it.skipIf(!existsSync(sample('5.x实例/方小庆作品/反比例函数课件(inRm).gsp')))('表格：负号写成“–”的单元和无法读成数的单元保持行列对齐', () => {
+  it.skipIf(!localFixture(sample('5.x实例/方小庆作品/反比例函数课件(inRm).gsp')))('表格：负号写成“–”的单元和无法读成数的单元保持行列对齐', () => {
     const t = load('5.x实例/方小庆作品/反比例函数课件(inRm).gsp').pages.flatMap(pg => pg.objects).find(o => o.def.k === 'table');
     if (t?.def.k !== 'table') throw Error('没有表格');
     expect(t.def.rows[0]).toEqual([-10, -0.1]);

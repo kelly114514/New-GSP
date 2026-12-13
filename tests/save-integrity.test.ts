@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { resolve } from 'node:path';
 import { decodeDocumentJson, decodeGsp, decodeFile, encodeGsp, encodeFile, encodeNgsp } from '../src/gsp/codec';
 import { compareContent, sourceSnapshot } from '../src/gsp/semantic';
@@ -737,7 +738,7 @@ describe('保存完整性与失败保护', () => {
 const root = resolve(import.meta.dirname, '../..');
 const displayFixture = resolve(root, 'reference/raw/runtime/interop-evidence/display-settings.gsp');
 const displayOriginal = resolve(root, 'reference/raw/runtime/interop-evidence/display-settings-resaved.gsp');
-it.skipIf(!existsSync(displayFixture) || !existsSync(displayOriginal))('显示精度和文档文本样式经原版打开另存后保留', () => {
+it.skipIf(!localFixture(displayFixture) || !localFixture(displayOriginal))('显示精度和文档文本样式经原版打开另存后保留', () => {
   const before = decodeGsp(readFileSync(displayFixture)).doc;
   const after = decodeGsp(readFileSync(displayOriginal)).doc;
   // 该旧夹具的记录为 [4,0][3,1][1,2]；原版实测 0 是距离、1 是角度。
@@ -746,7 +747,7 @@ it.skipIf(!existsSync(displayFixture) || !existsSync(displayOriginal))('显示�
 });
 const precisionFixture = resolve(root, 'reference/raw/runtime/interop-evidence/display-precision.gsp');
 const precisionOriginal = resolve(root, 'reference/raw/runtime/interop-evidence/display-precision-resaved.gsp');
-it.skipIf(!existsSync(precisionFixture) || !existsSync(precisionOriginal))('原版度量和计算的对象精度按各自记录显示并另存', () => {
+it.skipIf(!localFixture(precisionFixture) || !localFixture(precisionOriginal))('原版度量和计算的对象精度按各自记录显示并另存', () => {
   const before = decodeGsp(readFileSync(precisionFixture)).doc;
   const after = decodeGsp(readFileSync(precisionOriginal)).doc;
   expect(before.pages[0].objects.filter(o => o.decimals !== undefined).map(o => o.decimals)).toEqual([3, 4, 1]);
@@ -758,7 +759,7 @@ it.skipIf(!existsSync(precisionFixture) || !existsSync(precisionOriginal))('原�
   expect(valueText(page, values, page.objects[6])).toContain('0.3');
 });
 const sampleRoot = resolve(root, 'sketchpad5', 'Samples', '5.x实例');
-describe.skipIf(!existsSync(sampleRoot))('审查文档的原课件最小复现（只读样例）', () => {
+describe.skipIf(!localFixture(sampleRoot))('审查文档的原课件最小复现（只读样例）', () => {
   const samples = ['方小庆作品/运动方向(inRm).gsp', '方小庆作品/(inRm)太极图.gsp', '群师作品/技巧型案例/七星彩选号.gsp', '群师作品/技巧型案例/平移正弦线作正弦函数图像.gsp'];
   for (const file of samples) it(file, () => {
     const bytes = new Uint8Array(readFileSync(resolve(sampleRoot, file)));

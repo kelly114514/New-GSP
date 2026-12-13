@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/core/store';
@@ -39,7 +40,7 @@ describe('射线与多边形边界交点保存', () => {
 
   const dir = join('..', 'reference', 'raw', 'runtime', 'interop-evidence');
   const source = join(dir, 'ray-polygon.gsp'), original = join(dir, 'ray-polygon-resaved.gsp');
-  it.skipIf(!existsSync(source) || !existsSync(original))('自制样本经原版打开另存后交点定义一致', () => {
+  it.skipIf(!localFixture(source) || !localFixture(original))('自制样本经原版打开另存后交点定义一致', () => {
     const before = decodeGsp(readFileSync(source)).doc.pages[0].objects;
     const after = decodeGsp(readFileSync(original)).doc.pages[0].objects;
     expect(before).toHaveLength(9);
@@ -155,7 +156,7 @@ describe('直线或圆与采样曲线交点保存', () => {
 
   const dir = join('..', 'reference', 'raw', 'runtime', 'interop-evidence');
   const source = join(dir, 'path-intersections.gsp'), original = join(dir, 'path-intersections-resaved.gsp');
-  it.skipIf(!existsSync(source) || !existsSync(original))('圆与轨迹、直线与参数曲线样本经原版另存后定义和求值一致', () => {
+  it.skipIf(!localFixture(source) || !localFixture(original))('圆与轨迹、直线与参数曲线样本经原版另存后定义和求值一致', () => {
     const before = new Store(decodeGsp(readFileSync(source)).doc), after = new Store(decodeGsp(readFileSync(original)).doc);
     expect(before.page.objects).toHaveLength(25);
     expect(after.page.objects.map(o => o.def)).toEqual(before.page.objects.map(o => o.def));
@@ -165,7 +166,7 @@ describe('直线或圆与采样曲线交点保存', () => {
     }
   });
   const plots = join(dir, 'plot-intersections.gsp'), plotsOriginal = join(dir, 'plot-intersections-resaved.gsp');
-  it.skipIf(!existsSync(plots) || !existsSync(plotsOriginal))('两函数图像样本经原版另存后定义及交点求值一致', () => {
+  it.skipIf(!localFixture(plots) || !localFixture(plotsOriginal))('两函数图像样本经原版另存后定义及交点求值一致', () => {
     const before = new Store(decodeGsp(readFileSync(plots)).doc), after = new Store(decodeGsp(readFileSync(plotsOriginal)).doc);
     expect(before.page.objects).toHaveLength(15);
     expect(after.page.objects.map(o => o.def)).toEqual(before.page.objects.map(o => o.def));

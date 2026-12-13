@@ -1,13 +1,12 @@
 /** 差异审计第二批：参数曲线、绘图函数、声音按钮、自定义变换、文本样式。 */
 import { expect, test, type Page } from '@playwright/test';
 
-declare global { interface Window { __app: any } }
 
 test.beforeEach(async ({ page }) => { await page.goto('/'); await page.evaluate(() => { try { localStorage.clear(); } catch { /* */ } }); await page.goto('/'); await page.waitForFunction(() => !!window.__app); });
 
 const exec = (page: Page, id: number, shift = false) => page.evaluate(([i, s]) => window.__app.exec(i, s), [id, shift] as const);
 const select = (page: Page, ids: number[]) => page.evaluate(i => window.__app.active.setSel(i), ids);
-const setTool = (page: Page, t: string) => page.evaluate(x => window.__app.setTool(x), t);
+const setTool = (page: Page, t: import('../src/ui/docview').ToolId) => page.evaluate(x => window.__app.setTool(x), t);
 const canvasXY = async (page: Page, x: number, y: number) => { const r = await page.locator('.docwin.active canvas').first().boundingBox(); return { x: r!.x + x, y: r!.y + y }; };
 const click = async (page: Page, x: number, y: number) => { const q = await canvasXY(page, x, y); await page.mouse.click(q.x, q.y); };
 const dragTo = async (page: Page, a: [number, number], b: [number, number]) => { const p = await canvasXY(page, a[0], a[1]), q = await canvasXY(page, b[0], b[1]); await page.mouse.move(p.x, p.y); await page.mouse.down(); await page.mouse.move((p.x + q.x) / 2, (p.y + q.y) / 2); await page.mouse.move(q.x, q.y); await page.mouse.up(); };
@@ -78,7 +77,7 @@ test('选中函数时“绘制函数”直接画图像；定义绘图函数对�
   });
   expect(plotHasInk).toBe(true);
   const saved = await page.evaluate(async () => {
-    const url = '/src/gsp/codec.ts', { encodeFile, decodeGsp } = await import(/* @vite-ignore */ url);
+    const { encodeFile, decodeGsp } = await import('/src/gsp/codec.ts');
     const result = encodeFile(window.__app.active.store.doc, undefined);
     if (!result.ok) throw new Error(`${result.reason} (${result.unsupported.join(', ')})`);
     return decodeGsp(result.bytes).doc.pages[0].objects.map(o => o.def);

@@ -1,6 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
 
-declare global { interface Window { __app: any } }
 
 test.use({ deviceScaleFactor: 1.5 });
 
@@ -47,7 +46,7 @@ function feedback(page: Page, [x, y]: Location, kind: Feedback) {
     const v = window.__app.active;
     const canvas = kind === 'active' ? v.canvas : v.overlay;
     const r = 20 * v.dpr;
-    const pixels = canvas.getContext('2d').getImageData(
+    const pixels = canvas.getContext('2d')!.getImageData(
       (x - v.scroll.x) * v.dpr - r, (y - v.scroll.y) * v.dpr - r, r * 2, r * 2,
     ).data;
     for (let i = 0; i < pixels.length; i += 4) {

@@ -1,5 +1,6 @@
 /** 对话框：分组、选项顺序与默认值按界面规格；文字用自己的话。全部是 DOM 模态框，返回 Promise。 */
 import type { App } from '../app';
+import { version } from '../../package.json';
 import { decimalPlaces, exprRefs, exprToText, fmtNum, FUNCS, formatQ, parseExpr, ParseError, type Expr } from '../core/expr';
 import { evaluateExpression } from '../core/engine';
 import { classOf, createSystem, findSys, marksUsable } from '../core/construct';
@@ -7,7 +8,7 @@ import { isExternalActionUrl } from '../core/link';
 import type { AngleBy, ColorBy, Def, DisplayPrefs, FuncForm, Id, Obj, RatioBy, TextCat, TextStyle, TranslateBy, UnitKind } from '../core/model';
 import { childrenOf, descendants, formatTableCell, pageDisplay, parentsOf, TEXT_CATS, TEXT_DEFAULTS } from '../core/model';
 import { labelFor } from '../core/store';
-import type { Sel } from '../commands';
+import type { Sel } from '../application/selection';
 import { defaultParameterAnimation, makeParameterAnimation } from '../gsp/animation';
 import type { CanvasPick, DocView } from './docview';
 import { funcHead, measureName, typeName } from './render';
@@ -1139,7 +1140,7 @@ export class Dialogs {
   }
 
   about(): Promise<void> {
-    return this.modal('关于新版', h('div', { class: 'dlg-text' }, '新版 0.1.0', h('br'), '一个独立实现的动态几何软件，支持读写原版课件的常用内容。', h('br'), '本软件与原版程序无隶属关系。'), () => ({ ok: true }), '确定', { noCancel: true, noHelp: true }).then(() => undefined);
+    return this.modal('关于新版', h('div', { class: 'dlg-text' }, '新版 ' + version, h('br'), '一个独立实现的动态几何软件，支持读写原版课件的常用内容。', h('br'), '本软件与原版程序无隶属关系。'), () => ({ ok: true }), '确定', { noCancel: true, noHelp: true }).then(() => undefined);
   }
   help(topic?: string): Promise<void> {
     const t = topic && HELP[topic];

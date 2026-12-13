@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeFile, decodeGsp, encodeFile, encodeGsp, encodeNgsp } from '../src/gsp/codec';
@@ -7,7 +8,7 @@ import { evaluatePage, type Shape } from '../src/core/engine';
 import { Store } from '../src/core/store';
 
 const FIX = join(__dirname, '../../reference/raw/runtime/fixtures-v3');
-const have = existsSync(FIX);
+const have = localFixture(FIX);
 const load = (n: string) => new Uint8Array(readFileSync(join(FIX, `${n}.gsp`)));
 const round = (x: number) => Math.round(x * 100) / 100;
 

@@ -349,10 +349,8 @@ export async function openMathTools(app: App, view: DocView, initial: Task = 'fu
           }
           if (op === 'tangent-circle') {
             const src = id(circle);
-            return () => [0, 1].map(branch => {
-              const pt = addMath({ op: 'point', method: op, sources: [p, src], branch }, true);
-              return constructOnce(st, { k: 'line', a: p, b: pt.id });
-            });
+            return () => [0, 1].map(branch => addMath({ op: 'circle-tangent', sources: [p, src], branch }))
+              .filter(o => st.results.get(o.id)?.status === 'ok');
           }
           const sources = op === 'foot' ? [p, id(line)] : [p, q!, ...(r === undefined ? [] : [r])];
           const t = fields[6].hidden ? undefined : term(amount, '\u0000');

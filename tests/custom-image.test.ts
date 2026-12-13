@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { encode } from 'fast-png';
 import { Store } from '../src/core/store';
 import { applyCustomTransform, createSystem } from '../src/core/construct';
@@ -30,7 +31,7 @@ function sqrtScene() {
 }
 
 describe('自定义变换作用于图片（方法 96）', () => {
-  it.skipIf(!existsSync(FIXTURE))('读取原版四色夹具：左右交换落在横坐标 300–380，原样另存，重编码后模型一致', () => {
+  it.skipIf(!localFixture(FIXTURE))('读取原版四色夹具：左右交换落在横坐标 300–380，原样另存，重编码后模型一致', () => {
     const bytes = new Uint8Array(readFileSync(FIXTURE));
     const r = decodeGsp(bytes), page = r.doc.pages[0];
     const obj = page.objects[12];
@@ -50,7 +51,7 @@ describe('自定义变换作用于图片（方法 96）', () => {
     expect(compareContent(r.doc, again.doc)).toEqual([]);
   });
 
-  it.skipIf(!existsSync(FIXTURE))('修改原版图片采样数与失真度时保留来源记录', () => {
+  it.skipIf(!localFixture(FIXTURE))('修改原版图片采样数与失真度时保留来源记录', () => {
     const bytes = readFileSync(FIXTURE);
     const original = Buffer.from(bytes);
     const input = decodeGsp(bytes);

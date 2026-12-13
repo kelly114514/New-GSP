@@ -70,7 +70,7 @@ impl Recovery {
         let new_claim = if owned.contains_key(name) { None } else {
             Some(claim(&path).map_err(|e| e.to_string())?.ok_or("快照由另一个窗口使用")?)
         };
-        let (tmp, mut file) = super::temporary_file(dir).map_err(|e| e.to_string())?;
+        let (tmp, mut file) = super::documents::temporary_file(dir).map_err(|e| e.to_string())?;
         let result = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
         drop(file);
         if let Err(error) = result.and_then(|()| fs::rename(&tmp, &path)) {

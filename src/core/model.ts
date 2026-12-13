@@ -78,7 +78,7 @@ export type Def =
   | { k: 'table'; cols: Id[]; rows: TableCell[][]; textHeaders?: (TableTextCell | null)[]; showEdit?: boolean }
   | { k: 'sys'; origin: Id; unitX: Id; unitY: Id; axisX: Id; axisY: Id; grid: GridStyle; showGrid: boolean; snap: boolean; gridPoints?: true; shift?: number; piX?: true; piY?: true }
   // 杂项
-  | { k: 'text'; text: string; at: Pt; w: number; h: number; anchor?: Id; off?: Pt; font: FontSpec; runs?: TextRun[]; refs?: Id[]; math?: import('../gsp/richtext').RichNode; mathText?: string }   // math：含分数、上下标、根号的原版标记结构，text 未改动（等于 mathText）时按它排版   // 附着在点上时位置 = 点 + off；文字里的 k 显示 refs[k] 的数值
+  | { k: 'text'; text: string; at: Pt; w: number; h: number; anchor?: Id; off?: Pt; font: FontSpec; runs?: TextRun[]; refs?: Id[]; math?: RichNode; mathText?: string }   // math：含分数、上下标、根号的原版标记结构，text 未改动（等于 mathText）时按它排版   // 附着在点上时位置 = 点 + off；文字里的 k 显示 refs[k] 的数值
   | { k: 'button'; action: ButtonAction; text: string; at: Pt; w: number; h: number }
   | { k: 'image'; data: string; mime: string; at: Pt; w: number; h: number; drawing?: true; affine?: import('./image').Affine; clip?: Id; placement?: ImagePlacement }
   | { k: 'image-clip'; src: Id; clip: Id; size: [number, number, number, number] }
@@ -127,6 +127,18 @@ export type ButtonAction =
 
 export interface FontSpec { name: string; size: number; bold: boolean; italic: boolean; underline: boolean; color: string }
 /** 文本段按顺序拼接后等于 text；样式完整保存，避免受默认字体后续修改影响。 */
+/** 富文本的结构树：分数、上下标、根号、括号保留成节点，按公式排版绘制（原版 复变换.gsp 的 z→1/z，正六边形点迭代说明的 √、上标）。 */
+export type RichNode =
+  | { t: 'run'; text: string; font: FontSpec }
+  | { t: 'ref'; index: number; mode?: 'A' | 'D'; font: FontSpec }
+  | { t: 'row'; items: RichNode[] }
+  | { t: 'col'; items: RichNode[] }
+  | { t: 'frac'; num: RichNode; den: RichNode }
+  | { t: 'sup'; base: RichNode; exp: RichNode; font?: FontSpec }
+  | { t: 'sub'; base: RichNode; sub: RichNode; font?: FontSpec }
+  | { t: 'root'; body: RichNode }
+  | { t: 'paren'; body: RichNode; font: FontSpec; vector?: true };
+
 export interface TextRun { text: string; font: FontSpec }
 /** 私用区标记中的数字是 refs 下标。A 显示标签，D 显示带运算符的数值。 */
 export const TEXT_REF = /(\d+)(?::([AD]))?/g;
@@ -303,11 +315,11 @@ export function byId(p: Page, id: Id): Obj | undefined {
 export function parentsOf(d: Def): Id[] {
   switch (d.k) {
     case 'math': return mathParents(d.math);
-    case 'free': case 'param': case 'text': case 'button': case 'stroke': case 'unknown': return d.k === 'text' ? (d.anchor ? [d.anchor, ...(d.refs ?? [])] : d.refs ?? []) : d.k === 'button' ? buttonRefs(d.action) : [];
+    case 'free': case 'param': case 'text': case 'button': case 'stroke': case 'unknown': return d.k === 'text' ? (d.anchor ? [d.anchor, ...(d.refs ?? [])] : [...(d.refs ?? [])]) : d.k === 'button' ? buttonRefs(d.action) : [];
     case 'image': {
       const placement = d.placement;
       const pts = placement?.kind === 'center' ? [placement.center] : placement?.pts ?? [];
-      return d.clip === undefined ? pts : [...pts, d.clip];
+      return d.clip === undefined ? [...pts] : [...pts, d.clip];
     }
     case 'image-clip': return [d.src, d.clip];
     case 'custom-image': return [d.src, d.pre, d.img, ...d.body];

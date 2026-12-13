@@ -58,7 +58,7 @@ test('中心提示先闪烁，再出现双圈，最后清除预览层', async ({
   await page.clock.pauseAt(Date.now() + 50);
   await click(page, 210, 300, 2);
   const phase = () => page.evaluate(() => {
-    const v = window.__app.active, ctx = v.overlay.getContext('2d');
+    const v = window.__app.active, ctx = v.overlay.getContext('2d')!;
     const x = Math.round((210 - v.scroll.x) * v.dpr), y = Math.round((300 - v.scroll.y) * v.dpr);
     const ink = (dx: number) => [...ctx.getImageData(x + Math.round(dx * v.dpr), y, 1, 1).data] as number[];
     return [ink(0), ink(10), ink(18)];
@@ -140,7 +140,7 @@ test('双击计算和函数进入对应编辑器，表格双击加行、Shift �
   await page.evaluate(() => {
     const v = window.__app.active as import('../src/ui/docview').DocView;
     v.store.run('准备计算、函数与表格', () => {
-      const q = v.store.add({ k: 'calc', expr: { t: 'num', v: 8, u: 'none' } }, { at: { x: 90, y: 65 } });
+      const q = v.store.add({ k: 'calc', unit: 'none', expr: { t: 'num', v: 8, u: 'none' } }, { at: { x: 90, y: 65 } });
       v.store.add({ k: 'func', name: 'f', param: 'x', expr: { t: 'x' } }, { at: { x: 90, y: 105 } });
       v.store.add({ k: 'table', cols: [q.id], rows: [[3]] }, { at: { x: 380, y: 60 } });
     });

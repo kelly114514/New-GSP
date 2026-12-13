@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeFile, encodeGsp } from '../src/gsp/codec';
@@ -6,7 +7,7 @@ import { pageAutoSnap } from '../src/core/model';
 import { Store } from '../src/core/store';
 
 const FIX = join(__dirname, '../../reference/raw/runtime/fixtures-v4');
-const have = existsSync(join(FIX, 'grid_rect.gsp'));
+const have = localFixture(join(FIX, 'grid_rect.gsp'));
 const load = (n: string) => decodeGsp(new Uint8Array(readFileSync(join(FIX, `grid_${n}.gsp`))));
 
 describe.skipIf(!have)('四种网格（原版采集 probe_grid2）', () => {
@@ -25,7 +26,7 @@ describe.skipIf(!have)('四种网格（原版采集 probe_grid2）', () => {
 });
 
 const PREVIOUS = join(__dirname, '../../reference/raw/runtime/fixtures-v2');
-describe.skipIf(!existsSync(join(PREVIOUS, 'g7-gridpoints.gsp')))('原版自动吸附和格点记录', () => {
+describe.skipIf(!localFixture(join(PREVIOUS, 'g7-gridpoints.gsp')))('原版自动吸附和格点记录', () => {
   it('分别读取页级吸附和坐标系格点', () => {
     for (const [file, snap, points] of [['g0-default.gsp', false, false], ['g6-snap.gsp', true, false], ['g7-gridpoints.gsp', true, true]] as const) {
       const doc = decodeGsp(readFileSync(join(PREVIOUS, file))).doc, page = doc.pages[0];

@@ -2,7 +2,8 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { isExternalActionUrl } from './core/link';
 
-export interface FileVersion { identity: string; path: string; revision: string }
+import type { FileVersion } from './application/save';
+export type { FileVersion } from './application/save';
 export interface OpenedFile { name: string; path?: string; version?: FileVersion; bytes: Uint8Array }
 export interface SavedFile { name: string; path?: string; version?: FileVersion }
 export interface ToolFile { name: string; bytes: Uint8Array }

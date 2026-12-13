@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import { localFixture } from './local-fixture';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeGsp, encodeFile } from '../src/gsp/codec';
@@ -59,14 +60,14 @@ describe('直角坐标标记距离平移保存', () => {
 
   const dir = join('..', 'reference', 'raw', 'runtime', 'interop-evidence');
   const source = join(dir, 'marked-rect.gsp'), original = join(dir, 'marked-rect-resaved.gsp');
-  it.skipIf(!existsSync(source) || !existsSync(original))('自制样本经原版打开另存后平移定义一致', () => {
+  it.skipIf(!localFixture(source) || !localFixture(original))('自制样本经原版打开另存后平移定义一致', () => {
     const before = decodeGsp(readFileSync(source)).doc.pages[0].objects;
     const after = decodeGsp(readFileSync(original)).doc.pages[0].objects;
     expect(before).toHaveLength(9);
     expect(after.map(o => o.def)).toEqual(before.map(o => o.def));
   });
   const shapeSource = join(dir, 'marked-rect-shapes.gsp'), shapeOriginal = join(dir, 'marked-rect-shapes-resaved.gsp');
-  it.skipIf(!existsSync(shapeSource) || !existsSync(shapeOriginal))('线段、圆和多边形样本经原版另存后定义一致', () => {
+  it.skipIf(!localFixture(shapeSource) || !localFixture(shapeOriginal))('线段、圆和多边形样本经原版另存后定义一致', () => {
     const before = decodeGsp(readFileSync(shapeSource)).doc.pages[0].objects;
     const after = decodeGsp(readFileSync(shapeOriginal)).doc.pages[0].objects;
     expect(before).toHaveLength(15);

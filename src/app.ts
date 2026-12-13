@@ -6,19 +6,20 @@ import { formatQ, parseExpr, ParseError, usesX, type Expr } from './core/expr';
 import { DEFAULT_COLORS, DEFAULT_DISPLAY, TEXT_DEFAULTS, childrenOf, deletionOrder, parentsOf, newDoc, pageAutoSnap, pageDisplay, type ButtonAction, type DisplayPrefs, type Doc, type FontSpec, type Id, type Obj } from './core/model';
 import type { Pt } from './core/geom';
 import { Store } from './core/store';
-import { initialPlotDomain, projectOnPath, tableCellOf, type Shape } from './core/engine';
+import { initialPlotDomain, tableCellOf, type Shape } from './core/engine';
 import { legacyHelpTopic } from './core/link';
-import { analyse, CMD_ITER_DOWN, CMD_ITER_UP, CMD_RES_DOWN, CMD_RES_UP, coordinateUnits, detachedPoint, executeCommand, fontTargets, mergeTextSource, queryCommand, type Ctx, type Sel } from './commands';
+import { analyse, CMD_ITER_DOWN, CMD_ITER_UP, CMD_RES_DOWN, CMD_RES_UP, coordinateUnits, executeCommand, fontTargets, queryCommand, type Ctx, type Sel } from './commands';
 import { Dialogs } from './ui/dialogs';
 import { comboOf, SHORTCUTS } from './shortcuts';
 import { DocView, type ToolId } from './ui/docview';
 import { buildMenus, ContextMenu } from './ui/menus';
 import { applyDisplay, measureName, typeName } from './ui/render';
-import { remapDef } from './core/remap';
+import { applySplitMerge } from './application/selection';
 import { playFunctions } from './ui/sound';
-import { desktop, type FileVersion, type SavedFile } from './desktop';
+import { desktop, type SavedFile } from './desktop';
+import { prepareSave, SaveTargets } from './application/save';
 import { editMathObject } from './ui/math-tools';
-import { decodeFile, encodeFile, encodeNgsp, encodeToolBody, type Source } from './gsp/codec';
+import { decodeFile, encodeToolBody, type Source } from './gsp/codec';
 import { Animator } from './anim';
 import { Mdi } from './ui/mdi';
 import { Toolbox } from './ui/toolbox';
@@ -82,8 +83,7 @@ export class App {
   private clipboardWrite?: Promise<void>;
   private sysImage = false;
   private readonly saves = new WeakMap<DocView, Promise<boolean>>();
-  private readonly fileVersions = new WeakMap<DocView, FileVersion>();
-  private readonly savingPaths = new Map<string, Promise<void>>();
+  private readonly targets = new SaveTargets<DocView>(() => this.docs);
   private readonly recoverySnapshots = new WeakSet<DocView>();
   private closing?: DocView;
   private quitting = false;
@@ -256,20 +256,6 @@ export class App {
     this.active = v; this.mdi.activate(v); this.refresh();
   }
 
-  private viewForFile(identity: string): DocView | undefined {
-    return this.docs.find(view => this.fileVersions.get(view)?.identity === identity);
-  }
-
-  private trackSavePath(identity: string): () => void {
-    let complete!: () => void;
-    const done = new Promise<void>(resolve => { complete = resolve; });
-    this.savingPaths.set(identity, done);
-    return () => {
-      this.savingPaths.delete(identity);
-      complete();
-    };
-  }
-
   openFile(path?: string): Promise<void>;
   openFile(path: string, agent: true): Promise<DocView | undefined>;
   async openFile(path?: string, agent = false): Promise<DocView | void> {
@@ -277,12 +263,12 @@ export class App {
       let f = await desktop.openFile(path);
       while (f?.version) {
         const { identity } = f.version;
-        const existing = this.viewForFile(identity);
+        const existing = this.targets.owner(identity);
         if (existing) { if (!agent) this.focusDoc(existing); return existing; }
-        const writing = this.savingPaths.get(identity);
+        const writing = this.targets.writing(identity);
         if (!writing) break;
         await writing;
-        const saved = this.viewForFile(identity);
+        const saved = this.targets.owner(identity);
         if (saved) { if (!agent) this.focusDoc(saved); return saved; }
         f = await desktop.openFile(f.path);
       }
@@ -293,7 +279,7 @@ export class App {
       store.source = r.source;
       store.protectedReason = (r.source as Source).protectedReason;
       const v = this.addView(store, f.path, undefined, !agent);
-      if (f.version) this.fileVersions.set(v, f.version);
+      this.targets.record(v, f.version);
       v.setSel(store.page.savedSelection ?? []);
       if (r.notes.length && !agent) this.dlg.message(r.notes.join('\n'));
       this.addRecent(f.path ?? f.name);
@@ -335,31 +321,27 @@ export class App {
       if (v.dragCompleting) await v.waitForDrag();
       const st = v.store;
       const doc = structuredClone(v.documentForSave());
-      let bytes: Uint8Array, ext: 'gsp' | 'ngsp' = 'gsp', notes: string[] = [];
-      let src = st.source as Source | undefined;
-      if (src?.kind === 'ngsp' && v.path?.toLowerCase().endsWith('.ngsp') && !saveAs) { bytes = encodeNgsp(doc); ext = 'ngsp'; }
-      else {
-        const enc = encodeFile(doc, st.source);
-        if (enc.ok) { bytes = enc.bytes; src = enc.source; notes = enc.notes ?? []; }
-        else {
-          const go = await this.dlg.confirm(`${enc.reason}
+      const native = (st.source as Source | undefined)?.kind === 'ngsp' && v.path?.toLowerCase().endsWith('.ngsp') && !saveAs;
+      let enc = prepareSave(doc, st.source, native ? 'ngsp' : 'gsp');
+      if (!enc.ok) {
+        const go = await this.dlg.confirm(`${enc.reason}
 
 可以改存为“新版课件”（.ngsp），保留当前画板和修改，原文件保持原样。新版课件只能用新版打开。要这样保存吗？`);
-          if (!go) return false;
-          bytes = encodeNgsp(doc); ext = 'ngsp'; src = { kind: 'ngsp' };
-        }
+        if (!go) return false;
+        enc = prepareSave(doc, st.source, 'ngsp');
+        if (!enc.ok) throw new Error(enc.reason);
       }
+      const { bytes, ext, source, notes = [] } = enc;
       const keepPath = !saveAs && v.path && v.path.toLowerCase().endsWith(`.${ext}`) ? v.path : undefined;
       const res = await desktop.saveFile(bytes, keepPath, `${doc.name}.${ext}`, ext, identity => {
-        const existing = this.viewForFile(identity), writing = this.savingPaths.get(identity);
-        if ((existing && existing !== v) || writing) throw new Error('目标课件已在另一个窗口打开或正在保存，请选择其他文件');
-        const version = this.fileVersions.get(v);
-        if (keepPath && version?.path === keepPath && version.identity !== identity) throw new Error('原路径已指向其他文件，请另存为其他文件');
-        finishWriting = this.trackSavePath(identity);
-        return version?.identity === identity ? version.revision : undefined;
+        // 只有再次写向已打开的磁盘路径时，才要求身份仍与打开时相同。
+        const originalPath = keepPath === this.targets.recordedPath(v) ? keepPath : undefined;
+        const target = this.targets.reserve(v, identity, originalPath);
+        finishWriting = target.release;
+        return target.revision;
       });
       if (!res) return false;
-      this.finishSave(v, doc, src, res);
+      this.finishSave(v, doc, source, res);
       this.setStatus(`已保存 ${res.name}${st.dirty ? '，仍有未保存的修改' : ''}`);
       if (notes.length) void this.dlg.message(`已保存。注意：${notes.join('；')}。`);
       return true;
@@ -370,7 +352,7 @@ export class App {
   private finishSave(v: DocView, doc: Doc, source: Source | undefined, res: SavedFile) {
     const st = v.store;
     v.path = res.path;
-    if (res.version) this.fileVersions.set(v, res.version); else this.fileVersions.delete(v);
+    this.targets.record(v, res.version);
     st.doc.name = doc.name = res.name.replace(/\.n?gsp$/i, '');
     st.source = source;
     st.markSaved(doc);
@@ -382,30 +364,22 @@ export class App {
     const path = alternate ?? v.path;
     if (!path) return reject('path_required', '新建课件需要另存路径');
     if (!/\.n?gsp$/i.test(path)) return reject('invalid_params', '课件路径必须以 .gsp 或 .ngsp 结尾');
-    const version = this.fileVersions.get(v), st = v.store;
+    const st = v.store;
     const doc = structuredClone(v.documentForSave());
-    let bytes: Uint8Array, source: Source;
-    if (/\.ngsp$/i.test(path)) { bytes = encodeNgsp(doc); source = { kind: 'ngsp' }; }
-    else {
-      const encoded = encodeFile(doc, st.source);
-      if (!encoded.ok) return reject('format_requires_ngsp', encoded.reason);
-      bytes = encoded.bytes;
-      source = encoded.source;
-    }
-    const identity = await desktop.documentIdentity(path);
-    if (!alternate && version?.identity !== identity) return reject('file_conflict', '原路径已指向其他课件，请另存');
-    const existing = this.viewForFile(identity), writing = this.savingPaths.get(identity);
-    if ((existing && existing !== v) || writing) return reject('file_conflict', '目标课件已在另一个窗口打开或正在保存');
-    const finishWriting = this.trackSavePath(identity);
+    const encoded = prepareSave(doc, st.source, /\.ngsp$/i.test(path) ? 'ngsp' : 'gsp');
+    if (!encoded.ok) return reject('format_requires_ngsp', encoded.reason);
+    let finishWriting: (() => void) | undefined;
     try {
-      const checkRevision = expected ?? (version?.identity === identity ? version.revision : undefined);
-      const res = await desktop.saveAgentFile(bytes, path, identity, checkRevision, !!alternate && !overwrite);
-      this.finishSave(v, doc, source, res);
+      const identity = await desktop.documentIdentity(path);
+      const target = this.targets.reserve(v, identity, alternate ? undefined : path, expected);
+      finishWriting = target.release;
+      const res = await desktop.saveAgentFile(encoded.bytes, path, identity, target.revision, !!alternate && !overwrite);
+      this.finishSave(v, doc, encoded.source, res);
       return { ok: true as const, path: res.path, revision: res.version?.revision, dirty: st.dirty };
     } catch (e) {
       if (e && typeof e === 'object' && 'code' in e && 'message' in e) return reject(String(e.code), String(e.message));
       return reject('save_failed', String(e));
-    } finally { finishWriting(); }
+    } finally { finishWriting?.(); }
   }
   /** 关闭前询问是否保存；返回 false 表示用户取消。 */
   async confirmClose(v: DocView): Promise<boolean> {
@@ -569,54 +543,11 @@ export class App {
     v.setSel([made.id]);
   }
 
-  /** 分离/合并：合并两点、合并点到路径、从路径分离点、从定义分离点、合并文本到点。 */
   splitMerge(v: DocView, s: Sel, shift: boolean) {
-    const st = v.store, pos = (id: Id) => { const r = st.results.get(id)?.shape; return r?.k === 'pt' ? r.p : undefined; };
-    const source = shift ? mergeTextSource(s) : undefined;
-    const detach = detachedPoint(s);
-    if (source && source.def.k !== 'text') {
-      const anchor = s.pts[0].id, p = pos(anchor);
-      if (!p) return;
-      const w = 40, h = 24, off = { x: -w / 2, y: -h / 2 };
-      const copy = st.run('合并文本到点', () => st.add({
-        k: 'text', text: '0', refs: [source.id], anchor, off,
-        at: { x: p.x + off.x, y: p.y + off.y }, w, h, font: { ...this.settings.font },
-      }));
-      v.setSel([copy.id]);
-      return;
-    }
-    st.run('分离/合并', () => {
-      if (s.n === 2 && s.pts.length === 2) {
-        // 第一个点并入第二个点：凡是依赖前者的对象改为依赖后者，然后删除前者
-        let [from, to] = s.pts;
-        if (from.def.k !== 'free') [from, to] = [to, from];
-        const order = new Map(st.page.objects.map((o, i) => [o.id, i]));
-        const children = st.page.objects.filter(o => o.id !== from.id && st.parents(o.id).includes(from.id));
-        if (children.some(c => order.get(c.id)! < order.get(to.id)!)) throw new Error('目标点比依赖它的对象创建得晚，不能合并');
-        const map = new Map<Id, Id>([[from.id, to.id]]);
-        for (const c of children) c.def = remapDef(structuredClone(c.def), map);
-        st.page.objects = st.page.objects.filter(o => o.id !== from.id);
-        st.recompute();
-      } else if (detach) {
-        const p = pos(detach.id);
-        if (p) st.update(detach.id, { k: 'free', x: p.x, y: p.y });
-      } else if (s.n === 2 && s.pts.length === 1 && s.paths.length === 1) {
-        const p = s.pts[0], path = s.paths[0], at = pos(p.id), shape = st.results.get(path.id)?.shape;
-        if (p.def.k !== 'free' || !at) throw new Error('只有自由点可以合并到路径上');
-        const pr = projectOnPath(st.page, st.results, path.id, at); void shape;
-        if (!pr) throw new Error('这个点不能合并到所选路径');
-        if (st.page.objects.findIndex(o => o.id === path.id) > st.page.objects.findIndex(o => o.id === p.id)) throw new Error('路径比这个点创建得晚，不能合并');
-        st.update(p.id, { k: 'onpath', path: path.id, t: pr.t, ...(pr.side ?? {}), ...(pr.abs ? { abs: true } : {}) });
-      } else if (shift && s.n === 1 && s.pts.length === 1 && ['rotate', 'reflect', 'dilate', 'translate'].includes(s.pts[0].def.k)) {
-        const p = pos(s.pts[0].id);
-        if (p) st.update(s.pts[0].id, { k: 'free', x: p.x, y: p.y });
-      } else if (source) {
-        const t = source;
-        const ap = pos(s.pts[0].id), tb = st.results.get(t.id)?.shape;
-        if (t.def.k === 'text' && ap && tb?.k === 'box') st.update(t.id, { ...t.def, anchor: s.pts[0].id, off: { x: tb.at.x - ap.x, y: tb.at.y - ap.y } });   // 文本随点移动
-      }
-    });
+    const selected = applySplitMerge(v.store, s, shift, this.settings.font);
+    if (selected !== undefined) v.setSel([selected]);
   }
+
   editDefinition(v: DocView, o: Obj) {
     const d = o.def;
     if (d.k === 'param') void this.dlg.editParam(v, o);

@@ -470,6 +470,7 @@ test('手动点击隐藏按钮后可保存，并可撤消', async ({ page }) => 
     const saved = decodeGsp(file.bytes).doc.pages[0].objects;
     const enabled = app.queryMenu(36868).enabled;
     await app.exec(36876);
+    if (saved[1].def.k !== 'button' || saved[1].def.action.type !== 'hideshow') throw Error('隐藏按钮未保存');
     return { enabled, savedHidden: saved[0].hidden, savedFirst: saved[1].def.action.first, undone: st.page.objects[0].hidden };
   })).toEqual({ enabled: true, savedHidden: true, savedFirst: 'show', undone: false });
 });
@@ -534,8 +535,8 @@ test('反向只作用于运动控制台所选文档的动画', async ({ page }) 
   await selector.selectOption(values[1]);
   const reverse = page.locator('.motion button[title="反向"]');
   await reverse.click();
-  expect(await page.evaluate(() => window.__app.anim.runs.map((run: any) => run.sign))).toEqual([-1, 1]);
+  expect(await page.evaluate(() => window.__app.anim['runs'].map(run => run.sign))).toEqual([-1, 1]);
   await selector.selectOption('');
   await reverse.click();
-  expect(await page.evaluate(() => window.__app.anim.runs.map((run: any) => run.sign))).toEqual([1, -1]);
+  expect(await page.evaluate(() => window.__app.anim['runs'].map(run => run.sign))).toEqual([1, -1]);
 });

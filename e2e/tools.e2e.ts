@@ -3,7 +3,6 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
-declare global { interface Window { __app: any } }
 // 原版的工具文件夹只在开发机上有（不进仓库）；没有就跳过
 const TOOLS = join(dirname(fileURLToPath(import.meta.url)), '../../sketchpad5/Tool Folder');
 const errors: string[] = [];
@@ -145,11 +144,14 @@ test('自定义工具自动采用同名数值，仍可将该数值点给另一�
   const target = await page.evaluate(() => {
     const app = window.__app, v = app.active, st = v.store;
     const value = st.run('新建参数', () => st.add({ k: 'param', name: 't[1]', value: 3, unit: 'none', showEdit: true }, { at: { x: 60, y: 100 } }));
-    const output = { k: 'calc', expr: { t: 'bin', op: '+', a: { t: 'ref', id: 101 }, b: { t: 'ref', id: 102 } }, unit: 'none' };
+    const output: import('../src/core/model').Def = { k: 'calc', expr: { t: 'bin', op: '+', a: { t: 'ref', id: 101 }, b: { t: 'ref', id: 102 } }, unit: 'none' };
     app.customTool = {
       name: '同名数值工具',
       inputs: [{ index: 101, kind: 'number', label: 't[1]' }, { index: 102, kind: 'number' }],
-      objects: [{ id: 101, toolLabel: true }, { id: 102 }, { id: 103, def: output, style: value.style, hidden: false }],
+      objects: [
+        { ...value, id: 101, toolLabel: true }, { ...value, id: 102, toolLabel: false },
+        { id: 103, def: output, style: value.style, hidden: false, labelShown: false },
+      ],
     };
     app.setTool('custom');
     const bounds = v.overlay.getBoundingClientRect();
@@ -179,7 +181,7 @@ test('对象属性可设置工具标签并保留到创建的工具', async ({ pa
   await page.evaluate(() => { void window.__app.createToolFromSelection(); });
   await page.locator('.dlg input[type=text]').fill('带标签的边');
   await page.locator('.dlg button.primary').click();
-  expect(await page.evaluate(() => window.__app.customTool.objects.at(-1).label)).toBe('边');
+  expect(await page.evaluate(() => window.__app.customTool?.objects.at(-1)?.label)).toBe('边');
 });
 
 test('文本选区保留局部样式，输入法组合按键不结束编辑', async ({ page }) => {
@@ -263,7 +265,7 @@ test('多层共享依赖的工具结果被选中后，动画菜单可响应', as
       st.recompute();
     });
     app.anim.toggle(v, [st.get(ids[0])]);
-    v.setSel([ids.at(-1)]);
+    v.setSel([ids.at(-1)!]);
     const canSpeedUp = app.queryMenu(36918).enabled;
     app.anim.stopAll();
     return canSpeedUp;
@@ -279,8 +281,8 @@ test('发散迭代的巨大坐标不会撑大滚动布局或导致绘图进程�
       const b = st.add({ k: 'free', x: 5.6e12 + 38, y: -8.5e23 - 1.1e13 }).id;
       st.add({ k: 'line', a, b });
     });
-    v.paint();
-    return { width: parseFloat(v.sbHin.style.width), height: parseFloat(v.sbVin.style.height), defined: st.results.get(st.page.objects[0].id).status };
+    v['paint']();
+    return { width: parseFloat(v['sbHin'].style.width), height: parseFloat(v['sbVin'].style.height), defined: st.results.get(st.page.objects[0].id).status };
   });
   expect(result.width).toBeLessThan(2100000); expect(result.height).toBeLessThan(2100000);
   expect(result.defined).toBe('ok');
@@ -345,9 +347,9 @@ test.describe('载入原版工具文件夹', () => {
     const name = (await usable.first().innerText()).replace('✓', '').trim();
     await usable.first().click();
     await expect(page.locator('.toolmenu')).toHaveCount(0);   // 菜单关掉后再点画板
-    expect(await page.evaluate(() => window.__app.customTool.name)).toBe(name);
+    expect(await page.evaluate(() => window.__app.customTool?.name)).toBe(name);
     // 按前提条件个数在画板上点
-    const n = await page.evaluate(() => window.__app.customTool.inputs.length);
+    const n = await page.evaluate(() => window.__app.customTool!.inputs.length);
     const box = await page.evaluate(() => { const b = window.__app.active.overlay.getBoundingClientRect(); return { x: b.left, y: b.top }; });
     const before = await count(page);
     for (let i = 0; i < n; i++) {

@@ -1,14 +1,16 @@
 /** 命令注册表：菜单、快捷键、右键、工具按钮共用。queryCommand 给出名称/可用/勾选，executeCommand 执行。 */
 import type { Store } from './core/store';
 import {
-  classOf, isCurvePair, constructArcOnCircle, constructBisector, constructIntersections, constructLines, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath,
+  isCurvePair, constructArcOnCircle, constructBisector, constructIntersections, constructLines, constructLocus, constructMidpoints, constructOnce, constructParallelPerp, constructPointOnPath,
   applyCustomTransform, clipImageToPolygon, customChain, constructInterior, createSystem, dilateBy, findSys, intersectionCount, isCircleRadius, labelMeasured, reflectBy, rotateBy, translateBy,
 } from './core/construct';
 import { derive, q } from './core/expr';
 import { evaluateExpression, functionExpression } from './core/engine';
 import type { Obj, Id, MeasureKind, Def } from './core/model';
-import { ancestors, baseGeometryDef, descendants, isPathDef, pageAutoSnap, parentsOf } from './core/model';
-import { typeName } from './ui/render';
+import { baseGeometryDef, descendants, pageAutoSnap, parentsOf } from './core/model';
+import { typeName } from './core/object-names';
+import { analyseSelection, canSplitMerge, detachedPoint, mergeTextSource, type Sel } from './application/selection';
+export type { Sel } from './application/selection';
 import { canBePreimage, changeDepths } from './core/iterate';
 import { inspectConstruction, openMathTools, parameterSlider } from './ui/math-tools';
 import { runIteration } from './ui/iterate';
@@ -29,32 +31,8 @@ export interface CmdDef {
   deferred?: string;
 }
 
-/** 选择的分类统计（保持选择顺序）。 */
-export interface Sel {
-  objs: Obj[];
-  n: number;
-  pts: Obj[]; straights: Obj[]; circles: Obj[]; arcs: Obj[]; interiors: Obj[];
-  segs: Obj[]; measures: Obj[]; geo: Obj[]; paths: Obj[]; locus: Obj[]; tables: Obj[]; texts: Obj[]; images: Obj[]; buttons: Obj[]; funcs: Obj[]; plots: Obj[]; syss: Obj[];
-  onpath: Obj[];
-  numeric: Obj[];          // 度量/参数/计算：带数值的对象
-  sameType: string | undefined;
-}
-
 export function analyse(view: DocView, selection: readonly Id[] = view.sel): Sel {
-  const st = view.store;
-  const objs = selection.map(id => st.get(id)).filter((o): o is Obj => !!o);
-  const classes = new Map(objs.map(o => [o, classOf(o, st.page)]));
-  const defs = new Map(objs.map(o => [o, baseGeometryDef(st.page, o.def)]));
-  const objectClass = (o: Obj) => classes.get(o)!;
-  const by = (c: string) => objs.filter(o => objectClass(o) === c);
-  const types = new Set(objs.map(o => typeName(o, st.page)));
-  const num = objs.filter(o => st.results.get(o.id)?.shape?.k === 'num' || o.def.k === 'measure' || o.def.k === 'param' || o.def.k === 'calc');
-  return {
-    objs, n: objs.length, pts: by('point'), straights: by('straight'), circles: by('circle'), arcs: by('arc'), interiors: by('interior'),
-    segs: objs.filter(o => defs.get(o)?.k === 'seg'), measures: by('measure'), geo: objs.filter(o => ['point', 'straight', 'circle', 'arc', 'interior', 'locus', 'plot', 'stroke'].includes(objectClass(o))),
-    paths: objs.filter(o => isPathDef(defs.get(o)!)), locus: by('locus'), tables: by('table'), texts: by('text'), images: by('image'), buttons: by('button'), funcs: by('func'),
-    plots: by('plot'), syss: by('sys'), onpath: objs.filter(o => o.def.k === 'onpath'), numeric: num, sameType: types.size === 1 ? [...types][0] : undefined,
-  };
+  return analyseSelection(view.store, selection);
 }
 
 const allOf = (s: Sel, list: Obj[]) => s.n > 0 && list.length === s.n;
@@ -190,31 +168,6 @@ def(36892, {
     c.view.setSel([made.id]);
   },
 });
-export function mergeTextSource(s: Sel): Obj | undefined {
-  if (s.n !== 2 || s.pts.length !== 1) return undefined;
-  if (s.texts.length) return s.texts[0];
-  // 数值快照里，先选点再选参数可用，先选度量再选点为灰。
-  const last = s.objs[1];
-  return s.numeric.includes(last) || s.funcs.includes(last) ? last : undefined;
-}
-
-export function detachedPoint(s: Sel) {
-  const p = s.onpath[0];
-  const path = p?.def.k === 'onpath' ? p.def.path : undefined;
-  return path !== undefined && (s.n === 1 || (s.n === 2 && s.paths.some(o => o.id === path))) ? p : undefined;
-}
-
-export function canSplitMerge(view: DocView, sel: Sel, shift: boolean) {
-  const st = view.store;
-  if (detachedPoint(sel) || (shift && mergeTextSource(sel))) return true;
-  if (sel.n === 2 && sel.pts.length === 2 && sel.pts.some(o => o.def.k === 'free')) {
-    const [a, b] = sel.pts;
-    return !ancestors(st.page, [a.id]).has(b.id) && !ancestors(st.page, [b.id]).has(a.id);
-  }
-  if (sel.n === 2 && sel.pts.length === 1 && sel.paths.length === 1 && sel.pts[0].def.k === 'free') return true;
-  return shift && sel.n === 1 && sel.pts.length === 1 && ['rotate', 'reflect', 'dilate', 'translate'].includes(sel.pts[0].def.k);
-}
-
 def(36893, {
   name: (c, s) => {
     if (c.shift && mergeTextSource(s)) return '合并文本到点';
@@ -228,7 +181,7 @@ def(36893, {
     if (c.shift && s.n === 1 && s.pts.length === 1 && ['rotate', 'reflect', 'dilate', 'translate'].includes(s.pts[0].def.k)) return '从定义分离点';
     return '分离/合并';
   },
-  enabled: (c, s) => canSplitMerge(c.view, s, c.shift),
+  enabled: (c, s) => canSplitMerge(c.view.store, s, c.shift),
   run: (c, s) => c.app.splitMerge(c.view, s, c.shift),
 });
 def(36894, {
