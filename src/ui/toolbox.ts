@@ -1,5 +1,5 @@
 /** 工具箱：竖排 9 个图标；有小三角的三组按住约 1 秒弹出横向弹出条。图标全部自绘（SVG）。 */
-import { resolveTool } from '../toolkit';
+import { resolveTool, type ToolGroup } from '../toolkit';
 import type { Tool } from '../core/tooling';
 import type { App } from '../app';
 import type { ToolId } from './docview';
@@ -155,28 +155,40 @@ export class Toolbox {
     const docTools = app.docTools();
     docTools.forEach(t => m.append(toolItem(() => t, t.name)));
     if (docTools.length) m.append(sep());
-    for (const g of app.toolGroups) {
-      const gi = item(g.name); gi.classList.add('sub');
+    const submenu = (parent: HTMLElement, name: string, fill: (sub: HTMLElement) => void) => {
+      const gi = item(name); gi.classList.add('sub');
       gi.insertAdjacentHTML('beforeend', '<span class="arrow">▶</span>');
       const sub = document.createElement('div'); sub.className = 'dropdown'; sub.style.maxHeight = '70vh'; sub.style.overflowY = 'auto';
       let filled = false;
       gi.onpointerenter = () => {
-        if (!filled) { filled = true; g.tools.forEach(r => sub.append(toolItem(() => resolveTool(r), r.name))); }
-        m.querySelectorAll('.dropdown.show').forEach(x => x.classList.remove('show')); sub.classList.add('show');
-        // 菜单本身可滚动（会裁掉绝对定位的子菜单），所以子菜单用固定定位，贴着本项右侧，超出窗口就上移
-        const r = gi.getBoundingClientRect(); sub.style.position = 'fixed'; sub.style.left = `${r.right}px`; sub.style.top = `${r.top}px`;
-        sub.style.top = `${Math.max(0, Math.min(r.top, window.innerHeight - sub.getBoundingClientRect().height - 4))}px`;
+        if (!filled) { filled = true; fill(sub); }
+        // 只关闭同级分支，保留上级菜单。固定定位避免被滚动区域裁切。
+        parent.querySelectorAll('.dropdown.show').forEach(x => x.classList.remove('show'));
+        sub.style.position = 'fixed'; sub.style.width = 'max-content';
+        sub.classList.add('show');
+        const r = gi.getBoundingClientRect(), box = sub.getBoundingClientRect();
+        const left = r.right + box.width <= innerWidth ? r.right : Math.max(0, r.left - box.width);
+        sub.style.left = `${left}px`;
+        sub.style.top = `${Math.max(0, Math.min(r.top, innerHeight - box.height - 4))}px`;
       };
-      gi.append(sub); m.append(gi);
-    }
-    if (app.toolGroups.length) m.append(sep());
+      gi.append(sub); parent.append(gi);
+    };
+    const group = (parent: HTMLElement, g: ToolGroup) =>
+      submenu(parent, g.name, sub => g.tools.forEach(r => sub.append(toolItem(() => resolveTool(r), r.name))));
+    const current = app.toolGroups.filter(g => !g.original);
+    const original = app.toolGroups.filter(g => g.original);
+    current.forEach(g => group(m, g));
+    if (current.length) m.append(sep());
     m.append(shift ? item('忽略工具文件夹', { run: () => void app.chooseToolFolder(true) }) : item('选择工具文件夹…', { run: () => void app.chooseToolFolder() }));
+    if (original.length) submenu(m, '旧工具', sub => original.forEach(g => group(sub, g)));
     m.style.maxHeight = '85vh'; m.style.overflowY = 'auto';
     const r = anchor.getBoundingClientRect(); m.style.left = `${r.right}px`; m.style.top = `${r.top}px`; m.style.position = 'fixed';
     document.body.append(m);
     m.style.top = `${Math.max(0, Math.min(r.top, window.innerHeight - m.getBoundingClientRect().height - 4))}px`;
     const off = (e?: Event) => { if (e && m.contains(e.target as Node)) return; m.remove(); document.removeEventListener('pointerdown', off, true); document.removeEventListener('click', late, true); };
-    const late = (e: Event) => { if (m.contains(e.target as Node)) window.setTimeout(() => off(), 0); };
+    const late = (e: Event) => {
+      if (m.contains(e.target as Node) && !(e.target as Element).closest('.item')?.classList.contains('sub')) window.setTimeout(() => off(), 0);
+    };
     document.addEventListener('click', late, true);
     setTimeout(() => document.addEventListener('pointerdown', off, true), 0);
   }

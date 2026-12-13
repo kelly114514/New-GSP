@@ -325,9 +325,37 @@ test('组合文本中的按钮显示名称并能单击执行', async ({ page }) 
   expect(await page.evaluate(id => window.__app.active.store.get(id).hidden, target)).toBe(false);
 });
 
+test('自建工具和新版工具组排在旧工具前面，展开后可以切回新版组', async ({ page }) => {
+  await page.evaluate(() => {
+    const app = window.__app;
+    app.toolGroups = [
+      { name: '线工具', file: '01 线工具.gsp', original: true, tools: [] },
+      { name: '新版工具', file: '新版工具.gsp', tools: [] },
+    ];
+    const st = app.active.store;
+    st.run('作线段', () => {
+      const a = st.add({ k: 'free', x: 100, y: 100 }).id;
+      const b = st.add({ k: 'free', x: 200, y: 100 }).id;
+      app.active.setSel([st.add({ k: 'seg', a, b }).id]);
+    });
+  });
+  await openCustomMenu(page);
+  await page.getByText('创建新工具…', { exact: true }).click();
+  await page.locator('.dlg input[type=text]').fill('我的线段');
+  await page.locator('.dlg button.primary').click();
+  await openCustomMenu(page);
+  await expect(page.locator('.toolmenu > .item > .nm').nth(-4)).toHaveText('我的线段');
+  await expect(page.locator('.toolmenu > .sub > .nm')).toHaveText(['新版工具', '旧工具']);
+  await page.locator('.toolmenu > .item').last().hover();
+  await expect(page.locator('.toolmenu .dropdown.show')).toContainText('线工具');
+  await page.locator('.toolmenu > .sub').first().hover();
+  await expect(page.locator('.toolmenu .dropdown.show')).toHaveCount(1);
+  await expect(page.locator('.toolmenu .dropdown.show')).not.toContainText('线工具');
+});
+
 test.describe('载入原版工具文件夹', () => {
   test.skip(!existsSync(TOOLS), '没有原版工具文件夹');
-  test('选择工具文件夹 → 菜单里出现 44 组 → 选一个可用工具并使用', async ({ page }) => {
+  test('旧工具置底，保留 44 组，切换分类并使用工具', async ({ page }) => {
     await openCustomMenu(page);
     const chooser = page.waitForEvent('filechooser');
     await page.locator('.toolmenu > .item', { hasText: '选择工具文件夹…' }).click();
@@ -336,9 +364,17 @@ test.describe('载入原版工具文件夹', () => {
     await page.locator('.dlg button.primary').click();
     expect(await page.evaluate(() => window.__app.toolGroups.reduce((n: number, g: any) => n + g.tools.length, 0))).toBe(807);
     await openCustomMenu(page);
-    await expect(page.locator('.toolmenu > .item.sub')).toHaveCount(44);
-    await page.locator('.toolmenu > .item.sub', { hasText: '点工具' }).first().hover();
-    const sub = page.locator('.toolmenu .dropdown.show');
+    await expect(page.locator('.toolmenu > .item.sub')).toHaveCount(1);
+    const old = page.locator('.toolmenu > .item').last();
+    await expect(old.locator(':scope > .nm')).toHaveText('旧工具');
+    await old.click();
+    const categories = page.locator('.toolmenu > .sub > .dropdown.show > .sub');
+    await expect(categories).toHaveCount(44);
+    await categories.first().hover();
+    const sub = page.locator('.toolmenu .dropdown.show .dropdown.show');
+    await expect(sub).toContainText('垂线段工具');
+    await categories.filter({ hasText: '点工具' }).first().hover();
+    await expect(sub).not.toContainText('垂线段工具');
     await expect(sub).toBeVisible();
     const usable = sub.locator('.item:not(.disabled)');
     expect(await usable.count()).toBeGreaterThan(5);

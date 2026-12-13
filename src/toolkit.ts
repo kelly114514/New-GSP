@@ -2,10 +2,11 @@
 import { decodeToolBody, readTools } from './gsp/codec';
 import { buildTool, type Tool } from './core/tooling';
 import type { EmbeddedTool } from './core/model';
+import { isOriginalToolFile } from './legacy-tool-files';
 
 export interface ToolRef { name: string; group?: string; embedded: EmbeddedTool; prereqCount: number }
 /** 菜单里的一组：一个工具文件。 */
-export interface ToolGroup { name: string; file: string; tools: ToolRef[] }
+export interface ToolGroup { name: string; file: string; tools: ToolRef[]; original?: boolean }
 
 /** 文件名 → 组名：“01 线工具.gsp” → “线工具”。 */
 export const groupName = (file: string) => file.replace(/\.gsp$/i, '').replace(/^\s*\d+\s*[.、_\-\s]?\s*/, '') || file.replace(/\.gsp$/i, '');
@@ -14,7 +15,7 @@ export const groupName = (file: string) => file.replace(/\.gsp$/i, '').replace(/
 export function loadToolFile(file: string, bytes: Uint8Array): ToolGroup | undefined {
   const name = groupName(file), list = readTools(bytes);
   if (!list.length) return undefined;
-  return { name, file, tools: list.map(t => ({ name: t.name, group: name, embedded: t, prereqCount: t.prereq.length })) };
+  return { name, file, original: isOriginalToolFile(bytes), tools: list.map(t => ({ name: t.name, group: name, embedded: t, prereqCount: t.prereq.length })) };
 }
 
 const cache = new WeakMap<EmbeddedTool, Tool>();
