@@ -195,6 +195,62 @@ pub(super) async fn agent_save_file(
     .map_err(|e| serde_json::json!({"code": "save_failed", "message": e.to_string()}))?
 }
 
+// 原始消息由小端 u32 头长、UTF-8 JSON 元数据及未展开的文件字节组成。
+type SaveHeader = (String, String, Option<String>, bool, bool);
+
+fn split_packet(data: &[u8]) -> Result<(SaveHeader, &[u8]), String> {
+    let invalid = || "文件传输数据无效".to_string();
+    let size = u32::from_le_bytes(data.get(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+    let header = data[4..].get(..size).ok_or_else(invalid)?;
+    let bytes = &data[4 + size..];
+    if bytes.len() > 100 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    Ok((
+        serde_json::from_slice(header).map_err(|_| invalid())?,
+        bytes,
+    ))
+}
+
+#[tauri::command]
+pub(super) async fn save_binary(
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, serde_json::Value> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("文件传输数据无效".into());
+    };
+    let ((path, identity, revision, create, agent), bytes) = split_packet(data)?;
+    if agent {
+        agent_save_file(path, bytes.to_vec(), identity, revision, create).await
+    } else {
+        save_gsp(path, bytes.to_vec(), identity, revision, create)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+#[tauri::command]
+pub(super) async fn read_document_binary(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (bytes, identity, revision) = read_document(path)?;
+        let header = serde_json::to_vec(&(identity, revision)).map_err(|e| e.to_string())?;
+        let mut data = Vec::with_capacity(4 + header.len() + bytes.len());
+        data.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        data.extend(header);
+        data.extend(bytes);
+        Ok(tauri::ipc::Response::new(data))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(super) async fn read_tool_binary(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || read_gsp(path).map(tauri::ipc::Response::new))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub(super) fn document_identity(path: String) -> Result<String, String> {
     resolve_document_path(Path::new(&path)).map(|resolved| path_identity(&resolved))
@@ -270,6 +326,23 @@ pub(super) fn read_document_bytes(p: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn binary_header_and_payload() {
+        let meta = serde_json::to_vec(&("中文.gsp", "身份", Some("版本"), true, false)).unwrap();
+        let mut data = (meta.len() as u32).to_le_bytes().to_vec();
+        data.extend(meta);
+        data.extend([0, 255, 1]);
+        let ((path, id, revision, create, agent), bytes) = split_packet(&data).unwrap();
+        assert_eq!(path, "中文.gsp");
+        assert_eq!(id, "身份");
+        assert_eq!(revision.as_deref(), Some("版本"));
+        assert!(create && !agent);
+        assert_eq!(bytes, [0, 255, 1]);
+        for invalid in [&[][..], &[0, 0, 0, 0], &[255; 4], &data[..data.len() - 4]] {
+            assert!(split_packet(invalid).is_err());
+        }
+    }
+
     #[test]
     fn replace_only_after_successful_validation() {
         let dir = std::env::temp_dir().join(format!("new-gsp-atomic-test-{}", std::process::id()));

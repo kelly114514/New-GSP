@@ -29,6 +29,9 @@ function line(store: Store, resolve: Resolve, ref: unknown, segment = false): Ob
   return obj;
 }
 
+export function createFreePoint(st: Store, args: Parameters, recompute = true) {
+  return st.add({ k: 'free', ...xy(args) }, {}, recompute);
+}
 const xy = (a: Parameters) => ({ x: number(a.x, 'x', -1e9, 1e9), y: number(a.y, 'y', -1e9, 1e9) });
 const real = (value: unknown, field: string) => number(value, field, -1e12, 1e12);
 
@@ -184,7 +187,7 @@ export const tools = new Map<string, ToolInfo>([
     const row = a.row === undefined ? undefined : number(a.row, 'row', 0, result.rows.length - 1, true);
     return mathResult(st, { op: 'scatter', source, sys: system(st, ref, a.system).id, xColumn, yColumn, row });
   } }],
-  ['point', { name: '自由点', inputSchema: s.args(s.xy), run: (st, a) => ({ objects: [st.add({ k: 'free', ...xy(a) })] }) }],
+  ['point', { name: '自由点', inputSchema: s.args(s.xy), run: (st, a) => ({ objects: [createFreePoint(st, a)] }) }],
   ['points', { name: '批量创建自由点', inputSchema: s.args({ points: s.coordinates }), run: (st, a) => {
     if (!Array.isArray(a.points) || !a.points.length || a.points.length > 20000) invalid('points', '应为 1–20000 个坐标');
     const positions = a.points.map((position, index) => xy(dict(position, `points[${index}]`)));

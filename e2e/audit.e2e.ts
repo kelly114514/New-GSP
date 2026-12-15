@@ -572,9 +572,9 @@ test('空白右键参数曲线可用，缺函数时提示；定义导函数：�
   expect(r.name).toBe("f'"); expect(r.v).toBeCloseTo(7, 6);
 });
 
-test('自定义工具菜单：没有选中对象、没有工具时只有选择工具文件夹可用（点它会打开文件夹选择）', async ({ page }) => {
+test('自定义工具菜单：空白文档可以直接用内置工具或打开文件夹选择', async ({ page }) => {
   await page.locator('.tool[data-group="custom"]').dispatchEvent('pointerdown', { button: 0 });
-  await expect(page.locator('.toolmenu .item')).toHaveCount(4);
+  await expect(page.locator('.toolmenu > .item.sub')).toHaveCount(5);
   await expect(page.locator('.toolmenu .item.disabled')).toHaveCount(3);
   const chooser = page.waitForEvent('filechooser');
   await page.locator('.toolmenu .item', { hasText: '选择工具文件夹' }).click();

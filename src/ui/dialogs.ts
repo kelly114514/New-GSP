@@ -1107,8 +1107,8 @@ export class Dialogs {
     const fillTools = () => {
       const ts = doc().tools ?? [];
       toolList.replaceChildren(...ts.map((t, i) => h('option', { value: String(i), title: t.comment ?? '' }, t.name)));
-      delT.disabled = !ts.length; copyT.disabled = !this.app.toolGroups.length;
-      copyT.title = this.app.toolGroups.length ? '从已载入的工具文件夹复制工具到这个文档' : '先在自定义工具菜单里选择工具文件夹';
+      delT.disabled = !ts.length;
+      copyT.title = '将内置工具或工具文件夹中的工具复制到这个文档';
     };
     delT.onclick = () => {
       const i = toolList.selectedIndex, ts = doc().tools; if (!ts || i < 0) return;
@@ -1116,7 +1116,7 @@ export class Dialogs {
       if (this.app.customTool && !this.app.docTools().some(t => t.name === this.app.customTool!.name) && !this.app.customTool.group) this.app.customTool = undefined;
       fillTools();
     };
-    copyT.onclick = () => this.popup(copyT, this.app.toolGroups.map(g => ({ label: g.name, run: () => this.popup(copyT, g.tools.map(r => ({ label: r.name, run: () => {
+    copyT.onclick = () => this.popup(copyT, this.app.availableToolGroups.map(g => ({ label: g.name, run: () => this.popup(copyT, g.tools.map(r => ({ label: r.name, run: () => {
       if ((doc().tools ?? []).some(t => t.name === r.name)) { void this.message('这个文档里已经有同名的工具。'); return; }
       (doc().tools ??= []).push(JSON.parse(JSON.stringify(r.embedded))); fillTools();
     } }))) })));

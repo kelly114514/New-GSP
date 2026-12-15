@@ -2,6 +2,7 @@
 import { setRadianMode } from '../expr';
 import { descendants, type Id, type Page } from '../model';
 import type { Evaluation } from './context';
+import { axisDirections } from './intersection';
 import { evalObject } from './object';
 import { MISSING, parentsMemo, SKIPPED_LOCUS, UNDEF, type EvalCtx, type Result, type Results } from './values';
 
@@ -15,23 +16,11 @@ export function evaluateTargets(page: Page, targets: Iterable<Id>, ctx: EvalCtx 
 }
 
 function evaluateScoped(page: Page, changed: Iterable<Id> | undefined, prev: Results | undefined, ctx: EvalCtx, targets?: Iterable<Id>): Results {
-  const reversedAxisPaths = new Set<Id>();
+  const reversedAxisPaths = axisDirections(page);
   const session: Evaluation = {
     ...ctx, compute: evalObject, reversedAxisPaths, locusShare: new Map(),
     iterCache: { getters: new WeakMap(), plans: new WeakMap(), calculations: new WeakMap(), noFast: new WeakSet() },
   };
-  const derivedLines = new Map<Id, Id[]>();
-  for (const { id, def } of page.objects) {
-    if (def.k === 'sys') reversedAxisPaths.add(def.axisY);
-    else if (def.k === 'axis-line' && def.axis === 'y') reversedAxisPaths.add(id);
-    else if (def.k === 'parallel' || def.k === 'perp') {
-      const children = derivedLines.get(def.line);
-      if (children) children.push(id);
-      else derivedLines.set(def.line, [id]);
-    }
-  }
-  // Set 会遍历新加入的派生线。撤消重排后，仍按依赖传递参照线的路径方向。
-  for (const parent of reversedAxisPaths) for (const child of derivedLines.get(parent) ?? []) reversedAxisPaths.add(child);
   const outerRad = setRadianMode(ctx.angleUnit === 'rad');
   try { return evaluatePageInner(page, changed, prev, session, targets); }
   finally { setRadianMode(outerRad); }

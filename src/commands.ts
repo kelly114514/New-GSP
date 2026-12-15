@@ -134,7 +134,7 @@ def(36877, {
 });
 def(36878, { enabled: (_c, s) => s.n > 0, run: c => { c.app.copy(c.view); c.app.clearSelected(c.view, '剪切'); } });
 def(36879, { enabled: (_c, s) => s.n > 0, run: c => c.app.copy(c.view) });
-def(36880, { name: c => (c.app.clipboardIsImage() ? (analyse(c.view).images.length ? '粘贴替换图片' : '粘贴图片') : '粘贴'), enabled: c => !c.view.store.protectedReason && c.app.canPaste(), run: c => c.app.paste(c.view) });
+def(36880, { name: (c, s) => (c.app.clipboardIsImage() ? (s.images.length ? '粘贴替换图片' : '粘贴图片') : '粘贴'), enabled: c => !c.view.store.protectedReason && c.app.canPaste(), run: c => c.app.paste(c.view) });
 def(36881, { name: (_c, s) => (s.n ? `清除${s.sameType ?? '对象'}` : '清除'), enabled: (_c, s) => s.n > 0, run: c => c.app.clearSelected(c.view, '清除') });
 def(36889, {
   name: c => { const t = c.app.toolSelectAllName(c.view); return t ? `选择所有${t}` : '全选'; },
@@ -150,7 +150,11 @@ def(36890, {
   },
 });
 def(36891, {
-  enabled: (c, s) => s.objs.some(o => c.view.store.page.objects.some(x => parentsOf(x.def).includes(o.id))),
+  enabled: (c, s) => {
+    if (!s.n) return false;
+    const ids = new Set(s.objs.map(o => o.id));
+    return c.view.store.page.objects.some(x => parentsOf(x.def).some(id => ids.has(id)));
+  },
   run: c => {
     const selected = new Set(c.view.sel);
     const children = c.view.store.page.objects.filter(o => !o.hidden && parentsOf(o.def).some(id => selected.has(id))).map(o => o.id);
@@ -763,10 +767,10 @@ const READ_ONLY_COMMANDS = new Set([
   36939, 36940, 36942, 36943, 36944, 36979, 57650, 57651, -1, -2,
 ]);
 
-export function queryCommand(id: number, ctx: Ctx): CmdState {
+export function queryCommand(id: number, ctx: Ctx, selection?: Sel): CmdState {
   const d = commands.get(id);
   if (!d) return { enabled: false };
-  const s = analyse(ctx.view);
+  const s = selection ?? analyse(ctx.view);
   if (ctx.view.store.protectedReason && !READ_ONLY_COMMANDS.has(id)) return { enabled: false, name: d.name?.(ctx, s) };
   if (ctx.view.agentLocked && ![36864, 36865, 57650, 57651, -1, -2].includes(id)) return { enabled: false, name: d.name?.(ctx, s) };
   if (ctx.view.textEdit && ![32882, 32883, 32884, 32892, 32893, 36865, 36864, 36875, 36921, 36922, 36923, 57650, 57651, -1, -2].includes(id) && !(id >= 36876 && id <= 36881)) return { enabled: false, name: d.name?.(ctx, s) };

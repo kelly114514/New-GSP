@@ -24,7 +24,7 @@ import { CanvasEditors } from './canvas/editors';
 import { CanvasInput } from './canvas/input';
 import type { Snap } from './canvas/interaction';
 import { CanvasPicking, type CanvasPick } from './canvas/picking';
-import { applyDisplay, clipStraight, drawPage, drawPoint, imageLoaded, strokeShape } from './render';
+import { applyDisplay, clipStraight, drawPage, drawPoint, releaseImages, strokeShape } from './render';
 
 export type ToolId = 'move' | 'rotate' | 'scale' | 'point' | 'circle' | 'segment' | 'ray' | 'line' | 'poly-fill' | 'poly-both' | 'poly-edges' | 'text' | 'marker' | 'info' | 'custom';
 export const CONSTRUCT_TOOLS: ToolId[] = ['point', 'circle', 'segment', 'ray', 'line'];
@@ -93,7 +93,7 @@ export class DocView {
   private hasViewport = false;
   private stopStore: () => void;
   private resizeObserver: ResizeObserver;
-  private onImageLoaded = () => this.invalidate();
+  private onImageLoaded = () => { this.painted = undefined; this.invalidate(); };
   scroll: Pt = { x: 0, y: 0 };
   tChanges = new Map<Id, number>();       // 动画运行时覆盖（不写入定义）
 
@@ -102,6 +102,7 @@ export class DocView {
     this.store = store;
     store.selection = () => this.sel;
     this.el.className = 'docwin';
+    this.canvas.addEventListener('contextrestored', () => { this.painted = undefined; this.invalidate(); });
     this.title.className = 'doctitle';
     this.canvas.className = 'cv'; this.trace.className = 'cv'; this.overlay.className = 'cv';
     const box = document.createElement('div'); box.className = 'cvbox';
@@ -129,7 +130,6 @@ export class DocView {
       this.app.clearCleanRecovery(this);
       this.invalidate();
     });
-    imageLoaded.add(this.onImageLoaded);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(box);
   }
@@ -140,7 +140,7 @@ export class DocView {
     this.finishParameterEdit(false);
     this.input.movement.stopBackgroundDrag();
     this.stopStore();
-    imageLoaded.delete(this.onImageLoaded);
+    releaseImages(this.onImageLoaded);
     this.resizeObserver.disconnect();
     if (this.raf) cancelAnimationFrame(this.raf);
     if (this.overlayRaf) cancelAnimationFrame(this.overlayRaf);
@@ -216,7 +216,7 @@ export class DocView {
       if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     }
     this.updateView();
-    if (resetTrace) this.eraseTraces();
+    if (resetTrace) { this.painted = undefined; this.eraseTraces(); }
     this.invalidate();
   }
   /** 页面坐标：1 单位 = 1 个 96 dpi 的逻辑像素（CSS 像素），和原版文件里的坐标一致；屏幕缩放 150% 时画出来是 1.5 个物理像素。 */
@@ -233,7 +233,7 @@ export class DocView {
 
   captureCanvas(maxSize: number, region?: Rect) {
     if (this.disposed || !this.hasViewport || this.backgroundDragging || this.dragCompleting) return undefined;
-    if (this.raf) {
+    if (this.raf || this.deferredPaint) {
       cancelAnimationFrame(this.raf);
       this.raf = 0;
       try { this.paint(); }
@@ -282,15 +282,16 @@ export class DocView {
     });
   }
 
+  private painted?: { results: WeakRef<Results>; key: string };
+  private deferredPaint = false;
+  deferPaint() { this.deferredPaint = true; }
   private paint() {
+    this.deferredPaint = false;
     const ctx = this.canvas.getContext('2d')!, page = this.store.page;
     const prefs = pageDisplay(this.store.doc, page, this.fallbackDisplay);
     applyDisplay(prefs);
     const background = page.background ?? prefs.background;
     if (this.shownBackground !== background) this.box.style.background = this.shownBackground = background;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, -this.scroll.x * this.dpr, -this.scroll.y * this.dpr);
     const hl = this.input.hoverId !== undefined ? [this.input.hoverId] : [];
     if (this.drag.mode === 'construct' && this.drag.first) { const s = this.snapAt(this.drag.cur); if (s.kind !== 'free') hl.push(s.kind === 'point' || s.kind === 'path' ? s.id : 0); }
     const edit = this.editors.parameterEdit;
@@ -298,10 +299,29 @@ export class DocView {
     const activeId = activePick?.();
     const selection = activePick ? new Set(activeId === undefined ? [] : [activeId]) : new Set(this.sel);
     const pressedButton = this.drag.mode === 'object' && !this.drag.moved ? this.drag.down?.id : undefined;
-    this.input.labelHit.clear();
-    drawPage(ctx, page, this.store.results, { selection, highlight: hl, hideHidden: true, skip: this.textEdit ? new Set([this.textEdit.id]) : undefined, labelHit: this.input.labelHit,
-      pressedButton, runningButtons: this.app.anim.runningButtons(this),
-      parameterEdit: edit && { id: edit.id, text: edit.input.value }, pickLinks: this.picking.dialogPick?.pick.links, view: this.viewRect() });
+    const runningButtons = this.app.anim.runningButtons(this), pickLinks = this.picking.dialogPick?.pick.links;
+    const view = this.viewRect(), results = this.store.results;
+    // 大型静态迭代页只比较定义和显示状态，不序列化展开的图形，也不另存一张位图。
+    // 追踪、图片解码及编辑期间仍逐帧画；页面或视图变化必须清除旧命中区域。
+    const reusable = !edit && !this.textEdit && !this.store.inTransaction && page.objects.length <= 1000 &&
+      page.objects.some(o => {
+        if (o.hidden || o.def.k !== 'iterimg') return false;
+        const shape = results.get(o.id)?.shape;
+        return shape?.k === 'multi' && shape.items.length >= 4096;
+      }) && !page.objects.some(o => o.trace || o.def.k === 'image');
+    const key = reusable ? JSON.stringify([this.store.revision, page, prefs, view, this.dpr, [...selection],
+      hl, pressedButton, runningButtons && [...runningButtons], pickLinks]) : undefined;
+    if (!key || this.painted?.results.deref() !== results || this.painted.key !== key) {
+      this.painted = undefined;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, -this.scroll.x * this.dpr, -this.scroll.y * this.dpr);
+      this.input.labelHit.clear();
+      drawPage(ctx, page, this.store.results, { selection, highlight: hl, hideHidden: true, skip: this.textEdit ? new Set([this.textEdit.id]) : undefined, labelHit: this.input.labelHit,
+        onImageLoaded: this.onImageLoaded, pressedButton, runningButtons,
+        parameterEdit: edit && { id: edit.id, text: edit.input.value }, pickLinks, view });
+      if (key && key.length <= 262144) this.painted = { results: new WeakRef(results), key };
+    }
     if (edit) this.editors.positionParameterEditor();
     this.paintTrace();
     this.paintOverlay();

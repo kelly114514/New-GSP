@@ -5,6 +5,21 @@ import { evaluatePage, type EvalCtx, type Results } from './engine';
 import { baseGeometryDef, byId, defaultStyle, emptyPage, isArcDef, isCircleDef, isStraightDef, newDoc, page as curPage, parentsOf, descendants, type Def, type Doc, type FontSpec, type Id, type LabelFamily, type Obj, type Page, type Style } from './model';
 
 interface Snapshot { json: string; pages: number[] }
+type Landing = { id: Id; x: number; y: number };
+// 同帧内每个落点仍可独立撤消。中间状态只记录不可变的改动，真正回退时再还原。
+function intermediate(base: Snapshot, moves: Landing[], end: number): Snapshot {
+  return {
+    pages: base.pages,
+    get json() {
+      const doc = JSON.parse(base.json) as Doc, page = curPage(doc);
+      for (let i = 0; i < end; i++) {
+        const { id, x, y } = moves[i];
+        byId(page, id)!.def = { k: 'free', x, y };
+      }
+      return JSON.stringify(doc);
+    },
+  };
+}
 /** 选区是保存时记录的视图状态，不属于文档编辑。 */
 function editableJson(doc: Doc): string {
   if (!doc.pages.some(page => page.savedSelection !== undefined)) return JSON.stringify(doc);
@@ -78,7 +93,8 @@ export class Store {
   /** 文件含新版不能处理的对象时的只读原因；存在时拒绝一切编辑。 */
   protectedReason?: string;
 
-  constructor(doc: Doc = newDoc(), { unsaved = false } = {}) {
+  constructor(doc: Doc = newDoc(), { unsaved = false, view }: { unsaved?: boolean; view?: EvalCtx['view'] } = {}) {
+    if (view) this.ctx.view = view;
     this.doc = doc;
     this.dirty = unsaved;
     if (!unsaved) this.savedJson = editableJson(doc);
@@ -99,7 +115,12 @@ export class Store {
   }
   pageNumber(key: number): number { return this.doc.pages.findIndex(page => this.pageKey(page) === key) + 1; }
   private historyJson(): string { return JSON.stringify({ ...this.doc, name: '' }); }
-  private snapshot(): Snapshot { return { json: this.historyJson(), pages: this.doc.pages.map(page => this.pageKey(page)) }; }
+  private snapshot(): Snapshot {
+    const json = this.historyJson();
+    // 会话状态也可能在事务外变化，只在逐字相同时复用上一次提交。
+    const previous = this.tx ? undefined : this.undo.at(-1)?.after.json;
+    return { json: previous === json ? previous : json, pages: this.doc.pages.map(page => this.pageKey(page)) };
+  }
   private restoreSnapshot(snapshot: Snapshot): Doc {
     const doc = JSON.parse(snapshot.json) as Doc;
     // 文件名由打开或保存决定，独立于几何操作的历史。
@@ -326,6 +347,39 @@ export class Store {
     this.ctx.posOverride?.delete(id);
     if (recompute) this.recompute([id]);
   }
+  /** 仅用于同帧结束、目标已确定的自由点。混合路径与坐标系移动仍按依赖顺序提交。 */
+  finishFreeMoves(landings: Landing[], touched: Id[]) {
+    if (this.tx || this.protectedReason) throw new Error('当前无法提交移动');
+    const base = this.snapshot(), selBefore = this.selection().slice();
+    const moves: Landing[] = [];
+    let final: Snapshot;
+    try {
+      for (const { id, x, y } of landings) {
+        const prev = this.get(id)?.def;
+        if (prev?.k !== 'free') continue;
+        this.moveFree(id, x, y, false);
+        if (JSON.stringify(prev) !== JSON.stringify(this.get(id)!.def)) moves.push({ id, x, y });
+      }
+      this.recompute(touched);
+      if (!moves.length) return;
+      final = this.snapshot();
+    } catch (error) {
+      this.doc = this.restoreSnapshot(base);
+      this.recompute();
+      throw error;
+    }
+    let before = base;
+    for (let i = 1; i <= moves.length; i++) {
+      const after = i === moves.length ? final : intermediate(base, moves, i);
+      this.undo.push({ name: '移动点', before, after, seq: ++this.seq, selBefore });
+      this.revision++;
+      before = after;
+    }
+    if (this.undo.length > 200) this.undo.splice(0, this.undo.length - 200);
+    this.redo = [];
+    this.markDirty();
+    this.emit();
+  }
   setStyle(ids: Iterable<Id>, patch: Partial<Style>) { for (const id of ids) { const o = this.get(id); if (o) o.style = { ...o.style, ...patch }; } }
   setHidden(ids: Iterable<Id>, hidden: boolean) { for (const id of ids) { const o = this.get(id); if (o) o.hidden = hidden; } }
 
@@ -394,6 +448,11 @@ export class Store {
     if (i < 0 || i >= this.doc.pages.length) return;
     if (i !== this.doc.current) this.revision++;
     this.doc.current = i;
+    const view = this.ctx.view;
+    if (view) {
+      const { x, y } = this.page.scroll ?? { x: 0, y: 0 };
+      this.ctx = { ...this.ctx, view: { x0: x, y0: y, x1: x + (view.x1 - view.x0), y1: y + (view.y1 - view.y0) } };
+    }
     this.recompute();
     this.emit();
   }

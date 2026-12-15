@@ -7,7 +7,7 @@ import { hitAll, shapeHitsRect } from '../core/hit';
 import { AgentError, bytes, dict, failure, fieldProjection, number, paginate, reply, string, textBudget, type Parameters } from './response';
 import { AgentLeases } from './leases';
 import { AgentJobs, type Group, type GroupOutcome } from './jobs';
-import { tools, type StepResult } from './operations';
+import { createFreePoint, tools, type StepResult } from './operations';
 import { CustomTools } from './custom-tools';
 import { generated, generatedCounts, rect, shapeSummary } from './generated';
 import { choice, targets } from './buttons';
@@ -216,16 +216,25 @@ export class AgentService {
     let affected = 0, stepIndex = 0;
     try {
       this.transaction(view, group.label, () => {
+        // 连续自由点可以延后求值，别名、参数校验和错误步号仍按原顺序处理。
+        const points: number[] = [];
+        const flush = () => {
+          if (points.length) { store.recompute(points); points.length = 0; }
+        };
         for (const step of group.steps) {
           stepIndex++;
           const key = string(step.tool, 'tool', 80);
           const args = dict(step.args ?? {}, 'args');
           const tool = tools.get(key);
-          const { objects, affected: count } = key.startsWith('custom-') ? this.custom.run(store, key, args, resolve)
+          if (key !== 'point') flush();
+          const { objects, affected: count }: StepResult = key === 'point'
+            ? { objects: [createFreePoint(store, args, false)] }
+            : key.startsWith('custom-') ? this.custom.run(store, key, args, resolve)
             : key === 'create_tool' ? this.custom.create(store, args, resolve)
             : key === 'paste' ? this.paste(view, args)
             : key === 'split_merge' ? this.splitMerge(view, args, resolve)
             : tool ? tool.run(store, args, resolve) : this.unknownTool(key);
+          if (key === 'point') points.push(objects[0].id);
           if (step.as !== undefined) {
             const names = Array.isArray(step.as) ? step.as : [step.as];
             if (names.length !== objects.length || !names.length) throw new AgentError('alias_result', 'as 的别名数量必须与返回对象数相同');
@@ -239,6 +248,7 @@ export class AgentService {
           }
           affected += count ?? objects.length;
         }
+        flush();
       });
     } catch (error) {
       view.setSel(oldSel);

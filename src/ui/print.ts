@@ -1,6 +1,6 @@
 /** 打印与打印预览：把页面渲染到离屏画布，再切成一张张纸交给系统打印。
  * 比例 100 表示正好放进一页，更大就铺到多张纸上（原版实测 probe_bigprint2：100 → “1页”，200 → “1页-2页”，内容跨过纸边继续）。 */
-import { applyDisplay, drawPage, measureLabel, measureTable } from './render';
+import { applyDisplay, drawPage, imageVersion, measureLabel, measureTable } from './render';
 import type { DocView } from './docview';
 import { pageDisplay, type Page } from '../core/model';
 import { evaluatePage, type Results } from '../core/engine';
@@ -127,19 +127,29 @@ export function printDocument(v: DocView, preview: boolean) {
   mk('打印(P)…', '打印', () => run());
   mk('关闭(C)', '关闭预览', () => back.close());
   const status = document.createElement('div'); status.className = 'pvstatus';
+  let lastKey = '', lastResults: Results | undefined;
   const draw = () => {
     const pages = v.store.doc.pages;
     pageIdx = Math.max(0, Math.min(pages.length - 1, pageIdx));
-    const chart = renderChart(v, 3000, pageIdx), lay = layout(chart, paper, scalePct), imgs = tiles(chart, lay);
-    sheets.replaceChildren(...imgs.map(u => {
-      const sheet = document.createElement('div'); sheet.className = 'pvsheet';
+    const key = JSON.stringify([v.store.revision, pageIdx, scalePct, paper, imageVersion]);
+    if (key !== lastKey || lastResults !== v.store.results || v.store.inTransaction) {
+      const chart = renderChart(v, 3000, pageIdx), lay = layout(chart, paper, scalePct);
+      sheets.replaceChildren(...tiles(chart, lay).map(u => {
+        const sheet = document.createElement('div'); sheet.className = 'pvsheet';
+        const im = document.createElement('img'); im.src = u;
+        im.style.width = im.style.height = '100%'; sheet.append(im); return sheet;
+      }));
+      lastKey = v.store.inTransaction ? '' : key;
+      lastResults = v.store.results;
+    }
+    for (const sheet of sheets.children) {
       const m = paper.margin * PX_PER_MM * zoom;
-      Object.assign(sheet.style, { width: `${paper.w * PX_PER_MM * zoom}px`, height: `${paper.h * PX_PER_MM * zoom}px`, padding: `${m}px` });
-      const im = document.createElement('img'); im.src = u; Object.assign(im.style, { width: `${lay.availW * zoom}px`, height: `${lay.availH * zoom}px` }); sheet.append(im); return sheet;
-    }));
+      Object.assign((sheet as HTMLElement).style, { width: `${paper.w * PX_PER_MM * zoom}px`, height: `${paper.h * PX_PER_MM * zoom}px`, padding: `${m}px` });
+    }
+    const count = sheets.children.length;
     if (document.activeElement !== pct) pct.value = String(Math.round(scalePct));
-    status.textContent = imgs.length > 1 ? `1页-${imgs.length}页` : '1页';
-    prev.disabled = next.disabled = imgs.length < 2;
+    status.textContent = count > 1 ? `1页-${count}页` : '1页';
+    prev.disabled = next.disabled = count < 2;
     fit.disabled = scalePct === 100 && zoom === 1;
     zout.disabled = zoom <= 0.25; zin.disabled = zoom >= 4;
   };

@@ -74,6 +74,7 @@ function underlineIf(ctx: CanvasRenderingContext2D, cat: TextCat, text: string, 
 }
 
 export interface DrawOpts {
+  onImageLoaded?: () => void;
   labelHit?: Map<Obj, Rect>;
   selection: Set<Id>;
   highlight?: Id[];                 // 悬停/作图时高亮的对象
@@ -156,16 +157,18 @@ export function valueText(page: Page, results: Results, o: Obj): string | undefi
   return undefined;
 }
 
-let currentResults: Results = new Map();
+const emptyResults: Results = new Map();
+let currentResults: WeakRef<Results> | undefined;
 let currentView: Rect = { x0: 0, y0: 0, x1: 1280, y1: 800 };
 const inView = (p: Pt) => p.x >= currentView.x0 - 30 && p.x <= currentView.x1 + 30 && p.y >= currentView.y0 - 30 && p.y <= currentView.y1 + 30;
 /** 对象显示用的颜色：按参数着色时随参数值变化。 */
 export function colorOf(o: Obj): string {
-  return objectColor(o, currentResults);
+  return objectColor(o, currentResults?.deref() ?? emptyResults);
 }
 
 export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Results, o: DrawOpts) {
-  currentResults = results;
+  const used = o.onImageLoaded ? new Set<string>() : undefined;
+  currentResults = new WeakRef(results);
   currentView = o.view;
   const objs = page.objects.filter(x => !(x.hidden && o.hideHidden) && !o.skip?.has(x.id));
   const images = iterationDisplay(page, results, o.hideHidden, o.skip);
@@ -177,8 +180,9 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
   for (const x of objs) if (x.def.k === 'sys') drawSystem(ctx, x, results, o, shown, page);
   for (const x of objs) {
     const shape = shapeOf(x);
-    if (shape) visitShapes(shape, s => { if (s.k === 'box' && s.image) drawImage(ctx, x, s, sel); });
+    if (shape) visitShapes(shape, s => { if (s.k === 'box' && s.image) drawImage(ctx, x, s, sel, o.onImageLoaded, used); });
   }
+  if (o.onImageLoaded) releaseImages(o.onImageLoaded, used);
   // 区域填充
   for (const x of objs) {
     const shape = shapeOf(x);
@@ -205,6 +209,21 @@ export function drawPage(ctx: CanvasRenderingContext2D, page: Page, results: Res
   for (const x of strokeObjs) {
     if (x.def.k === 'sys') continue;
     const shape = shapeOf(x);
+    // 保留每一笔的裁剪、抗锯齿和覆盖顺序，只共享绘图状态。
+    if (x.def.k === 'iterimg' && !sel.has(x.id) && !hl.has(x.id) && shape?.k === 'multi' &&
+        !shape.colors && shape.items.length >= 1000 && shape.items.every(it => it.k === 'line' && it.s.ext === 'segment')) {
+      const w = LINE_WIDTH[x.style.width] ?? 2, crisp = w % 2 === 1 && unitScale(ctx);
+      const sn = (v: number) => crisp ? Math.round(v) + .5 : v;
+      ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      ctx.strokeStyle = colorOf(x); ctx.lineWidth = w; ctx.setLineDash(dashFor(x));
+      for (const it of shape.items) {
+        if (it.k !== 'line') continue;
+        const line = clipStraight(it.s, currentView); if (!line) continue;
+        ctx.beginPath(); ctx.moveTo(sn(line[0].x), sn(line[0].y));
+        ctx.lineTo(sn(line[1].x), sn(line[1].y)); ctx.stroke();
+      }
+      ctx.restore(); continue;
+    }
     if (shape) visitShapes(shape, (s, color) => {
       if (s.k === 'line' || s.k === 'circle' || s.k === 'arc' || s.k === 'paths') strokeShape(ctx, x, s, sel.has(x.id), hl.has(x.id), color);
     });
@@ -464,10 +483,10 @@ function drawPiTick(ctx: CanvasRenderingContext2D, units: number, x: number, y: 
   ctx.restore();
 }
 
-function drawImage(ctx: CanvasRenderingContext2D, o: Obj, shape: Extract<Shape, { k: 'box' }>, sel: Set<Id>) {
+function drawImage(ctx: CanvasRenderingContext2D, o: Obj, shape: Extract<Shape, { k: 'box' }>, sel: Set<Id>, owner?: Listener, used?: Set<string>) {
   const frame = shape.image; if (!frame) return;
   const [p, px, , py] = frame.corners;
-  const img = imageCache(frame.data, frame.mime);
+  const img = imageCache(frame.data, frame.mime, owner, used);
   if (frame.mesh) {
     const mesh = frame.mesh;
     if (!img?.complete || !img.naturalWidth || !drawWarp(ctx, img, mesh)) { ctx.save(); ctx.strokeStyle = '#999'; strokeWarpOutline(ctx, mesh); ctx.restore(); }
@@ -483,13 +502,44 @@ function drawImage(ctx: CanvasRenderingContext2D, o: Obj, shape: Extract<Shape, 
   ctx.restore();
   if (sel.has(o.id)) { ctx.save(); ctx.strokeStyle = SEL_POINT; ctx.setLineDash([4, 3]); ctx.beginPath(); frame.corners.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)); ctx.closePath(); ctx.stroke(); ctx.restore(); }
 }
-const images = new Map<string, HTMLImageElement>();
-export const imageLoaded = new Set<() => void>();
-function imageCache(data: string, mime: string): HTMLImageElement | undefined {
+type Listener = () => void;
+interface CachedImage { img: HTMLImageElement; users: Set<Listener> }
+const images = new Map<string, CachedImage>();
+export const imageLoaded = new Map<Listener, Set<string>>();
+export let imageVersion = 0;
+
+// 文档只持有最近一帧实际引用的图片，最后一个视图解绑时立即释放。
+export function releaseImages(owner: Listener, keep?: Set<string>) {
+  for (const key of imageLoaded.get(owner) ?? []) {
+    if (keep?.has(key)) continue;
+    const entry = images.get(key);
+    if (entry?.users.delete(owner) && !entry.users.size) images.delete(key);
+  }
+  if (keep?.size) imageLoaded.set(owner, keep);
+  else imageLoaded.delete(owner);
+}
+function imageCache(data: string, mime: string, owner?: Listener, used?: Set<string>): HTMLImageElement {
   const key = mime + ':' + data;
-  let img = images.get(key);
-  if (!img) { img = new Image(); img.onload = () => imageLoaded.forEach(f => f()); img.src = `data:${mime};base64,${data}`; images.set(key, img); }
-  return img;
+  let entry = images.get(key);
+  if (!entry) {
+    const img = new Image(), users = new Set<Listener>();
+    entry = { img, users };
+    img.onload = () => { imageVersion++; users.forEach(f => f()); };
+    img.src = 'data:' + mime + ';base64,' + data;
+    images.set(key, entry);
+  }
+  if (owner) { entry.users.add(owner); used?.add(key); }
+  else if (!entry.users.size) {
+    // 独立导出、临时绘图没有文档订阅，仅保留有限的最近使用项。
+    images.delete(key);
+    images.set(key, entry);
+    let bytes = 0, count = 0;
+    for (const [id, value] of [...images].reverse()) if (!value.users.size) {
+      bytes += id.length * 2 + value.img.naturalWidth * value.img.naturalHeight * 4;
+      if (++count > 32 || (count > 1 && bytes > 32 * 1024 * 1024)) images.delete(id);
+    }
+  }
+  return entry.img;
 }
 /** 多边形裁剪：把图片限制在多边形内部。 */
 export function clipPathOf(_page: Page, results: Results, o: Obj): Pt[] | undefined {

@@ -97,11 +97,18 @@ export function constructLines(st: Store, kind: 'seg' | 'ray' | 'line', points: 
   const pairs: [Id, Id][] = [];
   for (let i = 0; i + 1 < n; i++) pairs.push([points[i], points[i + 1]]);
   if (n >= 3) pairs.push([points[n - 1], points[0]]);
-  for (const [a, b] of pairs) out.push(addSegmentLike(st, kind, a, b));
+  const start = st.page.objects.length;
+  for (const [a, b] of pairs) out.push(constructOnce(st, { k: kind, a, b }, false));
+  if (st.page.objects.length > start) st.recompute(st.page.objects.slice(start).map(o => o.id));
   return out;
 }
 
-export function constructMidpoints(st: Store, segs: Id[]): Obj[] { return segs.map(s => constructOnce(st, { k: 'mid', seg: s })); }
+export function constructMidpoints(st: Store, segs: Id[]): Obj[] {
+  const start = st.page.objects.length;
+  const out = segs.map(seg => constructOnce(st, { k: 'mid', seg }, false));
+  if (st.page.objects.length > start) st.recompute(st.page.objects.slice(start).map(o => o.id));
+  return out;
+}
 
 function pointsOnDefiningPath(def: Def | undefined): Id[] {
   switch (def?.k) {

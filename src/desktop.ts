@@ -30,13 +30,22 @@ function pickBrowserFile(): Promise<File | undefined> {
   });
 }
 
+function saveBinary(bytes: Uint8Array, path: string, identity: string, revision: string | undefined, create: boolean, agent: boolean) {
+  const header = new TextEncoder().encode(JSON.stringify([path, identity, revision, create, agent]));
+  const packet = new Uint8Array(4 + header.length + bytes.length);
+  new DataView(packet.buffer).setUint32(0, header.length, true);
+  packet.set(header, 4);
+  packet.set(bytes, 4 + header.length);
+  return invoke<string>('save_binary', packet);
+}
+
 export const desktop = {
   get native() { return isTauri(); },
 
   documentIdentity(path: string) { return invoke<string>('document_identity', { path }); },
 
   async saveAgentFile(bytes: Uint8Array, path: string, identity: string, expectedRevision: string | undefined, createOnly: boolean): Promise<SavedFile> {
-    const revision = await invoke<string>('agent_save_file', { path, bytes: Array.from(bytes), identity, expectedRevision, createOnly });
+    const revision = await saveBinary(bytes, path, identity, expectedRevision, createOnly, true);
     return { name: base(path), path, version: { identity, path, revision } };
   },
 
@@ -49,8 +58,10 @@ export const desktop = {
         p = typeof r === 'string' ? r : undefined;
       }
       if (!p) return undefined;
-      const [bytes, identity, revision] = await invoke<[number[], string, string]>('read_document', { path: p });
-      return { name: base(p), path: p, bytes: new Uint8Array(bytes), version: { identity, path: p, revision } };
+      const data = await invoke<ArrayBuffer>('read_document_binary', { path: p });
+      const n = new DataView(data).getUint32(0, true);
+      const [identity, revision] = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, n))) as [string, string];
+      return { name: base(p), path: p, bytes: new Uint8Array(data, 4 + n), version: { identity, path: p, revision } };
     }
     const f = await pickBrowserFile();
     return f ? { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) } : undefined;
@@ -71,7 +82,7 @@ export const desktop = {
       if (createOnly) p += `.${ext}`;
       const identity = await invoke<string>('document_identity', { path: p });
       const expectedRevision = authorize?.(identity);
-      const revision = await invoke<string>('save_gsp', { path: p, bytes: Array.from(bytes), identity, expectedRevision, createOnly });
+      const revision = await saveBinary(bytes, p, identity, expectedRevision, createOnly, false);
       return { name: base(p), path: p, version: { identity, path: p, revision } };
     }
     type Picker = (o: object) => Promise<{ name: string; createWritable(): Promise<{ write(b: BufferSource): Promise<void>; close(): Promise<void> }> }>;
@@ -130,13 +141,19 @@ export const desktop = {
   async readToolFolder(dir: string): Promise<ToolFile[]> {
     if (!isTauri()) return [];
     const sep = dir.includes('\\') ? '\\' : '/', out: ToolFile[] = [];
-    for (const name of await invoke<string[]>('list_gsp_files', { dir })) {
-      try {
-        const bytes = await invoke<number[]>('read_gsp', { path: `${dir.replace(/[\\/]+$/, '')}${sep}${name}` });
-        out.push({ name, bytes: new Uint8Array(bytes) });
-      } catch { /* 单个文件无法读取时，继续载入其余工具。 */ }
-    }
-    return out;
+    const names = await invoke<string[]>('list_gsp_files', { dir });
+    let next = 0;
+    const read = async () => {
+      while (next < names.length) {
+        const i = next++, name = names[i];
+        try {
+          const bytes = await invoke<ArrayBuffer>('read_tool_binary', { path: dir.replace(/[\\/]+$/, '') + sep + name });
+          out[i] = { name, bytes: new Uint8Array(bytes) };
+        } catch { /* 单个文件无法读取时，继续载入其余工具。 */ }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(names.length, 4) }, read));
+    return out.filter(Boolean);
   },
   /** 浏览器里选一个文件夹，读出其中的 .gsp（开发/测试用；桌面版用 pickFolder + readToolFolder）。 */
   pickBrowserFolder(): Promise<ToolFile[] | undefined> {
@@ -171,7 +188,7 @@ export const desktop = {
   // ---- 恢复快照：保存到应用数据目录，不伪装成兼容文件 ----
   async writeRecovery(name: string, json: string) {
     if (isTauri()) await changeRecovery(name, () => invoke('recovery_write', { name, text: json }));
-    else try { localStorage.setItem(`newgsp.recovery.${name}`, json); } catch { /* 存储已满时忽略 */ }
+    else localStorage.setItem(`newgsp.recovery.${name}`, json);
   },
   async listRecovery(): Promise<string[]> {
     if (isTauri()) return invoke<string[]>('recovery_list');

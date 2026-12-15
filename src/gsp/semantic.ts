@@ -4,7 +4,7 @@ import { evaluateTargets } from '../core/engine';
 import { normalizeRuns } from '../core/text-runs';
 import { cmToPx } from '../core/expr';
 import { originalFontName } from './fonts';
-import { DEFAULT_DISPLAY, TEXT_DEFAULTS, defaultValueDisplay, isPointDef, pageAutoSnap, pageDisplay, type DisplayPrefs, type Doc, type Obj, type Page, type TextCat } from '../core/model';
+import { byId, DEFAULT_DISPLAY, TEXT_DEFAULTS, defaultValueDisplay, isPointDef, pageAutoSnap, pageDisplay, type DisplayPrefs, type Doc, type Obj, type Page, type TextCat } from '../core/model';
 
 export interface ContentDifference { path: string; before: unknown; after: unknown }
 
@@ -60,7 +60,7 @@ function objectContent(o: Obj, page: Page, ids: Map<number, number>) {
   const seen = new Set<number>();
   while (['translate', 'rotate', 'dilate', 'reflect', 'colorize'].includes(base.def.k) && 'src' in base.def && !seen.has(base.id)) {
     seen.add(base.id);
-    const parent = page.objects.find(p => p.id === (base.def as { src: number }).src);
+    const parent = byId(page, base.def.src);
     if (!parent) break;
     base = parent;
   }

@@ -175,6 +175,11 @@ export function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, g
     }
     return evalLastIterPoint(image, getter, page, ctx, values);
   };
+  // 内层会重新遍历同一驱动点的完整路径，不受外层采样位置影响。
+  // 迭代上下文、参数、临时覆盖及尚未算出的内层仍走原来的局部求值。
+  const fixedLocus = (x: Obj) => get === ctx.topGet && !parameter && !ctx.posOverride?.size &&
+    x.id !== o.id && x.def.k === 'locus' && x.def.driver === d.driver && !x.def.parameter &&
+    x.def.path === undefined && results.get(x.id)?.shape?.k === 'paths';
   let sample = 0;
   const lget: Get = share ? id => {
     const moving = share!.driven[id];
@@ -193,6 +198,7 @@ export function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, g
     if (have) return have;
     if (get !== ctx.topGet && id !== d.driver && !driven.has(id)) { const r = get(id); local.set(id, r); return r; }   // 迭代状态下不随驱动点变化的对象
     const obj = byId(page, id); if (!obj) return MISSING;
+    if (fixedLocus(obj)) return get(id);
     if (visiting.has(id)) return UNDEF;
     visiting.add(id);
     const image = obj.def.k === 'iterpt' ? byId(page, obj.def.img) : undefined;
@@ -261,6 +267,7 @@ export function evalLocus(d: Extract<Def, { k: 'locus' }>, o: Obj, page: Page, g
       const cached = values.get(id); if (cached) return cached;
       if (get !== ctx.topGet && !driven.has(id)) { const r = get(id); values.set(id, r); return r; }
       const obj = byId(page, id); if (!obj) return MISSING;
+      if (fixedLocus(obj)) return get(id);
       if (active.has(id)) return UNDEF;
       active.add(id);
       const image = obj.def.k === 'iterpt' ? byId(page, obj.def.img) : undefined;

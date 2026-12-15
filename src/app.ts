@@ -27,6 +27,7 @@ import { Motion } from './ui/motion';
 import { printDocument } from './ui/print';
 import { createToolObjects, toolInputPrompt, type Tool } from './core/tooling';
 import { loadToolFile, resolveEmbedded, resolveTool, type ToolGroup, type ToolRef } from './toolkit';
+import { availableGroups } from './builtin-tools';
 
 export interface Settings {
   power: 'low' | 'mid' | 'high';
@@ -67,6 +68,7 @@ export class App {
   settings: Settings = { ...DEFAULT_SETTINGS };
   /** 工具文件夹里载入的工具（按文件分组）和当前选用的自定义工具。 */
   toolGroups: ToolGroup[] = [];
+  get availableToolGroups() { return availableGroups(this.toolGroups); }
   customTool?: Tool;
   dlg = new Dialogs(this);
   anim = new Animator(this);
@@ -84,6 +86,7 @@ export class App {
   private sysImage = false;
   private readonly saves = new WeakMap<DocView, Promise<boolean>>();
   private readonly targets = new SaveTargets<DocView>(() => this.docs);
+  private readonly recoveryWrites = new WeakMap<DocView, { revision: number }>();
   private readonly recoverySnapshots = new WeakSet<DocView>();
   private closing?: DocView;
   private quitting = false;
@@ -164,7 +167,8 @@ export class App {
   }
   /** 选择工具文件夹：读出里面的工具文件；桌面版可以顺便复制到新版自己的工具文件夹。按住 Shift 选“忽略工具文件夹”。 */
   async chooseToolFolder(ignore = false) {
-    if (ignore) { this.toolGroups = []; this.customTool = undefined; delete this.settings.toolFolder; this.saveSettings(); this.setTool('move'); return; }
+    const generation = ++this.toolRead;
+    if (ignore) { this.toolCache.clear(); this.toolGroups = []; this.customTool = undefined; delete this.settings.toolFolder; this.saveSettings(); this.setTool('move'); return; }
     let path: string | undefined, files;
     try {
       path = await desktop.pickFolder();
@@ -174,19 +178,21 @@ export class App {
       return;
     }
     if (!files) return;
-    let groups = this.parseToolFiles(files);
+    let groups = await this.parseToolFiles(files, generation);
+    if (generation !== this.toolRead) return;
     if (!groups.length) { await this.dlg.message('这个文件夹里没有找到带自定义工具的画板文件。'); return; }
     const total = groups.reduce((n, g) => n + g.tools.length, 0);
     let copyError: string | undefined;
     if (path && await this.dlg.confirm(`找到 ${groups.length} 个工具文件、${total} 个工具。要把它们复制到新版自己的工具文件夹吗？复制后不再依赖原来的文件夹。`)) {
       try {
         const dest = await desktop.importToolFolder(path, groups.map(g => g.file));
-        const imported = this.parseToolFiles(await desktop.readToolFolder(dest));
+        const imported = await this.parseToolFiles(await desktop.readToolFolder(dest), generation);
         if (!groups.every(group => imported.some(file => file.file === group.file))) throw new Error('部分工具复制后无法读回');
         groups = imported;
         path = dest;
       } catch (e) { copyError = String(e); }
     }
+    if (generation !== this.toolRead) return;
     this.toolGroups = groups;
     if (path) this.settings.toolFolder = path;
     this.saveSettings();
@@ -194,14 +200,38 @@ export class App {
     await this.dlg.message(copyError ? `工具复制失败，已从所选文件夹载入 ${loaded} 个工具。\n${copyError}` :
       `已载入 ${groups.length} 个工具文件、${loaded} 个工具，在自定义工具菜单里选用。`);
   }
-  private parseToolFiles(files: { name: string; bytes: Uint8Array }[]): ToolGroup[] {
-    return files.flatMap(f => { try { const g = loadToolFile(f.name, f.bytes); return g ? [g] : []; } catch { return []; } });
+  private toolRead = 0;
+  private toolCache = new Map<string, { bytes: Uint8Array; group?: ToolGroup }>();
+  private async parseToolFiles(files: { name: string; bytes: Uint8Array }[], generation: number): Promise<ToolGroup[]> {
+    const groups: ToolGroup[] = [], cache = new Map<string, { bytes: Uint8Array; group?: ToolGroup }>();
+    let start = performance.now(), retained = 0;
+    for (const { name, bytes } of files) {
+      if (performance.now() - start >= 10) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        start = performance.now();
+      }
+      if (generation !== this.toolRead) return [];
+      const old = this.toolCache.get(name);
+      let group: ToolGroup | undefined;
+      if (old && old.bytes.length === bytes.length && bytes.every((b, i) => b === old.bytes[i])) group = old.group;
+      else try { group = loadToolFile(name, bytes); } catch { continue; }
+      if (group) groups.push(group);
+      if (retained + bytes.length <= 32 * 1024 * 1024) {
+        cache.set(name, { bytes, group }); retained += bytes.length;
+      }
+    }
+    if (generation === this.toolRead) this.toolCache = cache;
+    return groups;
   }
   /** 启动时按上次记下的工具文件夹重新载入（桌面版）。 */
   async reloadToolFolder() {
     const dir = this.settings.toolFolder;
     if (!dir || !desktop.native) return;
-    try { this.toolGroups = this.parseToolFiles(await desktop.readToolFolder(dir)); } catch { /* 文件夹没了就当没有 */ }
+    const generation = ++this.toolRead;
+    try {
+      const groups = await this.parseToolFiles(await desktop.readToolFolder(dir), generation);
+      if (generation === this.toolRead && dir === this.settings.toolFolder) this.toolGroups = groups;
+    } catch { /* 文件夹没了就当没有 */ }
   }
   /** 选用一个工具：之后在画板里依次点选它的前提条件。 */
   useTool(t: Tool) {
@@ -275,7 +305,12 @@ export class App {
       if (!f) return;
       const r = decodeFile(f.bytes, f.name);
       r.doc.name = f.name.replace(/\.n?gsp$/i, '');
-      const store = new Store(r.doc);
+      // 最大化窗口共用绘图区尺寸。实际布局若改变，DocView.resize 仍会补算。
+      const vr = this.mdi.mode === 'max' && this.active?.viewRect();
+      const { x, y } = r.doc.pages[r.doc.current].scroll ?? { x: 0, y: 0 };
+      const view = vr && vr.x1 - vr.x0 > 1 && vr.y1 - vr.y0 > 1
+        ? { x0: x, y0: y, x1: x + (vr.x1 - vr.x0), y1: y + (vr.y1 - vr.y0) } : undefined;
+      const store = new Store(r.doc, { view });
       store.source = r.source;
       store.protectedReason = (r.source as Source).protectedReason;
       const v = this.addView(store, f.path, undefined, !agent);
@@ -427,11 +462,18 @@ export class App {
   checkpointRecovery() {
     if (this.discardingRecovery) return;
     for (const v of this.docs) if (v.store.dirty) {
+      if (this.recoveryWrites.get(v)?.revision === v.store.revision) continue;
+      const write = { revision: v.store.revision }, json = v.store.recoveryJson();
       this.recoverySnapshots.add(v);
-      void desktop.writeRecovery(v.rid, v.store.recoveryJson()).catch(() => undefined);
+      this.recoveryWrites.set(v, write);
+      // 同一版本在排队和成功后都无需重写，旧请求的失败不能抹去新请求。
+      void desktop.writeRecovery(v.rid, json).catch(() => {
+        if (this.recoveryWrites.get(v) === write) this.recoveryWrites.delete(v);
+      });
     }
   }
   clearCleanRecovery(v: DocView) {
+    if (!v.store.dirty) this.recoveryWrites.delete(v);
     if (!v.store.dirty && this.recoverySnapshots.delete(v)) void desktop.deleteRecovery(v.rid).catch(() => undefined);
   }
   printPreview(v: DocView) { printDocument(v, true); }
@@ -809,9 +851,9 @@ export class App {
     this.textbarEls = { font, size, color };
   }
   private textbarEls!: { font: HTMLSelectElement; size: HTMLSelectElement; color: HTMLInputElement };
-  refreshTextbar(showOnEdit = false) {
+  refreshTextbar(showOnEdit = false, shared?: Sel) {
     const v = this.active; if (!v) return;
-    const editing = !!v.textEdit, selText = fontTargets(analyse(v))[0];
+    const editing = !!v.textEdit, selText = fontTargets(shared ?? analyse(v))[0];
     const o = editing ? v.store.get(v.textEdit!.id) : selText;
     const f = (editing ? v.textEditFont() : undefined) ?? (o ? this.objectFont(v, o) : this.settings.font);
     const { font, size, color } = this.textbarEls;
@@ -913,14 +955,14 @@ export class App {
   // ---------- 状态与刷新 ----------
   setStatus(t: string) { this.status.textContent = t; }
   /** 箭头指向对象时显示可执行的动作，其余情况下显示选择或工具提示。 */
-  updateStatus(pointerHit?: Id | null) {
+  updateStatus(pointerHit?: Id | null, shared?: Sel) {
     const v = this.active;
     if (v?.canvasPickHint) { this.setStatus(v.canvasPickHint); return; }
     if (this.flash) return;
     const tool = this.toolbox.current;
     const hint = v?.pointerAction(pointerHit);
     if (hint !== undefined || tool === 'custom' || tool === 'text') { this.setStatus(hint ?? this.toolHint()); return; }
-    const s = v ? analyse(v) : undefined;
+    const s = shared ?? (v ? analyse(v) : undefined);
     this.setStatus(s?.n ? `${s.n} ${s.sameType ?? '对象'}` : this.toolHint());
   }
   clearStatus() {
@@ -934,15 +976,20 @@ export class App {
     this.docs.forEach(d => d.store.syncAngleUnit(d.fallbackDisplay.angleUnit));
     if (this.active) applyDisplay(pageDisplay(this.active.store.doc, this.active.store.page, this.active.fallbackDisplay));
     this.textbar.inert = !!(this.active?.agentLocked || this.active?.store.protectedReason);
-    buildMenus(this, true);
-    this.refreshTextbar();
+    const selection = this.active && analyse(this.active);
+    buildMenus(this, true, selection);
+    this.refreshTextbar(false, selection);
     this.refreshPageBar();
     this.mdi.titles();
-    this.docs.forEach(d => d.invalidate());
+    // 最大化时后台文档的模型更新、追踪和按需截图仍由各自的 DocView 负责。
+    for (const d of this.docs) {
+      if (this.mdi.mode !== 'max' || d === this.active) d.invalidate();
+      else d.deferPaint();
+    }
     this.motion.refresh();
     const title = this.active ? `${this.active.store.doc.name}${this.active.store.dirty ? ' *' : ''} - 新版` : '新版';
     if (title !== document.title) desktop.setTitle(title);
-    this.updateStatus();
+    this.updateStatus(undefined, selection);
   }
   refreshPageBar() {
     const v = this.active; if (!v) return;

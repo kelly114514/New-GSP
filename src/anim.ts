@@ -370,6 +370,8 @@ export class Animator {
     }
     this.moves = this.moves.filter(m => m.page === m.view.store.page);
     this.resolveMoveTargets();
+    const mixed = new Set(this.moves.filter(m => m.sys || m.t || m.value || m.view.store.get(m.id)?.def.k !== 'free').map(m => m.view));
+    const landings = new Map<DocView, { id: Id; x: number; y: number }[]>();
     for (const m of [...this.moves]) {
       if (this.paused && !m.view.agentLocked) continue;
       const st = m.view.store;
@@ -389,6 +391,12 @@ export class Animator {
         // 只读课件也可演示移动。保留运行时位置和参数，不改写原图定义。
         if (st.protectedReason) continue;
         st.ctx.posOverride.delete(m.id);
+        if (!mixed.has(m.view)) {
+          let list = landings.get(m.view);
+          if (!list) landings.set(m.view, list = []);
+          list.push({ id: m.id, x: m.to.x, y: m.to.y });
+          continue;
+        }
         st.run('移动点', () => {
           const o = st.get(m.id);
           if (m.t && o?.def.k === 'onpath') {
@@ -402,7 +410,12 @@ export class Animator {
         });
       }
     }
-    for (const [v, ids] of touched) { v.store.recompute(ids); v.invalidate(); }
+    for (const [v, ids] of touched) {
+      const list = landings.get(v);
+      if (list) v.store.finishFreeMoves(list, ids);
+      else v.store.recompute(ids);
+      v.invalidate();
+    }
     this.app.motion.refresh();
     if (this.shouldTick) this.raf = this.runtime.requestFrame(t => this.tick(t));
     else this.app.refresh();

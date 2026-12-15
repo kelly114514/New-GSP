@@ -1,3 +1,4 @@
+import { inCells } from './spatial';
 import * as G from './geom';
 import type { Pt } from './geom';
 import type { Shape } from './engine';
@@ -593,7 +594,7 @@ export function contains(s: Shape | undefined, p: Pt): boolean | undefined {
       const middle = s.a0 + s.sweep / 2;
       return delta.x * Math.cos(middle) - delta.y * Math.sin(middle) >= s.r * Math.cos(s.sweep / 2) - G.EPS;
     }
-    case 'region': return s.cells.some(cell => G.inPolygon(p, cell));
+    case 'region': return inCells(s.cells, p);
     default: return undefined;
   }
 }

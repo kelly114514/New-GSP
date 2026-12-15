@@ -8,7 +8,7 @@ import {
   constructPointOnPath,
   isCurvePair,
 } from '../../core/construct';
-import { findCurveIntersections, fromSys, projectToPath, toSys } from '../../core/engine';
+import { findCurveIntersections, intersectionProbe, fromSys, projectToPath, toSys } from '../../core/engine';
 import type { Pt } from '../../core/geom';
 import { hitAll, hitRect, nearestPointId, normRect, type Rect } from '../../core/hit';
 import { pageAutoSnap, type Id, type Obj } from '../../core/model';
@@ -202,9 +202,16 @@ export class CanvasInput {
   /** 若点击处同时靠近两个路径对象且它们相交，建立交点。 */
   private intersectionAt(p: Pt, paths: Id[]): Id | undefined {
     if (paths.length < 2) return undefined;
+    let probe: ReturnType<typeof intersectionProbe> | undefined;
     const st = this.view.store;
     for (let i = 0; i < paths.length; i++) for (let j = i + 1; j < paths.length; j++) {
       const a = paths[i], b = paths[j];
+      // 直线类只有一个可能的交点。先用与正式求值相同的范围和距离判定，避免无效事务。
+      const x = st.results.get(a)?.shape, y = st.results.get(b)?.shape;
+      if (x?.k === 'line' && y?.k === 'line') {
+        const q = G.intersectStraights(x.s, y.s);
+        if (!q || !(G.dist(q, p) <= 12)) continue;
+      }
       if (isCurvePair(st, a, b)) {
         const points = findCurveIntersections(st.page, st.results, a, b, st.ctx.angleUnit);
         let branch = -1, closest = 12;
@@ -221,6 +228,10 @@ export class CanvasInput {
       }
       for (let branch = 0; branch < 2; branch++) {
         const trial = { k: 'inter' as const, a, b, branch };
+        if (x?.k !== 'line' || y?.k !== 'line') {
+          const candidate = (probe ??= intersectionProbe(st.page, st.results))(trial);
+          if (candidate?.k !== 'pt' || !(G.dist(candidate.p, p) <= 12)) continue;
+        }
         let found: Id | undefined;
         st.run('构造交点', () => {
           const o = st.add(trial, { labelShown: false });

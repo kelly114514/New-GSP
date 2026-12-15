@@ -143,7 +143,31 @@ function findCurveHits(a: Id, b: Id, get: Get, page: Page): Pt[] {
   return points;
 }
 
-export function evalIntersection(d: Extract<Def, { k: 'inter' }>, get: Get, page: Page, ctx: Evaluation): Result {
+export function axisDirections(page: Page) {
+  const reversedAxisPaths = new Set<Id>();
+  const derivedLines = new Map<Id, Id[]>();
+  for (const { id, def } of page.objects) {
+    if (def.k === 'sys') reversedAxisPaths.add(def.axisY);
+    else if (def.k === 'axis-line' && def.axis === 'y') reversedAxisPaths.add(id);
+    else if (def.k === 'parallel' || def.k === 'perp') {
+      const children = derivedLines.get(def.line);
+      if (children) children.push(id);
+      else derivedLines.set(def.line, [id]);
+    }
+  }
+  // Set 会遍历新加入的派生线。撤消重排后，仍按依赖传递参照线的路径方向。
+  for (const parent of reversedAxisPaths) for (const child of derivedLines.get(parent) ?? []) reversedAxisPaths.add(child);
+  return reversedAxisPaths;
+}
+
+/** 一次点击共用同一份轴方向表。复用正式求交的分支、相切和弧范围规则。 */
+export function intersectionProbe(page: Page, results: Results) {
+  const ctx = { reversedAxisPaths: axisDirections(page) };
+  const get: Get = id => results.get(id) ?? MISSING;
+  return (d: Extract<Def, { k: 'inter' }>) => evalIntersection(d, get, page, ctx).shape;
+}
+
+export function evalIntersection(d: Extract<Def, { k: 'inter' }>, get: Get, page: Page, ctx: Pick<Evaluation, 'topGet' | 'reversedAxisPaths'>): Result {
   if (d.curve) {
     const p = curveHits(d.a, d.b, get, page, ctx.topGet)[d.branch];
     return p ? OK({ k: 'pt', p }) : UNDEF;

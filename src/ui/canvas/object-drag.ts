@@ -1,7 +1,8 @@
 /** 对象拖动、旋转和缩放。管理后台重算的提交、取消及工作线程生命周期。 */
 import * as G from '../../core/geom';
 import { classOf, dragSysUnit, movableRoots } from '../../core/construct';
-import { projectOnPath, type Results } from '../../core/engine';
+import { unpackFrame, type DragFrame } from '../../core/drag-transfer';
+import { projectOnPath } from '../../core/engine';
 import type { Pt } from '../../core/geom';
 import { descendants, type Id, type Obj, type Page } from '../../core/model';
 import { typeName } from '../../core/object-names';
@@ -63,11 +64,20 @@ export class ObjectDrag {
       }
       this.moveFreePoints(positions);
     }
-    for (const [id, origin] of d.basePathPoints!) {
+    // 路径若也由本批路径点驱动，保留原来的顺序投影及求值。
+    const points = d.basePathPoints!;
+    const affected = points.size > 1 ? descendants(st.page, points.keys()) : undefined;
+    const batch = affected && !Array.from(points.keys()).some(id => {
+      const def = st.get(id)?.def;
+      return def?.k === 'onpath' && affected.has(def.path);
+    });
+    const changed: Id[] = [];
+    for (const [id, origin] of points) {
       const o = st.get(id)!; if (o.def.k !== 'onpath') continue;
       const pr = projectOnPath(st.page, st.results, o.def.path, { x: origin.x + dx, y: origin.y + dy }, !!o.def.abs);
-      if (pr) { st.update(id, { ...o.def, t: pr.t, ...(o.def.edge !== undefined ? pr.side : undefined), ...(pr.abs ? { abs: true } : {}) }); }
+      if (pr) { st.update(id, { ...o.def, t: pr.t, ...(o.def.edge !== undefined ? pr.side : undefined), ...(pr.abs ? { abs: true } : {}) }, !batch); if (batch) changed.push(id); }
     }
+    if (changed.length) st.recompute(changed);
   }
   private moveBoxes(p: Pt) {
     const d = this.input.drag, st = this.view.store, dx = p.x - d.start.x, dy = p.y - d.start.y;
@@ -117,14 +127,14 @@ export class ObjectDrag {
     catch { return; }
     const bg: BackgroundDrag = { worker, page: st.page, original: { ctx: st.ctx, results: st.results } };
     this.input.drag.background = bg;
-    worker.onmessage = (event: MessageEvent<Results>) => {
+    worker.onmessage = (event: MessageEvent<DragFrame>) => {
       if (event.currentTarget !== bg.worker || this.input.drag.background !== bg || !bg.running) return;
       const { positions, results, ctx } = bg.running;
       bg.running = undefined;
       if (st.page !== bg.page || !st.inTransaction) { this.stopBackgroundDrag(); return; }
       if (st.results === results && st.ctx === ctx && (!bg.dialog || bg.next === positions)) {
         this.applyFreePoints(positions);
-        st.results = event.data;
+        st.results = unpackFrame(event.data);
         bg.shown = positions;
         this.view.invalidate();
       }

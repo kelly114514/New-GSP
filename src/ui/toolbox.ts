@@ -7,29 +7,40 @@ import { parentsOf } from '../core/model';
 import { typeName } from './render';
 
 interface Group { id: string; tools: ToolId[]; names: Record<string, string>; current: ToolId }
-const arrow = '<path d="M5 3 L5 19 L9.5 15 L12.5 21 L15 20 L12 14 L18 14 Z" fill="#111" stroke="#111" stroke-linejoin="round"/>';
+const arrow = `<path d="M10 7 21 15 17 16 21 23 19 24 15 17 11 20Z" stroke="currentColor" stroke-linejoin="round"/>
+  <path d="M12 10 18 14 13 15Z" fill="#8586a2"/>`;
+const polygon = 'M13 3 27 11 24 27 8 28 2 14Z';
+const vertices = [[13,3], [27,11], [24,27], [8,28], [2,14]]
+  .map(([x,y]) => `<circle cx="${x}" cy="${y}" r="1.9"/>`).join('');
+const shaft = '<path d="M5 27 27 5" stroke="currentColor" stroke-width="1.2"/>';
+const endpoint = '<circle cx="5" cy="27" r="1.6"/>';
+const tip = '<path d="M23 3H29V9Z"/>';
 const ICONS: Record<ToolId, string> = {
-  move: arrow,
-  rotate: `<g transform="translate(-2,0) scale(.8)">${arrow}</g><path d="M14 5 A8 8 0 0 1 21 13" fill="none" stroke="#1a5fb4" stroke-width="2"/><path d="M21 8 L21 14 L15.5 12.5" fill="#1a5fb4"/>`,
-  scale: `<g transform="translate(-2,0) scale(.8)">${arrow}</g><path d="M13 21 L21 21 L21 13 Z" fill="#1a5fb4"/>`,
-  point: '<circle cx="12" cy="12" r="3" fill="#111"/>',
-  circle: '<circle cx="12" cy="12" r="8.5" fill="none" stroke="#111" stroke-width="1.6"/><path d="M12 9 V15 M9 12 H15" stroke="#3b82c4" stroke-width="1.4"/>',
-  segment: '<path d="M4 20 L20 5" stroke="#111" stroke-width="1.6"/><circle cx="4" cy="20" r="1.8" fill="#111"/><circle cx="20" cy="5" r="1.8" fill="#111"/>',
-  ray: '<path d="M4 20 L21 4" stroke="#111" stroke-width="1.6"/><circle cx="4" cy="20" r="1.8" fill="#111"/><path d="M17 3 L22 3 L22 8" fill="none" stroke="#111"/>',
-  line: '<path d="M2 22 L22 2" stroke="#111" stroke-width="1.6"/><circle cx="8" cy="16" r="1.8" fill="#111"/><circle cx="16" cy="8" r="1.8" fill="#111"/>',
-  'poly-fill': '<path d="M12 3 L21 10 L17 21 L7 21 L3 10 Z" fill="#4a90d9" stroke="none"/>',
-  'poly-both': '<path d="M12 3 L21 10 L17 21 L7 21 L3 10 Z" fill="#4a90d9" stroke="#1a3d6e"/><g fill="#111"><circle cx="12" cy="3" r="1.6"/><circle cx="21" cy="10" r="1.6"/><circle cx="17" cy="21" r="1.6"/><circle cx="7" cy="21" r="1.6"/><circle cx="3" cy="10" r="1.6"/></g>',
-  'poly-edges': '<path d="M12 3 L21 10 L17 21 L7 21 L3 10 Z" fill="none" stroke="#111" stroke-width="1.6"/>',
-  text: '<text x="12" y="19" text-anchor="middle" font-family="Times New Roman,serif" font-weight="bold" font-size="22" fill="#111">A</text>',
-  marker: '<path d="M4 18 L15 5 L19 9 L8 21 L3 21 Z" fill="#335d9c"/><path d="M3 22 Q8 18 12 22 T21 21" fill="none" stroke="#3b82c4"/>',
-  info: '<path d="M4 5 H20 V16 H12 L8 21 V16 H4 Z" fill="#fff" stroke="#111" stroke-width="1.4"/><text x="12" y="14" text-anchor="middle" font-family="serif" font-weight="bold" font-size="11">i</text>',
-  custom: '<path d="M5 19 L10 8 M10 8 L14 6 L19 11 L17 15 L12 17 Z" fill="none" stroke="#111" stroke-width="1.4"/>',
+  move: `<g style="filter:drop-shadow(-1px 2px 1.5px #10102366)">${arrow}</g>`,
+  rotate: `${arrow}<path d="M20 6A10 10 0 0 1 28 15" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M24 13 28 19 31 12Z"/>`,
+  scale: `${arrow}<path d="M19 11 27 3M20 3H27V10" fill="none" stroke="currentColor" stroke-width="2"/>`,
+  point: '<circle cx="16" cy="16" r="3"/>',
+  circle: '<circle cx="16" cy="16" r="12.7" fill="none" stroke="#111" stroke-width="1.6"/><path d="M16 12.5V19.5M12.5 16H19.5" stroke="#469ede"/>',
+  segment: shaft + endpoint + '<circle cx="27" cy="5" r="1.6"/>',
+  ray: shaft + endpoint + tip,
+  line: shaft + tip + '<path d="M3 23V29H9Z"/>',
+  'poly-fill': `<path d="${polygon}" fill="#56a9e0"/>`,
+  'poly-both': `<path d="${polygon}" fill="#56a9e0" stroke="#398ed0"/>
+    <path d="M12 6 25 13" stroke="white" stroke-width="3" opacity=".8" style="filter:blur(1.5px)"/>${vertices}`,
+  'poly-edges': `<path d="${polygon}" fill="none" stroke="currentColor" stroke-width="1.3"/>${vertices}`,
+  text: '<text x="16" y="27" text-anchor="middle" font-family="Times New Roman,serif" font-weight="bold" font-size="34" fill="#000">A</text>',
+  marker: `<path d="M3 27 6 24M10 27Q23 28 28 25" fill="none" stroke="#489fd9" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M10 15 23 2 27 6 14 19ZM9 16 13 20 9 24 4 25 5 20Z"/>
+    <path d="M12 15 23 4M6 21 9 18" stroke="#8586a2"/>`,
+  info: `<path d="M10 3H16Q24 3 24 11V16L30 22H23Q21 29 15 29H10Q2 29 2 21V11Q2 3 10 3Z" stroke="#4998d1" stroke-width="2.6" stroke-linejoin="round" fill="#dcebfc"/>
+    <circle cx="13" cy="10" r="2"/><path d="M9 15 15 13V23H17V24H9V23H11V16H9Z"/>`,
+  custom: '<path d="M5 5 17 16 5 27ZM23 5H27V9H23ZM23 14H27V18H23ZM23 23H27V27H23Z"/><path d="M6 8 15 16 6 12Z" fill="#82829c"/>',
 };
 const NAMES: Record<ToolId, string> = {
   move: '移动箭头工具', rotate: '旋转箭头工具', scale: '缩放箭头工具', point: '点工具', circle: '圆工具', segment: '线段直尺工具', ray: '射线直尺工具', line: '直线直尺工具',
   'poly-fill': '多边形工具（内部）', 'poly-both': '多边形工具', 'poly-edges': '多边形工具（边）', text: '文本工具', marker: '标记工具', info: '信息工具', custom: '自定义工具',
 };
-const svg = (t: ToolId) => `<svg viewBox="0 0 24 24" width="34" height="34">${ICONS[t]}</svg>`;
+const svg = (t: ToolId) => `<svg viewBox="0 0 32 32" width="32" height="32" fill="currentColor" aria-hidden="true">${ICONS[t]}</svg>`;
 
 export class Toolbox {
   el = document.createElement('aside');
@@ -99,11 +110,9 @@ export class Toolbox {
   private openFlyout(g: Group, anchor: HTMLElement) {
     this.closeFlyout();
     const fly = document.createElement('div'); fly.className = 'flyout';
-    const cells = [g.current, ...g.tools.filter(t => t !== g.current || true).slice(0)];
     const ordered = [g.current, ...g.tools];
-    void cells;
     ordered.forEach((t, i) => {
-      const c = document.createElement('div'); c.className = 'cell'; c.innerHTML = svg(t); c.title = NAMES[t]; c.dataset.tool = t; c.dataset.idx = String(i);
+      const c = document.createElement('div'); c.className = i === 0 ? 'cell hot' : 'cell'; c.innerHTML = svg(t); c.title = NAMES[t]; c.dataset.tool = t; c.dataset.idx = String(i);
       c.addEventListener('pointerup', () => { if (i === 0) return; this.select(g, t); });
       fly.append(c);
     });
@@ -174,9 +183,19 @@ export class Toolbox {
       gi.append(sub); parent.append(gi);
     };
     const group = (parent: HTMLElement, g: ToolGroup) =>
-      submenu(parent, g.name, sub => g.tools.forEach(r => sub.append(toolItem(() => resolveTool(r), r.name))));
-    const current = app.toolGroups.filter(g => !g.original);
-    const original = app.toolGroups.filter(g => g.original);
+      submenu(parent, g.name, sub => g.tools.forEach(r => {
+        const entry = toolItem(() => resolveTool(r), r.inputLabels ? r.name.split('（')[0] : r.name);
+        if (r.inputLabels) {
+          const guide = document.createElement('span');
+          guide.className = 'sc';
+          guide.textContent = r.inputLabels.join(' → ');
+          entry.append(guide);
+        }
+        sub.append(entry);
+      }));
+    const groups = app.availableToolGroups;
+    const current = groups.filter(g => !g.original);
+    const original = groups.filter(g => g.original);
     current.forEach(g => group(m, g));
     if (current.length) m.append(sep());
     m.append(shift ? item('忽略工具文件夹', { run: () => void app.chooseToolFolder(true) }) : item('选择工具文件夹…', { run: () => void app.chooseToolFolder() }));

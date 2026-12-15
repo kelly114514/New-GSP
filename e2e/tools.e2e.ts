@@ -18,16 +18,72 @@ test.afterEach(() => { expect(errors).toEqual([]); });
 const openCustomMenu = (page: Page, shift = false) => page.locator('button.tool[data-group="custom"]').dispatchEvent('pointerdown', { button: 0, shiftKey: shift });
 const count = (page: Page) => page.evaluate(() => window.__app.active.store.page.objects.length);
 
-test('自定义工具菜单：没有工具时只有创建/选项/脚本视图（灰）和选择工具文件夹', async ({ page }) => {
+const builtins = ['线段与向量', '三角形', '常用多边形', '圆与切线', '立体几何'];
+test('自定义工具菜单：未选工具文件夹也有五组内置工具', async ({ page }) => {
   await openCustomMenu(page);
   const items = await page.locator('.toolmenu > .item').allTextContents();
-  expect(items.map(t => t.replace('✓', '').trim())).toEqual(['创建新工具…', '工具选项…', '显示脚本视图', '选择工具文件夹…']);
+  expect(items.map(t => t.replace(/[✓▶]/g, '').trim())).toEqual(['创建新工具…', '工具选项…', '显示脚本视图', ...builtins, '选择工具文件夹…']);
   expect(await page.locator('.toolmenu > .item.disabled').count()).toBe(3);
 });
 
 test('Shift 按住打开菜单时，最后一项是“忽略工具文件夹”', async ({ page }) => {
   await openCustomMenu(page, true);
   await expect(page.locator('.toolmenu > .item').last()).toContainText('忽略工具文件夹');
+});
+
+test('忽略工具文件夹后，用内置坐标系、空间点和四面体联动作图', async ({ page }) => {
+  await openCustomMenu(page, true);
+  await page.getByText('忽略工具文件夹', { exact: true }).click();
+  const choose = async (name: string) => {
+    await openCustomMenu(page);
+    await page.locator('.toolmenu > .sub > .nm', { hasText: '立体几何' }).hover();
+    const menu = page.locator('.toolmenu .dropdown.show');
+    await expect(menu.locator('.nm')).toHaveText(['旋转坐标系', '空间点', '四面体', '三棱柱', '平行六面体']);
+    await menu.getByText(name, { exact: true }).click();
+  };
+  const box = await page.evaluate(() => window.__app.active.overlay.getBoundingClientRect().toJSON());
+  const click = (x: number, y: number) => page.mouse.click(box.left + x, box.top + y);
+  const visiblePoints = () => page.evaluate(() => {
+    const st = window.__app.active.store;
+    return st.page.objects.flatMap((o: any) => {
+      const s = st.results.get(o.id)?.shape;
+      return !o.hidden && s?.k === 'pt' ? [{ ...s.p, id: o.id, kind: o.def.k, size: o.style.pointSize }] : [];
+    });
+  });
+  await choose('旋转坐标系');
+  await click(420, 205);
+  const points = await visiblePoints();
+  const tips = points.filter((p: any) => p.kind === 'dilate' && p.size === 3);
+  expect(tips).toHaveLength(3);
+  await choose('空间点');
+  await click(420, 205);
+  await expect(page.locator('#status')).toContainText('红轴尖 X');
+  for (const p of tips) await click(p.x, p.y);
+  await click(135, 505);
+  const space = (await visiblePoints()).at(-1);
+  expect(space.kind).toBe('translate');
+  const before = await count(page);
+  await choose('四面体');
+  for (const p of [...tips, space]) await click(p.x, p.y);
+  expect(await count(page)).toBe(before + 6);
+  await page.locator('button.tool[data-group="arrow"]').click();
+  const handles = points.filter((p: any) => p.kind === 'onpath');
+  expect(handles).toHaveLength(4);
+  let previous = space;
+  for (const [i, p] of handles.entries()) {
+    await page.mouse.move(box.left + p.x, box.top + p.y);
+    await page.mouse.down();
+    await page.mouse.move(box.left + p.x - 14, box.top + p.y + (i === 3 ? 0 : 16), { steps: 6 });
+    await page.mouse.up();
+    const current = (await visiblePoints()).find((o: any) => o.id === space.id);
+    expect(Math.hypot(current.x - previous.x, current.y - previous.y)).toBeGreaterThan(0.1);
+    const ends = await page.evaluate(() => {
+      const st = window.__app.active.store;
+      return st.page.objects.slice(-3).map((o: any) => st.results.get(o.id).shape.s.b);
+    });
+    for (const end of ends) expect(end).toEqual({ x: current.x, y: current.y });
+    previous = current;
+  }
 });
 
 test('创建新工具：选中作品 → 命名 → 菜单里出现 → 点选前提条件后重放；一步撤销', async ({ page }) => {
@@ -49,7 +105,7 @@ test('创建新工具：选中作品 → 命名 → 菜单里出现 → 点选�
   expect(await page.evaluate(() => window.__app.toolbox.current)).toBe('custom');
   // 菜单里出现，并已选用（带勾）
   await openCustomMenu(page);
-  await expect(page.locator('.toolmenu > .item', { hasText: '线段' })).toContainText('✓');
+  await expect(page.locator('.toolmenu > .item:not(.sub)', { hasText: '线段' })).toHaveText('✓线段');
   await page.locator('.toolmenu > .item', { hasText: '显示脚本视图' }).click();
   await expect(page.locator('.dlg-text')).toContainText('前提 1');
   await expect(page.locator('.dlg-text')).toContainText('构造');
@@ -240,16 +296,21 @@ test('连续关闭文档会释放图片回调和画布，工具批量使用不�
     const path = '/src/ui/render.ts';
     const { imageLoaded } = await import(/* @vite-ignore */ path);
     const app = window.__app, initial = imageLoaded.size, closed: any[] = [];
+    const data = document.createElement('canvas').toDataURL().split(',')[1];
+    let subscribed = 0;
     for (let i = 0; i < 30; i++) {
       const v = app.active;
+      v.store.run('添加图片', () => v.store.add({ k: 'image', data, mime: 'image/png', at: { x: 30, y: 30 }, w: 30, h: 30 }));
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      if (imageLoaded.size === 1) subscribed++;
       v.store.markSaved(); await app.closeDocument(v); closed.push(v);
     }
     closed.forEach(v => { v.invalidate(); v.resize(); });
     await new Promise<void>(r => requestAnimationFrame(() => r()));
-    return { initial, callbacks: imageLoaded.size, docs: app.docs.length,
+    return { initial, subscribed, callbacks: imageLoaded.size, docs: app.docs.length,
       released: closed.every(v => [v.canvas, v.trace, v.overlay].every(c => c.width === 1 && c.height === 1)) };
   });
-  expect(result).toEqual({ initial: 1, callbacks: 1, docs: 1, released: true });
+  expect(result).toEqual({ initial: 0, subscribed: 30, callbacks: 0, docs: 1, released: true });
 });
 
 test('多层共享依赖的工具结果被选中后，动画菜单可响应', async ({ page }) => {
@@ -344,8 +405,8 @@ test('自建工具和新版工具组排在旧工具前面，展开后可以切�
   await page.locator('.dlg input[type=text]').fill('我的线段');
   await page.locator('.dlg button.primary').click();
   await openCustomMenu(page);
-  await expect(page.locator('.toolmenu > .item > .nm').nth(-4)).toHaveText('我的线段');
-  await expect(page.locator('.toolmenu > .sub > .nm')).toHaveText(['新版工具', '旧工具']);
+  await expect(page.locator('.toolmenu > .item > .nm').nth(4)).toHaveText('我的线段');
+  await expect(page.locator('.toolmenu > .sub > .nm')).toHaveText([...builtins, '新版工具', '旧工具']);
   await page.locator('.toolmenu > .item').last().hover();
   await expect(page.locator('.toolmenu .dropdown.show')).toContainText('线工具');
   await page.locator('.toolmenu > .sub').first().hover();
@@ -364,7 +425,7 @@ test.describe('载入原版工具文件夹', () => {
     await page.locator('.dlg button.primary').click();
     expect(await page.evaluate(() => window.__app.toolGroups.reduce((n: number, g: any) => n + g.tools.length, 0))).toBe(807);
     await openCustomMenu(page);
-    await expect(page.locator('.toolmenu > .item.sub')).toHaveCount(1);
+    await expect(page.locator('.toolmenu > .item.sub')).toHaveCount(builtins.length + 1);
     const old = page.locator('.toolmenu > .item').last();
     await expect(old.locator(':scope > .nm')).toHaveText('旧工具');
     await old.click();

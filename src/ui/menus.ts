@@ -21,7 +21,7 @@ function collectShortcuts(items: Item[]) { for (const i of items) { if (i.id !==
 for (const m of menuSpec as { items: Item[] }[]) collectShortcuts(m.items);
 SHORTCUTS.set('Alt+?', 36895); SHORTCUTS.set('Shift+Ctrl+Z', 36876); SHORTCUTS.set('Shift+Ctrl+R', 36877);
 
-interface Entry { el: HTMLElement; id: number; base: string; access?: string; shortcut?: string }
+interface Entry { lastName?: string; lastCheck?: boolean; el: HTMLElement; id: number; base: string; access?: string; shortcut?: string }
 let entries: Entry[] = [];
 let openTop: HTMLElement | undefined;
 let shiftDown = false;
@@ -33,6 +33,8 @@ const transformSig = (app: App) => (app.active?.store.page.transforms ?? []).map
 const withAccess = (name: string, access?: string) => { if (!access) return name; const m = /^(.*?)(…|\.\.\.)?$/.exec(name)!; return `${m[1]}(${access})${m[2] ?? ''}`; };
 
 function labelWith(e: Entry, name: string, checked?: boolean) {
+  if (e.lastName === name && e.lastCheck === checked) return;
+  e.lastName = name; e.lastCheck = checked;
   const sc = e.shortcut ? `<span class="sc">${e.shortcut}</span>` : '';
   const hot = e.el.classList.contains('hot');
   e.el.innerHTML = `<span class="ck">${checked ? '✓' : ''}</span><span class="nm"></span>${sc}`;
@@ -86,8 +88,8 @@ function menuKey(e: KeyboardEvent, root: HTMLElement, onTop: ((d: 1 | -1) => voi
   return true;
 }
 
-export function buildMenus(app: App, onlyRefresh = false) {
-  if (onlyRefresh && entries.length && transformSig(app) === menuSig) { refreshStates(app); return; }
+export function buildMenus(app: App, onlyRefresh = false, shared?: ReturnType<typeof analyse>) {
+  if (onlyRefresh && entries.length && transformSig(app) === menuSig) { refreshStates(app, shared); return; }
   menuSig = transformSig(app);
   const bar = app.menubar;
   bar.onmousedown = e => {
@@ -179,16 +181,15 @@ export function buildMenus(app: App, onlyRefresh = false) {
     }, true);
     window.addEventListener('keyup', e => { if (e.key === 'Shift') { shiftDown = false; if (openTop) refreshStates(app); } }, true);
   }
-  refreshStates(app);
-  void shiftDown;
+  refreshStates(app, shared);
 }
 
 let closeMenus: () => void = () => undefined;
 
-function refreshStates(app: App) {
+function refreshStates(app: App, shared?: ReturnType<typeof analyse>) {
   if (!app.active) return;
-  const ctx: Ctx = app.ctx(shiftDown);
-  const colorEnabled = !ctx.view.store.protectedReason && queryCommand(36909, ctx).enabled;
+  const ctx: Ctx = app.ctx(shiftDown), selection = shared ?? analyse(ctx.view);
+  const colorEnabled = !ctx.view.store.protectedReason && queryCommand(36909, ctx, selection).enabled;
   app.menubar.querySelectorAll<HTMLButtonElement>('.swrow .sw').forEach(b => { b.disabled = !colorEnabled; });
   // 窗口菜单的文档列表
   const win = app.menubar.querySelector('.windowmenu');
@@ -208,7 +209,7 @@ function refreshStates(app: App) {
     });
   }
   for (const e of entries) {
-    const st = queryCommand(e.id, ctx);
+    const st = queryCommand(e.id, ctx, selection);
     const d = commands.get(e.id);
     labelWith(e, st.name ?? e.base, st.checked);
     e.el.classList.toggle('disabled', !st.enabled);
@@ -231,8 +232,7 @@ const common = (kind: 'point' | 'line' | 'region' | 'plain'): CItem[] => {
   return [...head, ...body, SEP, { cmd: 36911, label: s => `隐藏${contextType(s)}` }, { cmd: 36913 }, { cmd: 36914, label: s => `${contextType(s)}的标签…` }, { cmd: 36915, label: s => `追踪${contextType(s)}` }, { cmd: 36917, label: s => `生成${contextType(s)}的动画` }];
 };
 
-export function contextItems(v: DocView): CItem[] {
-  const s = analyse(v);
+export function contextItems(v: DocView, s = analyse(v)): CItem[] {
   if (s.n === 0) return [P(36870), P(36871), P(36874), SEP, P(36889), P(36896), SEP, P(36921), P(36922), P(36923), SEP, P(36970), P(36971), P(36975), SEP, P(36980), P(36981), P(36982), P(36983), SEP, P(36984), P(36985), P(36987), P(36988), P(36990), P(36991)];
   if (s.n > 1) return [P(36890), P(36891), P(36895), SEP, color, SEP, { cmd: 36911 }, { cmd: 36913 }, { cmd: 36915 }, SEP, P(36878), P(36879), P(36881)];
   const o = s.objs[0], c = classOf(o, v.store.page);
@@ -267,7 +267,7 @@ export class ContextMenu {
   }
   hide() { this.el.hidden = true; }
   show(v: DocView, x: number, y: number) {
-    const ctx: Ctx = { ...this.app.ctx(), view: v };
+    const ctx: Ctx = { ...this.app.ctx(), view: v }, selection = analyse(v);
     const build = (items: CItem[], into: HTMLElement) => {
       for (const it of items) {
         if (it.sep) { into.append(document.createElement('hr')); continue; }
@@ -276,14 +276,14 @@ export class ContextMenu {
           row.classList.add('sub'); row.dataset.access = 'C'; row.innerHTML = '<span class="ck"></span><span class="nm">颜色(C)</span><span class="arrow">▶</span>';
           const sub = document.createElement('div'); sub.className = 'dropdown';
           const sw = document.createElement('div'); sw.className = 'swrow';
-          const colorEnabled = !v.store.protectedReason && queryCommand(36909, ctx).enabled;
+          const colorEnabled = !v.store.protectedReason && queryCommand(36909, ctx, selection).enabled;
           for (const c of PALETTE) { const b = document.createElement('button'); b.className = 'sw'; b.style.background = c; b.disabled = !colorEnabled; b.onclick = () => { this.hide(); if (!v.agentLocked && !v.store.protectedReason) v.store.run('颜色', () => v.store.setStyle(v.sel, { color: c }), { history: false }); }; sw.append(b); }
           sub.append(sw);
           if (colorEnabled) { const other = document.createElement('div'); other.className = 'item'; other.dataset.access = 'O'; other.innerHTML = '<span class="ck"></span><span class="nm">其它(O)…</span>'; other.onclick = () => { this.hide(); void this.app.exec(36909); }; sub.append(other); }
           row.append(sub);
           row.onmouseenter = () => { setHot(into, row); sub.classList.add('show'); }; row.onmouseleave = () => { sub.classList.remove('show'); row.classList.remove('hot'); };
         } else {
-          const id = it.cmd!, st = queryCommand(id, ctx), s = analyse(v);
+          const id = it.cmd!, st = queryCommand(id, ctx, selection), s = selection;
           const spec = (menuSpec as { items: Item[] }[]).flatMap(m => flat(m.items)).find(i => i.id === id);
           const access = id === 36915 && s.n === 1 && s.objs[0].def.k === 'seg' ? 'T' : spec?.access;
           const name = withAccess(it.label ? it.label(s, v) : st.name ?? spec?.name ?? '', access);
@@ -299,7 +299,7 @@ export class ContextMenu {
       }
     };
     this.el.replaceChildren();
-    build(contextItems(v), this.el);
+    build(contextItems(v, selection), this.el);
     this.el.hidden = false;
     setHot(this.el, undefined);
     const r = this.el.getBoundingClientRect();

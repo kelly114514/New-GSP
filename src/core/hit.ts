@@ -1,3 +1,4 @@
+import { inCells, visitNearby } from './spatial';
 /** 命中测试与框选。半径是原版实测的物理像素数（页面坐标 1 单位 = 1 物理像素）。 */
 import { isLine, type Shape } from './engine';
 import { warpHit } from './warp';
@@ -91,7 +92,7 @@ function distTo(shape: Shape, p: Pt, rad: (typeof R)['low']): number | undefined
 
 function insideRegion(shape: Shape, p: Pt): boolean {
   switch (shape.k) {
-    case 'region': return shape.cells.some(cell => G.inPolygon(p, cell));
+    case 'region': return inCells(shape.cells, p);
     case 'poly': return G.inPolygon(p, shape.pts);
     case 'disk': return G.dist(shape.c, p) <= shape.r;
     case 'sector': {
@@ -118,13 +119,14 @@ export function hitAll(page: Page, results: Results, p: Pt, power: Power, opts: 
     if (!r?.shape || r.status !== 'ok') continue;
     const s = images?.get(o.id)?.shape ?? r.shape;
     let pointDist = Infinity, pathDist = Infinity, inRegion = false, inBox = false;
-    visitShapes(s, it => {
+    const check = (it: Shape) => {
       // 每个迭代象是一个可选对象。比较最近的子图形，避免把同一 ID 反复送去求交。
       if (it.k === 'pt') pointDist = Math.min(pointDist, distTo(it, p, rad) ?? Infinity);
       else if (it.k === 'line' || it.k === 'circle' || it.k === 'arc' || it.k === 'paths') pathDist = Math.min(pathDist, distTo(it, p, rad) ?? Infinity);
       else if (it.k === 'poly' || it.k === 'disk' || it.k === 'sector' || it.k === 'region') inRegion ||= insideRegion(it, p);
       else if (s.k === 'multi' && it.k === 'box') inBox ||= p.x >= it.at.x && p.x <= it.at.x + it.w && p.y >= it.at.y && p.y <= it.at.y + it.h;
-    });
+    };
+    if (!visitNearby(s, p, Math.max(rad.point, rad.line), it => visitShapes(it, check))) visitShapes(s, check);
     if (pointDist < Infinity) { pts.push({ id: o.id, d: pointDist }); continue; }
     if (pathDist < Infinity) { paths.push({ id: o.id, d: pathDist }); continue; }
     if (inBox) { boxes.push(o.id); continue; }

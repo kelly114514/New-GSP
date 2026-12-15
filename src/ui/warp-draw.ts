@@ -20,12 +20,22 @@ function pixelsOf(img: HTMLImageElement): Pixels | undefined {
 }
 
 let scratch: HTMLCanvasElement | undefined;
+let last: { img: WeakRef<HTMLImageElement>; mesh: WeakRef<WarpMesh>; key: string;
+  bx: number; by: number; bw: number; bh: number } | undefined;
 
 /** 在 ctx 当前变换（页面 → 设备）下画出取样变换后的图片。返回 false 表示源图片还没解码。 */
 export function drawWarp(ctx: CanvasRenderingContext2D, img: HTMLImageElement, mesh: WarpMesh): boolean {
+  const m = ctx.getTransform();
+  const key = [ctx.canvas.width, ctx.canvas.height, m.a, m.b, m.c, m.d, m.e, m.f].join('/');
+  if (scratch && last?.img.deref() === img && last.mesh.deref() === mesh && last.key === key) {
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(scratch, 0, 0, last.bw, last.bh, last.bx, last.by, last.bw, last.bh);
+    ctx.restore(); return true;
+  }
+  last = undefined;
   const src = pixelsOf(img);
   if (!src) return false;
-  const m = ctx.getTransform(), { nx, ny } = mesh, n = (nx + 1) * (ny + 1);
+  const { nx, ny } = mesh, n = (nx + 1) * (ny + 1);
   const dx = new Float64Array(n), dy = new Float64Array(n);
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (let k = 0; k < n; k++) {
@@ -89,6 +99,7 @@ export function drawWarp(ctx: CanvasRenderingContext2D, img: HTMLImageElement, m
   if (!g) return true;
   g.clearRect(0, 0, bw, bh);
   g.putImageData(out, 0, 0);
+  last = { img: new WeakRef(img), mesh: new WeakRef(mesh), key, bx, by, bw, bh };
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(scratch, 0, 0, bw, bh, bx, by, bw, bh);

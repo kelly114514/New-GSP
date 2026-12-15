@@ -4,7 +4,7 @@ import { buildTool, type Tool } from './core/tooling';
 import type { EmbeddedTool } from './core/model';
 import { isOriginalToolFile } from './legacy-tool-files';
 
-export interface ToolRef { name: string; group?: string; embedded: EmbeddedTool; prereqCount: number }
+export interface ToolRef { name: string; group?: string; embedded: EmbeddedTool; prereqCount: number; inputLabels?: string[] }
 /** 菜单里的一组：一个工具文件。 */
 export interface ToolGroup { name: string; file: string; tools: ToolRef[]; original?: boolean }
 
@@ -22,7 +22,13 @@ const cache = new WeakMap<EmbeddedTool, Tool>();
 /** 解析成可用的 Tool（带缓存）。 */
 export function resolveTool(ref: ToolRef): Tool {
   let t = cache.get(ref.embedded);
-  if (!t) { const { page } = decodeToolBody(ref.embedded); t = buildTool(ref.embedded, page, ref.group); cache.set(ref.embedded, t); }
+  if (!t) {
+    const { page } = decodeToolBody(ref.embedded);
+    t = buildTool(ref.embedded, page, ref.group);
+    const labels = ref.inputLabels;
+    if (labels) t.inputs.forEach((input, i) => { input.label = labels[i]; });
+    cache.set(ref.embedded, t);
+  }
   return t;
 }
 

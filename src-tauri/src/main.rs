@@ -57,6 +57,9 @@ fn main() {
         .manage(recovery::Recovery::default())
         .manage(agent_bridge::AgentBridge::new(background))
         .invoke_handler(tauri::generate_handler![
+            documents::save_binary,
+            documents::read_document_binary,
+            documents::read_tool_binary,
             documents::save_gsp,
             documents::agent_save_file,
             documents::read_gsp,

@@ -3,7 +3,7 @@ import { applyTool, automaticToolInputs, createToolObjects, toolInputPrompt } fr
 import type { EmbeddedTool, Obj } from '../core/model';
 import type { Store } from '../core/store';
 import { encodeToolBody } from '../gsp/codec';
-import { resolveEmbedded } from '../toolkit';
+import { resolveEmbedded, resolveTool } from '../toolkit';
 import { AgentError, invalid, number, string, type Parameters } from './response';
 import type { StepResult } from './operations';
 import * as s from './tool-schema';
@@ -17,8 +17,8 @@ export class CustomTools {
 
   *list(store: Store) {
     for (const tool of store.doc.tools ?? []) yield { id: this.key(tool), name: tool.name, source: 'document', tool };
-    for (const group of this.app.toolGroups) {
-      for (const item of group.tools) yield { id: this.key(item.embedded), name: item.name, source: group.file, tool: item.embedded };
+    for (const group of this.app.availableToolGroups) {
+      for (const item of group.tools) yield { id: this.key(item.embedded), name: item.name, source: group.file, tool: item.embedded, ref: item };
     }
   }
 
@@ -36,7 +36,7 @@ export class CustomTools {
   }
 
   private find(store: Store, id: string) {
-    for (const item of this.list(store)) if (item.id === id) return { ...item, tool: resolveEmbedded(item.tool) };
+    for (const item of this.list(store)) if (item.id === id) return { ...item, tool: item.ref ? resolveTool(item.ref) : resolveEmbedded(item.tool) };
     throw new AgentError('tool_not_found', `没有找到自定义工具 ${id}`);
   }
 
